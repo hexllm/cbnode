@@ -554,10 +554,9 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
-		// Initialize nodeLog on first config
-		if s.nodeLog == nil {
-			s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
-		}
+		// Refresh nodeLog whenever protocol/port changes on hot config update.
+		prevNodeLog := s.nodeLog
+		s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
 		s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(event.Users)))
 		s.metricsMu.Lock()
 		prevConfig := s.lastConfig
@@ -574,6 +573,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			s.lastConfig = prevConfig
 			s.metricsMu.Unlock()
 			s.lastConfigHash = prevConfigHash
+			s.nodeLog = prevNodeLog
 		}
 
 	case controlplane.EventSyncUsers:
@@ -696,9 +696,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		} else {
 			configChanged = true
 			// Initialize or update node logger
-			if s.nodeLog == nil {
-				s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
-			}
+			s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
 			s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
 			s.metricsMu.Lock()
 			s.lastConfig = result.config
