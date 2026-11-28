@@ -1,0 +1,47 @@
+# cbnode — single-machine Machine mode configuration
+#
+# One process runs exactly one machine. Nodes bound to this machine on the
+# panel are discovered automatically; every node gets its own
+# <kernel.config_dir>/node-<id> working directory.
+
+panel:
+  url: "https://panel.example.com"
+
+machine:
+  machine_id: 1
+  # Prefer keeping the secret out of this file: point at an env var
+  # (the installer writes MACHINE_TOKEN into /etc/cbnode/credentials.env),
+  # or use the inline form below for local testing.
+  token_env: MACHINE_TOKEN
+  # token: "MACHINE_TOKEN"
+
+kernel:
+  # Legacy field: the runtime kernel is always sing-box.
+  type: singbox
+  config_dir: /etc/cbnode
+  log_level: warn
+
+  # Optional sing-box-native customisation.
+  # custom_config: /etc/cbnode/custom.json
+  # custom_outbound: []
+  # custom_route: []
+
+cert:
+  # cert_mode: http | dns | self | file | content | none
+  # auto_tls: true
+  # domain: "node.example.com"
+  # email: "admin@example.com"
+  # dns_provider: cloudflare
+  # dns_env:
+  #   CF_API_TOKEN: "xxx"
+
+log:
+  level: info
+  output: stdout
+
+# Local health endpoint: 0 disables it.
+health_port: 65530
+
+runtime:
+  # gomemlimit: 256MiB
+  # gogc: 50

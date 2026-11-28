@@ -1,0 +1,264 @@
+package model
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+func ValidateCustomOutbounds(outbounds []OutboundConfig) error {
+	return ValidateCustomOutboundsForKernel(outbounds, "", nil)
+}
+
+func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType string, additionalTags []string) error {
+	if len(outbounds) == 0 {
+		return nil
+	}
+
+	kernelType = strings.ToLower(strings.TrimSpace(kernelType))
+	allowedProtocols := map[string]struct{}{}
+	if kernelType != "" {
+		support, ok := OutboundSupportMatrix()[kernelType]
+		if !ok {
+			return fmt.Errorf("unsupported kernel type %q", kernelType)
+		}
+		for _, protocol := range support.Protocols {
+			allowedProtocols[strings.ToLower(protocol)] = struct{}{}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(outbounds))
+	availableTags := make(map[string]struct{}, len(outbounds)+len(additionalTags)+2)
+	availableTags["direct"] = struct{}{}
+	availableTags["block"] = struct{}{}
+	for _, tag := range additionalTags {
+		tag = strings.ToLower(strings.TrimSpace(tag))
+		if tag != "" {
+			availableTags[tag] = struct{}{}
+		}
+	}
+
+	for i, outbound := range outbounds {
+		tag := strings.TrimSpace(outbound.Tag)
+		protocol := strings.ToLower(strings.TrimSpace(outbound.Protocol))
+		if tag == "" {
+			return fmt.Errorf("custom_outbounds[%d].tag is required", i)
+		}
+		if protocol == "" {
+			return fmt.Errorf("custom_outbounds[%d].protocol is required", i)
+		}
+		if protocol == "wireguard" {
+			return fmt.Errorf("custom_outbounds[%d].protocol %q is no longer supported: sing-box 1.14 removed the wireguard outbound (endpoint only); use custom_config endpoints instead", i, outbound.Protocol)
+		}
+		if kernelType != "" {
+			if _, ok := allowedProtocols[protocol]; !ok {
+				return fmt.Errorf("custom_outbounds[%d].protocol %q is not supported by kernel %q", i, outbound.Protocol, kernelType)
+			}
+		}
+		if err := validateOutboundSettings(i, outbound.Settings); err != nil {
+			return err
+		}
+		if protocol == "snell" {
+			if err := validateSnellOutboundSettings(i, outbound.Settings); err != nil {
+				return err
+			}
+		}
+		key := strings.ToLower(tag)
+		if _, exists := seen[key]; exists {
+			return fmt.Errorf("custom_outbounds[%d].tag duplicates %q", i, tag)
+		}
+		seen[key] = struct{}{}
+		availableTags[key] = struct{}{}
+	}
+
+	for i, outbound := range outbounds {
+		if outbound.ProxyTag == "" {
+			continue
+		}
+		proxyTag := strings.ToLower(strings.TrimSpace(outbound.ProxyTag))
+		if proxyTag == "" {
+			return fmt.Errorf("custom_outbounds[%d].proxy_tag must not be blank", i)
+		}
+		if proxyTag == strings.ToLower(strings.TrimSpace(outbound.Tag)) {
+			return fmt.Errorf("custom_outbounds[%d].proxy_tag must not reference itself", i)
+		}
+		if _, exists := availableTags[proxyTag]; !exists {
+			return fmt.Errorf("custom_outbounds[%d].proxy_tag references unknown outbound %q", i, outbound.ProxyTag)
+		}
+	}
+
+	// Detect detour cycles (A -> B -> A): sing-box would fail to start or
+	// loop forever dialing through itself. Self-references are already
+	// rejected above; DFS catches longer chains.
+	proxyOf := make(map[string]string, len(outbounds))
+	for _, outbound := range outbounds {
+		if strings.TrimSpace(outbound.ProxyTag) == "" {
+			continue
+		}
+		proxyOf[strings.ToLower(strings.TrimSpace(outbound.Tag))] = strings.ToLower(strings.TrimSpace(outbound.ProxyTag))
+	}
+	const (
+		white = 0
+		gray  = 1
+		black = 2
+	)
+	state := make(map[string]int, len(proxyOf))
+	var visit func(tag string) error
+	visit = func(tag string) error {
+		switch state[tag] {
+		case gray:
+			return fmt.Errorf("custom_outbounds proxy_tag cycle detected at %q", tag)
+		case black:
+			return nil
+		}
+		state[tag] = gray
+		if next, ok := proxyOf[tag]; ok {
+			if err := visit(next); err != nil {
+				return err
+			}
+		}
+		state[tag] = black
+		return nil
+	}
+	for tag := range proxyOf {
+		if err := visit(tag); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateOutboundSettings(index int, settings map[string]any) error {
+	if len(settings) == 0 {
+		return fmt.Errorf("custom_outbounds[%d].settings is required", index)
+	}
+	for _, reservedKey := range []string{"tag", "type", "protocol", "proxy_tag", "proxyTag"} {
+		if _, exists := settings[reservedKey]; exists {
+			return fmt.Errorf("custom_outbounds[%d].settings.%s is reserved", index, reservedKey)
+		}
+	}
+	for _, field := range []string{"server", "uuid", "password", "method", "cipher", "private_key", "secret_key", "privateKey", "secretKey"} {
+		if value, ok := settings[field]; ok {
+			if strings.TrimSpace(fmt.Sprintf("%v", value)) == "" {
+				return fmt.Errorf("custom_outbounds[%d].settings.%s must not be blank", index, field)
+			}
+		}
+	}
+	if value, ok := settings["server_port"]; ok {
+		if _, err := asPort(value); err != nil {
+			return fmt.Errorf("custom_outbounds[%d].settings.server_port %w", index, err)
+		}
+	}
+	if value, ok := settings["serverPort"]; ok {
+		if _, err := asPort(value); err != nil {
+			return fmt.Errorf("custom_outbounds[%d].settings.serverPort %w", index, err)
+		}
+	}
+	return nil
+}
+
+func asPort(value any) (int, error) {
+	switch v := value.(type) {
+	case int:
+		if v < 1 || v > 65535 {
+			return 0, fmt.Errorf("must be between 1 and 65535")
+		}
+		return v, nil
+	case int32:
+		return asPort(int(v))
+	case int64:
+		return asPort(int(v))
+	case float64:
+		if v != float64(int(v)) {
+			return 0, fmt.Errorf("must be an integer")
+		}
+		return asPort(int(v))
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, fmt.Errorf("must be an integer")
+		}
+		return asPort(parsed)
+	default:
+		return 0, fmt.Errorf("must be an integer")
+	}
+}
+
+// validateSnellOutboundSettings checks the sing-box v1.14 SnellOutboundOptions
+// contract: server/server_port/psk/version are required; version is 4 or 6
+// (outbound supports 4 and 6, NOT 5); v4 takes obfs_mode/obfs_host, v6 takes mode.
+func validateSnellOutboundSettings(index int, settings map[string]any) error {
+	prefix := fmt.Sprintf("custom_outbounds[%d].settings", index)
+	for _, field := range []string{"server", "psk"} {
+		v, ok := settings[field]
+		if !ok || strings.TrimSpace(fmt.Sprintf("%v", v)) == "" {
+			return fmt.Errorf("%s.%s is required for snell", prefix, field)
+		}
+	}
+	if _, ok := settings["server_port"]; !ok {
+		return fmt.Errorf("%s.server_port is required for snell", prefix)
+	}
+	ver, ok := settings["version"]
+	if !ok {
+		return fmt.Errorf("%s.version is required for snell (4 or 6)", prefix)
+	}
+	version, err := snellOutboundVersion(ver)
+	if err != nil {
+		return fmt.Errorf("%s.version %w", prefix, err)
+	}
+	switch version {
+	case 4:
+		if _, ok := settings["mode"]; ok {
+			return fmt.Errorf("%s.mode is only valid for snell version 6", prefix)
+		}
+		if v, ok := settings["obfs_mode"]; ok {
+			switch strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", v))) {
+			case "", "none", "http", "tls":
+			default:
+				return fmt.Errorf("%s.obfs_mode %q is invalid (want none, http or tls)", prefix, v)
+			}
+		}
+	case 6:
+		for _, k := range []string{"obfs_mode", "obfs_host"} {
+			if _, ok := settings[k]; ok {
+				return fmt.Errorf("%s.%s is only valid for snell version 4", prefix, k)
+			}
+		}
+		if v, ok := settings["mode"]; ok {
+			switch strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", v))) {
+			case "", "default", "unshaped", "unsafe-raw":
+			default:
+				return fmt.Errorf("%s.mode %q is invalid (want default, unshaped or unsafe-raw)", prefix, v)
+			}
+		}
+	}
+	return nil
+}
+
+func snellOutboundVersion(v any) (int, error) {
+	var n int
+	switch t := v.(type) {
+	case int:
+		n = t
+	case int64:
+		n = int(t)
+	case float64:
+		if t != float64(int(t)) {
+			return 0, fmt.Errorf("must be an integer")
+		}
+		n = int(t)
+	case string:
+		p, err := strconv.Atoi(strings.TrimSpace(t))
+		if err != nil {
+			return 0, fmt.Errorf("must be an integer")
+		}
+		n = p
+	default:
+		return 0, fmt.Errorf("must be an integer")
+	}
+	if n != 4 && n != 6 {
+		return 0, fmt.Errorf("must be 4 or 6 (sing-box snell outbound supports versions 4 and 6)")
+	}
+	return n, nil
+}

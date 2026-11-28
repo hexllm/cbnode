@@ -1,0 +1,1080 @@
+package machine
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/hexllm/cbnode/internal/panel"
+)
+
+// ackRecorder collects agent.ack receipts observed by a fake panel WS server.
+type ackRecorder struct {
+	mu   sync.Mutex
+	acks []panel.AgentAck
+}
+
+func (r *ackRecorder) add(ack panel.AgentAck) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.acks = append(r.acks, ack)
+}
+
+func (r *ackRecorder) snapshot() []panel.AgentAck {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]panel.AgentAck, len(r.acks))
+	copy(out, r.acks)
+	return out
+}
+
+// wait blocks until at least n acks arrived (or fails the test on timeout).
+func (r *ackRecorder) wait(t *testing.T, n int) []panel.AgentAck {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if got := r.snapshot(); len(got) >= n {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d agent.ack receipts, got %d: %+v", n, len(r.snapshot()), r.snapshot())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// find returns the first ack matching requestID and status.
+func (r *ackRecorder) find(requestID, status string) *panel.AgentAck {
+	for _, a := range r.snapshot() {
+		if a.RequestID == requestID && a.Status == status {
+			return &a
+		}
+	}
+	return nil
+}
+
+// newConnectedWS starts a fake panel WS server that records agent.ack frames
+// and returns a live panel.WSClient connected to it. Everything is torn down
+// via t.Cleanup.
+func newConnectedWS(t *testing.T, rec *ackRecorder) *panel.WSClient {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if err := conn.WriteJSON(map[string]any{"event": "auth.success"}); err != nil {
+			return
+		}
+		for {
+			var frame struct {
+				Event string          `json:"event"`
+				Data  json.RawMessage `json:"data"`
+			}
+			if err := conn.ReadJSON(&frame); err != nil {
+				return
+			}
+			if frame.Event != panel.WSEventAgentAck {
+				continue
+			}
+			var ack panel.AgentAck
+			if err := json.Unmarshal(frame.Data, &ack); err != nil {
+				t.Errorf("fake panel: cannot decode agent.ack: %v", err)
+				continue
+			}
+			rec.add(ack)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	ws := panel.NewWSClient(
+		"ws://"+strings.TrimPrefix(server.URL, "http://"),
+		"test-token", 0,
+		panel.WSClientConfig{MachineID: 7},
+		func(panel.WSEvent) {}, nil, nil,
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go ws.Run(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !ws.IsConnected() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for ws connection to fake panel")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return ws
+}
+
+// newTestOps builds an AgentOps wired to the fake panel with an exit recorder
+// instead of os.Exit, no flush delay, and SAFE injectable defaults: no real
+// system command can run and every filesystem path points into a temp dir.
+func newTestOps(t *testing.T, ws *panel.WSClient, version string, exits chan int) *AgentOps {
+	t.Helper()
+	a := NewAgentOps(ws, version)
+	a.flushDelay = 0
+	a.ackTimeout = 2 * time.Second
+	a.requestExit = func(code int) { exits <- code }
+	a.stopNodes = func() {}
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		return "", 0, fmt.Errorf("exec not mocked: %s", name)
+	}
+	a.lookPath = func(name string) (string, error) { return "", fmt.Errorf("not found: %s", name) }
+
+	dir := t.TempDir()
+	a.servicePath = filepath.Join(dir, "cbnode.service")
+	a.etcDir = filepath.Join(dir, "etc-cbnode")
+	a.executablePath = func() (string, error) { return filepath.Join(dir, "cbnode"), nil }
+	a.osReleasePath = filepath.Join(dir, "os-release")
+	a.procRoot = filepath.Join(dir, "proc")
+	a.rebootRequiredPath = filepath.Join(dir, "reboot-required")
+	a.certDirs = func() []string { return []string{filepath.Join(dir, "certs")} }
+	a.collectResources = func() (uint64, uint64, uint64, uint64) { return 8 << 30, 2 << 30, 100 << 30, 40 << 30 }
+	a.probeEgressURL = "http://127.0.0.1:1/trace"
+	a.probeSites = nil
+	return a
+}
+
+func assertNoExit(t *testing.T, exits chan int) {
+	t.Helper()
+	select {
+	case code := <-exits:
+		t.Fatalf("unexpected process exit (code %d)", code)
+	default:
+	}
+}
+
+func assertExitZero(t *testing.T, exits chan int) {
+	t.Helper()
+	select {
+	case code := <-exits:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected requestExit(0) to be triggered")
+	}
+}
+
+func assertNoUpgradeTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".cbnode-upgrade-") {
+			t.Errorf("leftover upgrade temp file: %s", e.Name())
+		}
+	}
+}
+
+// selfSignedCertPEM generates a self-signed certificate for domain, used to
+// exercise the sysinfo cert scan without touching real cert stores.
+func selfSignedCertPEM(t *testing.T, domain string, notAfter time.Time) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: domain},
+		DNSNames:     []string{domain},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     notAfter,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// ─── registry / dispatch ────────────────────────────────────────────────────
+
+func TestAgentOps_UnknownAction(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "bogus"})
+
+	ack := rec.wait(t, 1)[0]
+	if ack.RequestID != "req-1" || ack.Action != "bogus" || ack.Status != "unsupported" {
+		t.Fatalf("unknown action ack = %+v, want req-1/bogus/unsupported", ack)
+	}
+	assertNoExit(t, exits)
+}
+
+// ─── sysinfo ────────────────────────────────────────────────────────────────
+
+func TestAgentOps_Sysinfo(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	if err := os.WriteFile(a.osReleasePath, []byte("PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for rel, val := range map[string]string{
+		"sys/kernel/osrelease":                "6.8.0-45-generic\n",
+		"sys/net/ipv4/tcp_congestion_control": "bbr\n",
+		"uptime":                              "1065300.42 987654.10\n",
+	} {
+		p := filepath.Join(a.procRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(val), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(a.rebootRequiredPath, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	certDir := a.certDirs()[0]
+	if err := os.MkdirAll(certDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	notAfter := time.Now().Add(90 * 24 * time.Hour).UTC().Truncate(time.Second)
+	if err := os.WriteFile(filepath.Join(certDir, "cert.pem"), selfSignedCertPEM(t, "example.com", notAfter), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a.collectResources = func() (uint64, uint64, uint64, uint64) {
+		return 4 * 1024 * 1024 * 1024, 512 * 1024 * 1024, 20 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024
+	}
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "sysinfo"})
+
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "succeeded" || ack.Action != "sysinfo" {
+		t.Fatalf("sysinfo ack = %+v, want succeeded", ack)
+	}
+	if !ack.RebootRequired {
+		t.Error("reboot_required must be true when the marker file exists")
+	}
+	for _, want := range []string{
+		"os: Ubuntu 24.04.1 LTS",
+		"kernel: 6.8.0-45-generic",
+		"uptime: 12d 7h 55m",
+		"tcp_congestion_control: bbr",
+		"reboot_required: true",
+		"mem_total: 4.00 GB",
+		"mem_used: 512.0 MB",
+		"mem_free: 3.50 GB",
+		"disk_total: 20.00 GB",
+		"disk_used: 2.00 GB",
+		"disk_free: 18.00 GB",
+		"cert: example.com not_after=" + notAfter.Format(time.RFC3339),
+	} {
+		if !strings.Contains(ack.Output, want) {
+			t.Errorf("sysinfo output missing %q:\n%s", want, ack.Output)
+		}
+	}
+	assertNoExit(t, exits)
+}
+
+func TestFormatUptime(t *testing.T) {
+	cases := []struct {
+		seconds int64
+		want    string
+	}{
+		{0, "0s"},
+		{45, "45s"},
+		{59, "59s"},
+		{60, "1m"},
+		{45 * 60, "45m"},
+		{3*3600 + 45*60, "3h 45m"},
+		{3 * 3600, "3h"},
+		{12*86400 + 3*3600 + 45*60, "12d 3h 45m"},
+		{12 * 86400, "12d"},
+		{12*86400 + 45*60, "12d 45m"},
+		{-1, "unknown"},
+	}
+	for _, tc := range cases {
+		if got := formatUptime(tc.seconds); got != tc.want {
+			t.Errorf("formatUptime(%d) = %q, want %q", tc.seconds, got, tc.want)
+		}
+	}
+}
+
+func TestReadHostUptime(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		missing bool
+		want    string
+	}{
+		{"multi-day", "1065300.42 987654.10\n", false, "12d 7h 55m"},
+		{"hours", "13500.9 100.0\n", false, "3h 45m"},
+		{"minutes", "2700 10\n", false, "45m"},
+		{"seconds", "42.9 1.0\n", false, "42s"},
+		{"empty", "   \n", false, "unknown"},
+		{"non-numeric", "not-a-number 123\n", false, "unknown"},
+		{"negative", "-5 0\n", false, "unknown"},
+		{"nan", "NaN 0\n", false, "unknown"},
+		{"missing", "", true, "unknown"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if !tc.missing {
+				if err := os.WriteFile(filepath.Join(root, "uptime"), []byte(tc.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := readHostUptime(root); got != tc.want {
+				t.Errorf("readHostUptime() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAgentOps_SysinfoMissingUptime(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "sysinfo"})
+
+	ack := rec.wait(t, 1)[0]
+	if !strings.Contains(ack.Output, "uptime: unknown\n") {
+		t.Errorf("sysinfo output missing unknown uptime:\n%s", ack.Output)
+	}
+	assertNoExit(t, exits)
+}
+
+func TestAgentOps_Logs(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+
+	var gotArgs []string
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		gotArgs = append([]string{name}, args...)
+		return "level=info msg=connecting token=SUPERSECRET\nMACHINE_TOKEN=abc123\nCLOUDFLARE_DNS_API_TOKEN=cf-secret\n", 0, nil
+	}
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "logs", Params: map[string]any{"lines": 10}})
+
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "succeeded" {
+		t.Fatalf("logs ack = %+v, want succeeded", ack)
+	}
+	// lines=10 clamps up to 50.
+	if strings.Join(gotArgs, " ") != "journalctl -u cbnode -n 50 --no-pager" {
+		t.Errorf("journalctl args = %v, want -n 50", gotArgs)
+	}
+	for _, secret := range []string{"SUPERSECRET", "abc123", "cf-secret"} {
+		if strings.Contains(ack.Output, secret) {
+			t.Errorf("logs output leaked secret %q:\n%s", secret, ack.Output)
+		}
+	}
+	if !strings.Contains(ack.Output, "token=***") || !strings.Contains(ack.Output, "MACHINE_TOKEN=***") {
+		t.Errorf("logs output must mask secrets:\n%s", ack.Output)
+	}
+	assertNoExit(t, exits)
+}
+
+func TestAgentOps_LogsClampAndDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params map[string]any
+		want   string
+	}{
+		{"default", nil, "100"},
+		{"high", map[string]any{"lines": 500}, "300"},
+		{"string", map[string]any{"lines": "200"}, "200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &ackRecorder{}
+			ws := newConnectedWS(t, rec)
+			exits := make(chan int, 4)
+			a := newTestOps(t, ws, "v1.0.0", exits)
+			a.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+			var gotArgs []string
+			a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+				gotArgs = append([]string{name}, args...)
+				return "", 0, nil
+			}
+			a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "logs", Params: tc.params})
+			rec.wait(t, 1)
+			if strings.Join(gotArgs, " ") != "journalctl -u cbnode -n "+tc.want+" --no-pager" {
+				t.Errorf("args = %v, want -n %s", gotArgs, tc.want)
+			}
+		})
+	}
+}
+
+func TestAgentOps_LogsUnsupported(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	// lookPath default returns not-found → journalctl unavailable.
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "logs"})
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "unsupported" {
+		t.Fatalf("logs ack = %+v, want unsupported when journalctl missing", ack)
+	}
+	assertNoExit(t, exits)
+}
+
+// ─── probe ──────────────────────────────────────────────────────────────────
+
+func TestAgentOps_ProbeCustomTarget(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.probeResolve = func(ctx context.Context, host string) ([]string, error) {
+		if host != "example.com" {
+			t.Errorf("resolve host = %q, want example.com", host)
+		}
+		return []string{"93.184.216.34"}, nil
+	}
+	var dialAddrs []string
+	a.probeDial = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		dialAddrs = append(dialAddrs, address)
+		if timeout != time.Second {
+			t.Errorf("dial timeout = %v, want 1s", timeout)
+		}
+		c1, c2 := net.Pipe()
+		c2.Close()
+		return c1, nil
+	}
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "probe", Params: map[string]any{"target": "example.com:443"}})
+
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "succeeded" {
+		t.Fatalf("probe ack = %+v, want succeeded", ack)
+	}
+	if len(dialAddrs) != 5 {
+		t.Fatalf("dial attempts = %d, want 5", len(dialAddrs))
+	}
+	for _, addr := range dialAddrs {
+		if addr != "93.184.216.34:443" {
+			t.Errorf("dial addr = %q, want resolved IP:port", addr)
+		}
+	}
+	for _, want := range []string{"resolved_ip: 93.184.216.34", "success: 5/5", "loss_rate: 0.0%", "latency_ms min/avg/max:"} {
+		if !strings.Contains(ack.Output, want) {
+			t.Errorf("probe output missing %q:\n%s", want, ack.Output)
+		}
+	}
+	assertNoExit(t, exits)
+}
+
+func TestAgentOps_ProbeInvalidTarget(t *testing.T) {
+	for _, target := range []string{"example.com:0", "example.com:99999", "bad host:443", "example.com:abc"} {
+		rec := &ackRecorder{}
+		ws := newConnectedWS(t, rec)
+		exits := make(chan int, 4)
+		a := newTestOps(t, ws, "v1.0.0", exits)
+		a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "probe", Params: map[string]any{"target": target}})
+		ack := rec.wait(t, 1)[0]
+		if ack.Status != "failed" {
+			t.Errorf("target %q: ack = %+v, want failed", target, ack)
+		}
+	}
+}
+
+func TestAgentOps_ProbeDNSFailure(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.probeResolve = func(ctx context.Context, host string) ([]string, error) {
+		return nil, fmt.Errorf("no such host")
+	}
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "probe", Params: map[string]any{"target": "nx.example.com"}})
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "failed" || !strings.Contains(ack.Message, "dns lookup failed") {
+		t.Fatalf("probe ack = %+v, want failed mentioning dns lookup", ack)
+	}
+}
+
+func TestAgentOps_ProbeAllFail(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.probeDial = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		return nil, fmt.Errorf("connection refused")
+	}
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "probe", Params: map[string]any{"target": "1.2.3.4:443"}})
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "failed" {
+		t.Fatalf("probe ack = %+v, want failed when all attempts fail", ack)
+	}
+	if !strings.Contains(ack.Output, "success: 0/5") || !strings.Contains(ack.Output, "loss_rate: 100.0%") {
+		t.Errorf("probe output must report 0/5 and 100%% loss:\n%s", ack.Output)
+	}
+}
+
+func TestAgentOps_ProbeDefault(t *testing.T) {
+	egress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "fl=1\nip=203.0.113.7\n")
+	}))
+	defer egress.Close()
+	site := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer site.Close()
+
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.probeEgressURL = egress.URL
+	a.probeSites = []string{strings.TrimPrefix(site.URL, "https://")}
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "probe"})
+
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "succeeded" {
+		t.Fatalf("default probe ack = %+v, want succeeded", ack)
+	}
+	if !strings.Contains(ack.Output, "egress_ipv4: 203.0.113.7") {
+		t.Errorf("default probe output missing egress_ipv4:\n%s", ack.Output)
+	}
+	if !strings.Contains(ack.Output, "egress_ipv6: unavailable") {
+		t.Errorf("default probe output must report egress_ipv6 unavailable on tcp4-only loopback:\n%s", ack.Output)
+	}
+	if !strings.Contains(ack.Output, "site "+strings.TrimPrefix(site.URL, "https://")+":") {
+		t.Errorf("default probe output missing site latency:\n%s", ack.Output)
+	}
+	assertNoExit(t, exits)
+}
+
+// ─── sys_upgrade ────────────────────────────────────────────────────────────
+
+func TestAgentOps_SysUpgrade(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	if err := os.WriteFile(a.rebootRequiredPath, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var cmds []string
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		return "ok\n", 0, nil
+	}
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "sys_upgrade"})
+
+	acks := rec.wait(t, 2)
+	if acks[0].Status != "running" {
+		t.Fatalf("first sys_upgrade ack = %+v, want running", acks[0])
+	}
+	final := acks[1]
+	if final.Status != "succeeded" || !final.RebootRequired || final.ExitCode != 0 {
+		t.Fatalf("final sys_upgrade ack = %+v, want succeeded/reboot_required/exit 0", final)
+	}
+	if len(cmds) != 2 || cmds[0] != "apt-get update" {
+		t.Fatalf("commands = %v, want apt-get update then full-upgrade", cmds)
+	}
+	if !strings.Contains(cmds[1], "full-upgrade") ||
+		!strings.Contains(cmds[1], "Dpkg::Options::=--force-confdef") ||
+		!strings.Contains(cmds[1], "Dpkg::Options::=--force-confold") {
+		t.Errorf("full-upgrade command = %q, missing required Dpkg options", cmds[1])
+	}
+	assertNoExit(t, exits) // never auto-reboot
+}
+
+func TestAgentOps_SysUpgradeUnsupported(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	// lookPath default: apt-get not found.
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "sys_upgrade"})
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "unsupported" {
+		t.Fatalf("sys_upgrade ack = %+v, want unsupported without apt-get", ack)
+	}
+	assertNoExit(t, exits)
+}
+
+func TestAgentOps_SysUpgradeFailure(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if len(args) > 0 && args[0] == "update" {
+			return "", 0, nil
+		}
+		return "E: broken\n", 100, fmt.Errorf("exit 100")
+	}
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "sys_upgrade"})
+	acks := rec.wait(t, 2)
+	final := acks[1]
+	if final.Status != "failed" || final.ExitCode != 100 {
+		t.Fatalf("sys_upgrade ack = %+v, want failed exit 100", final)
+	}
+	if final.RebootRequired {
+		t.Error("reboot_required must be false when marker absent")
+	}
+	assertNoExit(t, exits)
+}
+
+// ─── upgrade (self-upgrade) ─────────────────────────────────────────────────
+
+// fakeReleaseServer simulates the GitHub release API + asset downloads.
+func fakeReleaseServer(t *testing.T, newBin []byte, checksumFor []byte, omitChecksums bool, lookupPaths *[]string, pathsMu *sync.Mutex) *httptest.Server {
+	t.Helper()
+	assetName := releaseAssetName()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pathsMu != nil {
+			pathsMu.Lock()
+			*lookupPaths = append(*lookupPaths, r.URL.Path)
+			pathsMu.Unlock()
+		}
+		switch r.URL.Path {
+		case "/releases/latest", "/releases/tags/v2.0.0":
+			assets := []map[string]any{
+				{"name": assetName, "browser_download_url": "http://" + r.Host + "/download/binary"},
+			}
+			if !omitChecksums {
+				assets = append(assets, map[string]any{
+					"name": "checksums.txt", "browser_download_url": "http://" + r.Host + "/download/checksums.txt",
+				})
+			}
+			json.NewEncoder(w).Encode(map[string]any{"tag_name": "v2.0.0", "assets": assets})
+		case "/download/binary":
+			w.Write(newBin)
+		case "/download/checksums.txt":
+			sum := sha256.Sum256(checksumFor)
+			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(sum[:]), assetName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func TestAgentOps_UpgradeSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		version    string
+		wantLookup string
+	}{
+		{"latest", "", "/releases/latest"},
+		{"pinned_tag", "v2.0.0", "/releases/tags/v2.0.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &ackRecorder{}
+			ws := newConnectedWS(t, rec)
+			exits := make(chan int, 4)
+			a := newTestOps(t, ws, "v1.0.0", exits)
+			exePath, _ := a.executablePath()
+			newBin := []byte("new-binary-v2")
+
+			var pathsMu sync.Mutex
+			var lookupPaths []string
+			gh := fakeReleaseServer(t, newBin, newBin, false, &lookupPaths, &pathsMu)
+			defer gh.Close()
+			a.apiBase = gh.URL
+
+			a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "upgrade", Params: map[string]any{"version": tc.version}})
+
+			acks := rec.wait(t, 2)
+			if acks[0].Status != "running" {
+				t.Fatalf("first upgrade ack = %+v, want running", acks[0])
+			}
+			final := acks[1]
+			if final.Status != "succeeded" || final.TargetVersion != "v2.0.0" || final.CurrentVersion != "v1.0.0" {
+				t.Fatalf("upgrade ack = %+v, want succeeded v1.0.0 -> v2.0.0", final)
+			}
+			assertExitZero(t, exits)
+
+			got, err := os.ReadFile(exePath)
+			if err != nil || string(got) != string(newBin) {
+				t.Fatalf("replaced binary = %q err=%v, want %q", got, err, newBin)
+			}
+			info, err := os.Stat(exePath)
+			if err != nil || info.Mode().Perm() != 0o755 {
+				t.Errorf("binary mode = %v err=%v, want 0755", info.Mode(), err)
+			}
+			assertNoUpgradeTempFiles(t, filepath.Dir(exePath))
+
+			pathsMu.Lock()
+			defer pathsMu.Unlock()
+			found := false
+			for _, p := range lookupPaths {
+				if p == tc.wantLookup {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("release lookup %s not performed, paths = %v", tc.wantLookup, lookupPaths)
+			}
+		})
+	}
+}
+
+func TestAgentOps_UpgradeChecksumMismatch(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	exePath, _ := a.executablePath()
+	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gh := fakeReleaseServer(t, []byte("new-binary-v2"), []byte("not-the-downloaded-content"), false, nil, nil)
+	defer gh.Close()
+	a.apiBase = gh.URL
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "upgrade"})
+
+	acks := rec.wait(t, 2)
+	final := acks[1]
+	if final.Status != "failed" || !strings.Contains(final.Message, "checksum mismatch") {
+		t.Fatalf("upgrade ack = %+v, want failed mentioning checksum mismatch", final)
+	}
+	assertNoExit(t, exits)
+	got, _ := os.ReadFile(exePath)
+	if string(got) != "old-binary" {
+		t.Fatalf("original binary must survive checksum failure: %q", got)
+	}
+	assertNoUpgradeTempFiles(t, filepath.Dir(exePath))
+}
+
+func TestAgentOps_UpgradeMissingChecksumsAsset(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	exePath, _ := a.executablePath()
+	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gh := fakeReleaseServer(t, []byte("new-binary-v2"), nil, true, nil, nil)
+	defer gh.Close()
+	a.apiBase = gh.URL
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "upgrade"})
+
+	acks := rec.wait(t, 2)
+	final := acks[1]
+	if final.Status != "failed" || !strings.Contains(final.Message, "checksums.txt") {
+		t.Fatalf("upgrade ack = %+v, want failed mentioning checksums.txt", final)
+	}
+	assertNoExit(t, exits)
+	got, _ := os.ReadFile(exePath)
+	if string(got) != "old-binary" {
+		t.Fatalf("original binary must survive: %q", got)
+	}
+}
+
+// ─── reboot ─────────────────────────────────────────────────────────────────
+
+func TestAgentOps_Reboot(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	var cmds []string
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		cmds = append(cmds, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+		return "", 0, nil
+	}
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "reboot"})
+
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "accepted" || ack.Message != "rebooting host" {
+		t.Fatalf("reboot ack = %+v, want accepted/rebooting host", ack)
+	}
+	assertExitZero(t, exits)
+	if len(cmds) != 2 || cmds[0] != "sync" || cmds[1] != "systemctl reboot" {
+		t.Errorf("reboot commands = %v, want sync then systemctl reboot", cmds)
+	}
+}
+
+func TestAgentOps_RebootFallback(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	var cmds []string
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		if name == "systemctl" {
+			return "", 1, fmt.Errorf("systemctl unavailable")
+		}
+		return "", 0, nil
+	}
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "reboot"})
+	rec.wait(t, 1)
+	assertExitZero(t, exits)
+	if cmds[len(cmds)-1] != "/sbin/reboot " && cmds[len(cmds)-1] != "/sbin/reboot" {
+		t.Errorf("reboot commands = %v, want /sbin/reboot fallback", cmds)
+	}
+}
+
+func TestAgentOps_RebootFailure(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if name == "sync" {
+			return "", 0, nil
+		}
+		return "", 1, fmt.Errorf("reboot denied")
+	}
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "reboot"})
+	acks := rec.wait(t, 2)
+	if acks[1].Status != "failed" {
+		t.Fatalf("reboot ack = %+v, want failed when both reboot commands fail", acks[1])
+	}
+	assertNoExit(t, exits)
+}
+
+// ─── uninstall ──────────────────────────────────────────────────────────────
+
+func TestAgentOps_Uninstall(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	// Create the whitelisted artifacts inside the temp dir.
+	exePath, _ := a.executablePath()
+	for _, p := range []string{a.servicePath, exePath} {
+		if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(a.etcDir, "certs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var cmds []string
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		cmds = append(cmds, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+		return "", 0, nil
+	}
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "uninstall"})
+
+	acks := rec.wait(t, 2)
+	if acks[0].Status != "accepted" || acks[0].Message != "uninstalling cbnode" {
+		t.Fatalf("first uninstall ack = %+v, want accepted/uninstalling cbnode", acks[0])
+	}
+	if acks[1].Status != "succeeded" {
+		t.Fatalf("final uninstall ack = %+v, want succeeded", acks[1])
+	}
+	assertExitZero(t, exits)
+
+	for _, p := range []string{a.servicePath, exePath, a.etcDir} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("uninstall must remove %s (err=%v)", p, err)
+		}
+	}
+	if len(cmds) != 2 || cmds[0] != "systemctl disable cbnode.service" || cmds[1] != "systemctl daemon-reload" {
+		t.Errorf("uninstall commands = %v, want disable then daemon-reload", cmds)
+	}
+}
+
+// ─── maintenance concurrency lock ───────────────────────────────────────────
+
+func TestAgentOps_MaintenanceLock(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	closeGate := func() { gateOnce.Do(func() { close(gate) }) }
+	defer closeGate()
+	started := make(chan struct{}, 1)
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-gate
+		return "", 0, nil
+	}
+
+	go a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "sys_upgrade"})
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sys_upgrade never reached exec")
+	}
+
+	// While sys_upgrade holds the lock, every other maintenance action is rejected.
+	for _, action := range []string{"upgrade", "reboot", "uninstall", "sys_upgrade"} {
+		a.HandleOp(AgentOpRequest{RequestID: "dup-" + action, Action: action})
+	}
+	acks := rec.wait(t, 5) // 1 running + 4 busy failures
+	for _, action := range []string{"upgrade", "reboot", "uninstall", "sys_upgrade"} {
+		dup := rec.find("dup-"+action, "failed")
+		if dup == nil || dup.Message != "another maintenance operation is already running" {
+			t.Errorf("duplicate %s ack = %+v, want busy failure", action, dup)
+		}
+	}
+	assertNoExit(t, exits)
+
+	closeGate()
+	// The original sys_upgrade finishes (running + succeeded already counted).
+	deadline := time.Now().Add(3 * time.Second)
+	for rec.find("req-1", "succeeded") == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("sys_upgrade never completed after gate release")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = acks
+}
+
+// ─── output truncation ──────────────────────────────────────────────────────
+
+func TestTruncateTail(t *testing.T) {
+	if got := truncateTail("abc", 10); got != "abc" {
+		t.Errorf("short string changed: %q", got)
+	}
+	long := strings.Repeat("x", 40000) + "TAIL"
+	got := truncateTail(long, agentOpOutputLimit)
+	if len(got) != agentOpOutputLimit {
+		t.Errorf("truncated length = %d, want %d", len(got), agentOpOutputLimit)
+	}
+	if !strings.HasSuffix(got, "TAIL") {
+		t.Error("truncation must keep the tail")
+	}
+}
+
+// ─── P1 regression: terminal ack flushed while the shared WS is alive ───────
+
+// TestAgentOps_UninstallTerminalAckWhileWSAlive guards the shutdown ordering:
+// stop nodes (WS kept alive) → uninstall → terminal agent.ack delivered to the
+// panel → only then requestExit. Covers both succeeded and failed outcomes.
+func TestAgentOps_UninstallTerminalAckWhileWSAlive(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		execFail   bool
+		wantStatus string
+	}{
+		{"succeeded", false, "succeeded"},
+		{"failed", true, "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &ackRecorder{}
+			ws := newConnectedWS(t, rec)
+			exits := make(chan int, 4)
+			a := newTestOps(t, ws, "v1.0.0", exits)
+
+			var order []string
+			a.stopNodes = func() {
+				if !ws.IsConnected() {
+					t.Error("shared WS must stay alive while nodes are stopped")
+				}
+				order = append(order, "stopNodes")
+			}
+			a.requestExit = func(code int) {
+				if !ws.IsConnected() {
+					t.Error("shared WS must stay alive until requestExit tears it down")
+				}
+				// The terminal receipt must already have reached the panel
+				// before the process exits.
+				deadline := time.Now().Add(2 * time.Second)
+				for rec.find("req-1", tc.wantStatus) == nil {
+					if time.Now().After(deadline) {
+						t.Errorf("terminal %s ack not delivered before exit", tc.wantStatus)
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				order = append(order, "exit")
+				exits <- code
+			}
+			a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+				if tc.execFail {
+					return "", 1, fmt.Errorf("permission denied")
+				}
+				return "", 0, nil
+			}
+
+			a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "uninstall"})
+
+			acks := rec.wait(t, 2)
+			if acks[1].Status != tc.wantStatus {
+				t.Fatalf("terminal uninstall ack = %+v, want %s", acks[1], tc.wantStatus)
+			}
+			assertExitZero(t, exits)
+			if len(order) != 2 || order[0] != "stopNodes" || order[1] != "exit" {
+				t.Fatalf("shutdown order = %v, want [stopNodes exit]", order)
+			}
+		})
+	}
+}
+
+// TestAgentOps_RebootFailureAckWhileWSAlive guards the reboot failure path:
+// nodes are stopped but the shared WS stays up, so the terminal "failed" ack
+// actually reaches the panel and the process keeps running.
+func TestAgentOps_RebootFailureAckWhileWSAlive(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.stopNodes = func() {
+		if !ws.IsConnected() {
+			t.Error("shared WS must stay alive while nodes are stopped")
+		}
+	}
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if name == "sync" {
+			return "", 0, nil
+		}
+		return "", 1, fmt.Errorf("reboot denied")
+	}
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "reboot"})
+
+	acks := rec.wait(t, 2)
+	if acks[1].Status != "failed" {
+		t.Fatalf("terminal reboot ack = %+v, want failed", acks[1])
+	}
+	if !ws.IsConnected() {
+		t.Error("shared WS must remain alive after a failed reboot")
+	}
+	assertNoExit(t, exits)
+}

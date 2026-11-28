@@ -1,0 +1,384 @@
+package cert
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/caddyserver/certmagic"
+
+	"github.com/hexllm/cbnode/internal/config"
+)
+
+// generateSelfSignedPair returns a fresh self-signed certificate and matching
+// private key in PEM form, suitable for storing as a libdns/certmagic site
+// resource in tests.
+func generateSelfSignedPair(t *testing.T, domain string) (certPEM, keyPEM []byte) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: domain},
+		DNSNames:     []string{domain},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return
+}
+
+// TestLoadPEMFromStorage_RestartScenario simulates the warm-restart bug fix:
+// certmagic.ObtainCertSync returns nil without firing cert_obtained when a
+// valid cert already exists in storage. The manager must still populate its
+// in-memory PEM cache by reading storage explicitly.
+func TestLoadPEMFromStorage_RestartScenario(t *testing.T) {
+	dir := t.TempDir()
+	storage := &certmagic.FileStorage{Path: dir}
+	const domain = "example.test"
+	const issuerKey = "test-issuer"
+
+	certPEM, keyPEM := generateSelfSignedPair(t, domain)
+
+	ctx := context.Background()
+	if err := storage.Store(ctx, certmagic.StorageKeys.SiteCert(issuerKey, domain), certPEM); err != nil {
+		t.Fatalf("seed cert: %v", err)
+	}
+	if err := storage.Store(ctx, certmagic.StorageKeys.SitePrivateKey(issuerKey, domain), keyPEM); err != nil {
+		t.Fatalf("seed key: %v", err)
+	}
+
+	m := NewManager(config.CertConfig{})
+	if m.HasCert() {
+		t.Fatal("manager should start with no cert in memory")
+	}
+
+	if err := m.loadPEMFromStorage(ctx, storage, issuerKey, domain, dir); err != nil {
+		t.Fatalf("loadPEMFromStorage: %v", err)
+	}
+	if !m.HasCert() {
+		t.Fatal("expected HasCert() == true after explicit load")
+	}
+	got := m.TLSCert()
+	if string(got.CertPEM) != string(certPEM) {
+		t.Errorf("certPEM mismatch")
+	}
+	if string(got.KeyPEM) != string(keyPEM) {
+		t.Errorf("keyPEM mismatch")
+	}
+}
+
+// TestLoadPEMFromStorage_RenewalRefresh confirms that calling load a second
+// time with newer bytes on disk swaps the in-memory cache atomically — this
+// is the renewal hot-reload path triggered from the cert_obtained event.
+func TestLoadPEMFromStorage_RenewalRefresh(t *testing.T) {
+	dir := t.TempDir()
+	storage := &certmagic.FileStorage{Path: dir}
+	const domain = "example.test"
+	const issuerKey = "test-issuer"
+	ctx := context.Background()
+
+	certV1, keyV1 := generateSelfSignedPair(t, domain)
+	if err := storage.Store(ctx, certmagic.StorageKeys.SiteCert(issuerKey, domain), certV1); err != nil {
+		t.Fatalf("seed v1 cert: %v", err)
+	}
+	if err := storage.Store(ctx, certmagic.StorageKeys.SitePrivateKey(issuerKey, domain), keyV1); err != nil {
+		t.Fatalf("seed v1 key: %v", err)
+	}
+
+	m := NewManager(config.CertConfig{})
+	if err := m.loadPEMFromStorage(ctx, storage, issuerKey, domain, dir); err != nil {
+		t.Fatalf("initial load: %v", err)
+	}
+
+	certV2, keyV2 := generateSelfSignedPair(t, domain)
+	if err := storage.Store(ctx, certmagic.StorageKeys.SiteCert(issuerKey, domain), certV2); err != nil {
+		t.Fatalf("seed v2 cert: %v", err)
+	}
+	if err := storage.Store(ctx, certmagic.StorageKeys.SitePrivateKey(issuerKey, domain), keyV2); err != nil {
+		t.Fatalf("seed v2 key: %v", err)
+	}
+
+	if err := m.loadPEMFromStorage(ctx, storage, issuerKey, domain, dir); err != nil {
+		t.Fatalf("refresh load: %v", err)
+	}
+	got := m.TLSCert()
+	if string(got.CertPEM) != string(certV2) {
+		t.Error("expected v2 cert after refresh")
+	}
+	if string(got.KeyPEM) != string(keyV2) {
+		t.Error("expected v2 key after refresh")
+	}
+}
+
+// TestLoadPEMFromStorage_MissingFiles ensures we surface a clear error when
+// storage doesn't have the expected keys (defensive — should not happen in
+// practice because ObtainCertSync guarantees presence on success).
+func TestLoadPEMFromStorage_MissingFiles(t *testing.T) {
+	dir := t.TempDir()
+	storage := &certmagic.FileStorage{Path: dir}
+	m := NewManager(config.CertConfig{})
+	err := m.loadPEMFromStorage(context.Background(), storage, "test-issuer", "example.test", dir)
+	if err == nil {
+		t.Fatal("expected error when storage is empty")
+	}
+}
+
+// TestLoadPEMFromStorage_RejectsMismatchedPair guards against silently loading
+// a cert and key that do not pair (e.g. partial write or external tampering).
+func TestLoadPEMFromStorage_RejectsMismatchedPair(t *testing.T) {
+	dir := t.TempDir()
+	storage := &certmagic.FileStorage{Path: dir}
+	const domain = "example.test"
+	const issuerKey = "test-issuer"
+	ctx := context.Background()
+
+	certA, _ := generateSelfSignedPair(t, domain)
+	_, keyB := generateSelfSignedPair(t, domain)
+	if err := storage.Store(ctx, certmagic.StorageKeys.SiteCert(issuerKey, domain), certA); err != nil {
+		t.Fatalf("seed cert: %v", err)
+	}
+	if err := storage.Store(ctx, certmagic.StorageKeys.SitePrivateKey(issuerKey, domain), keyB); err != nil {
+		t.Fatalf("seed key: %v", err)
+	}
+
+	m := NewManager(config.CertConfig{})
+	err := m.loadPEMFromStorage(ctx, storage, issuerKey, domain, dir)
+	if err == nil {
+		t.Fatal("expected error for mismatched cert/key pair")
+	}
+	if m.HasCert() {
+		t.Error("manager should not store invalid pair")
+	}
+	_ = filepath.Join(dir, "stub")
+}
+
+// TestACMEFingerprint covers the config-equality logic that decides whether
+// Reconfigure must tear down a running certmagic instance.
+func TestACMEFingerprint(t *testing.T) {
+	base := config.CertConfig{
+		CertMode:    "dns",
+		Domain:      "a.example.com",
+		Email:       "ops@example.com",
+		DNSProvider: "cloudflare",
+		DNSEnv:      map[string]string{"CLOUDFLARE_API_TOKEN": "tok"},
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(*config.CertConfig)
+		differs bool
+	}{
+		{"same", func(*config.CertConfig) {}, false},
+		{"domain", func(c *config.CertConfig) { c.Domain = "b.example.com" }, true},
+		{"mode", func(c *config.CertConfig) { c.CertMode = "http" }, true},
+		{"email", func(c *config.CertConfig) { c.Email = "other@example.com" }, true},
+		{"provider", func(c *config.CertConfig) { c.DNSProvider = "other-provider" }, true},
+		{"http_port", func(c *config.CertConfig) { c.HTTPPort = 8080 }, true},
+		{"env_value", func(c *config.CertConfig) { c.DNSEnv = map[string]string{"CLOUDFLARE_API_TOKEN": "other"} }, true},
+		{"env_key_only", func(c *config.CertConfig) { c.DNSEnv = map[string]string{"OTHER": "tok"} }, true},
+	}
+
+	baseFp := acmeFingerprint(base)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			if tc.mutate != nil {
+				// deep-copy DNSEnv before mutation to avoid sharing
+				cfg.DNSEnv = map[string]string{}
+				for k, v := range base.DNSEnv {
+					cfg.DNSEnv[k] = v
+				}
+				tc.mutate(&cfg)
+			}
+			got := acmeFingerprint(cfg)
+			if (got != baseFp) != tc.differs {
+				t.Errorf("differs=%v but got==base=%v", tc.differs, got == baseFp)
+			}
+		})
+	}
+}
+
+// TestACMEFingerprintEnvOrderStable ensures map iteration order does not
+// affect the fingerprint (must be sorted internally).
+func TestACMEFingerprintEnvOrderStable(t *testing.T) {
+	a := config.CertConfig{
+		CertMode: "dns", Domain: "x", DNSProvider: "p",
+		DNSEnv: map[string]string{"A": "1", "B": "2", "C": "3"},
+	}
+	b := config.CertConfig{
+		CertMode: "dns", Domain: "x", DNSProvider: "p",
+		DNSEnv: map[string]string{"C": "3", "A": "1", "B": "2"},
+	}
+	if acmeFingerprint(a) != acmeFingerprint(b) {
+		t.Fatal("fingerprint not order-independent")
+	}
+}
+
+// TestReconfigureTearDownKeepsCertUntilReady verifies that switching away
+// from ACME does not blank the in-memory cert before the new one is ready,
+// while switching to a no-TLS mode does clear it.
+func TestReconfigureTearDownKeepsCertUntilReady(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := NewManager(config.CertConfig{CertMode: "self", Domain: "x.test", CertDir: dir})
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// Simulate a running ACME instance without touching the network.
+	m.mu.Lock()
+	m.acmeStarted = true
+	m.acmeFingerprint = acmeFingerprint(m.cfg)
+	m.mu.Unlock()
+
+	certPEM, keyPEM := generateSelfSignedPair(t, "x.test")
+	changed, err := m.Reconfigure(ctx, config.CertConfig{
+		CertMode:    "content",
+		CertContent: string(certPEM),
+		KeyContent:  string(keyPEM),
+		CertDir:     dir,
+	})
+	if err != nil {
+		t.Fatalf("reconfigure to content: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected material change")
+	}
+	if string(m.TLSCert().CertPEM) != string(certPEM) {
+		t.Fatal("expected new content cert after reconfigure")
+	}
+	m.mu.Lock()
+	started := m.acmeStarted
+	m.mu.Unlock()
+	if started {
+		t.Fatal("ACME state must be cleared after switching mode")
+	}
+
+	// Switching to none must clear the material.
+	if _, err := m.Reconfigure(ctx, config.CertConfig{CertMode: "none", CertDir: dir}); err != nil {
+		t.Fatalf("reconfigure to none: %v", err)
+	}
+	if m.HasCert() {
+		t.Fatal("none mode must clear cert material")
+	}
+}
+
+// TestAtomicWriteFileConcurrent ensures concurrent writers (renewal callback
+// and Reconfigure) use unique temp files and never fail or leave torn bytes.
+func TestAtomicWriteFileConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cert.pem")
+	payloads := [][]byte{
+		[]byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
+		[]byte("-----BEGIN CERTIFICATE-----\nBBBBBBBB\n-----END CERTIFICATE-----\n"),
+		[]byte("-----BEGIN CERTIFICATE-----\nCCCCCCCCCCCC\n-----END CERTIFICATE-----\n"),
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := atomicWriteFile(path, payloads[i%len(payloads)], 0o600); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("atomicWriteFile: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range payloads {
+		if bytes.Equal(got, want) {
+			return
+		}
+	}
+	t.Fatalf("file contains torn content: %q", got)
+}
+
+// TestManagerConcurrentReconfigureAndRenewal exercises Reconfigure against
+// the lock-free renewal load path and TLSCert readers (run with -race).
+func TestManagerConcurrentReconfigureAndRenewal(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := NewManager(config.CertConfig{CertMode: "self", Domain: "example.test", CertDir: dir})
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// Renewal-style loads persist into a separate dir to avoid file
+	// contention with Reconfigure's self-signed persistence.
+	renewDir := t.TempDir()
+	storage := &certmagic.FileStorage{Path: renewDir}
+	const domain = "example.test"
+	const issuerKey = "test-issuer"
+	certPEM, keyPEM := generateSelfSignedPair(t, domain)
+	if err := storage.Store(ctx, certmagic.StorageKeys.SiteCert(issuerKey, domain), certPEM); err != nil {
+		t.Fatalf("seed cert: %v", err)
+	}
+	if err := storage.Store(ctx, certmagic.StorageKeys.SitePrivateKey(issuerKey, domain), keyPEM); err != nil {
+		t.Fatalf("seed key: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			if err := m.loadPEMFromStorage(ctx, storage, issuerKey, domain, renewDir); err != nil {
+				t.Errorf("renewal load: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = m.TLSCert()
+			_ = m.HasCert()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if _, err := m.Reconfigure(ctx, config.CertConfig{CertMode: "self", Domain: "example.test", CertDir: dir}); err != nil {
+				t.Errorf("reconfigure: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	if !m.HasCert() {
+		t.Fatal("expected valid cert after concurrent operations")
+	}
+}

@@ -1,0 +1,1156 @@
+package machine
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/hexllm/cbnode/internal/monitor"
+	"github.com/hexllm/cbnode/internal/nlog"
+	"github.com/hexllm/cbnode/internal/panel"
+)
+
+// defaultGitHubAPIBase is the public release API for hexllm/cbnode (no token
+// required now that the repository is public).
+const defaultGitHubAPIBase = "https://api.github.com/repos/hexllm/cbnode"
+
+// agentOpOutputLimit caps AgentAck.Output at 32KB; longer output is truncated
+// keeping the tail (the most recent / most relevant lines).
+const agentOpOutputLimit = 32 * 1024
+
+// Whitelisted agent.op action names.
+const (
+	ActionSysinfo    = "sysinfo"
+	ActionLogs       = "logs"
+	ActionProbe      = "probe"
+	ActionSysUpgrade = "sys_upgrade"
+	ActionUpgrade    = "upgrade"
+	ActionReboot     = "reboot"
+	ActionUninstall  = "uninstall"
+)
+
+// AgentOpRequest is one panel → machine agent.op request.
+type AgentOpRequest struct {
+	RequestID string
+	Action    string
+	Params    map[string]any
+}
+
+// agentOpSpec describes one whitelisted action: its overall timeout, whether it
+// needs the single-machine maintenance lock, and its handler.
+type agentOpSpec struct {
+	timeout     time.Duration
+	maintenance bool
+	handler     func(a *AgentOps, ctx context.Context, req AgentOpRequest)
+}
+
+// agentOpRegistry is the extensible whitelist of remote operations. Adding a new
+// action means adding one entry here plus a handler method.
+var agentOpRegistry = map[string]agentOpSpec{
+	ActionSysinfo:    {15 * time.Second, false, (*AgentOps).runSysinfo},
+	ActionLogs:       {15 * time.Second, false, (*AgentOps).runLogs},
+	ActionProbe:      {15 * time.Second, false, (*AgentOps).runProbe},
+	ActionSysUpgrade: {10 * time.Minute, true, (*AgentOps).runSysUpgrade},
+	ActionUpgrade:    {120 * time.Second, true, (*AgentOps).runUpgrade},
+	ActionReboot:     {30 * time.Second, true, (*AgentOps).runReboot},
+	ActionUninstall:  {60 * time.Second, true, (*AgentOps).runUninstall},
+}
+
+// AgentOps executes the whitelisted agent.op actions received over the machine
+// WS connection and reports agent.ack receipts back to the panel. Every
+// side-effecting dependency (exit, command execution, executable path, release
+// API base, HTTP client, filesystem sources, uninstall paths, probe dialer) is
+// injectable so unit tests never exit the process, run real system commands or
+// touch the real filesystem/GitHub/network.
+type AgentOps struct {
+	ws             *panel.WSClient
+	currentVersion string
+
+	requestExit    func(code int)
+	stopNodes      func()
+	executablePath func() (string, error)
+	apiBase        string
+	httpClient     *http.Client
+	flushDelay     time.Duration
+	ackTimeout     time.Duration
+
+	// execCommand runs an external command, returning combined output, exit
+	// code and error. lookPath resolves a binary on PATH.
+	execCommand func(ctx context.Context, name string, args ...string) (string, int, error)
+	lookPath    func(name string) (string, error)
+
+	// Filesystem sources for sysinfo / sys_upgrade.
+	osReleasePath      string
+	procRoot           string
+	rebootRequiredPath string
+	certDirs           func() []string
+	collectResources   func() (memTotal, memUsed, diskTotal, diskUsed uint64)
+
+	// Hardcoded uninstall whitelist paths (injectable for tests only).
+	servicePath string
+	etcDir      string
+
+	// Probe dependencies (pure Go, no shell).
+	probeDial      func(network, address string, timeout time.Duration) (net.Conn, error)
+	probeResolve   func(ctx context.Context, host string) ([]string, error)
+	probeEgressURL string
+	probeSites     []string
+
+	// maintenance is the single-machine lock shared by the long-running /
+	// interrupting actions (sys_upgrade, upgrade, reboot, uninstall).
+	maintenance atomic.Bool
+}
+
+// defaultProbeSites are the common sites checked by the default outbound probe.
+var defaultProbeSites = []string{
+	"www.google.com:443",
+	"1.1.1.1:443",
+	"github.com:443",
+	"www.youtube.com:443",
+	"api.openai.com:443",
+}
+
+// NewAgentOps creates an AgentOps with production defaults.
+func NewAgentOps(ws *panel.WSClient, currentVersion string) *AgentOps {
+	return &AgentOps{
+		ws:             ws,
+		currentVersion: currentVersion,
+		requestExit:    os.Exit,
+		stopNodes:      func() {},
+		executablePath: defaultExecutablePath,
+		apiBase:        defaultGitHubAPIBase,
+		httpClient:     &http.Client{Timeout: 120 * time.Second},
+		flushDelay:     time.Second,
+		ackTimeout:     3 * time.Second,
+		execCommand:    defaultExecCommand,
+		lookPath:       exec.LookPath,
+
+		osReleasePath:      "/etc/os-release",
+		procRoot:           "/proc",
+		rebootRequiredPath: "/var/run/reboot-required",
+		certDirs:           func() []string { return []string{"/etc/cbnode/certs"} },
+		collectResources:   defaultCollectResources,
+
+		servicePath: "/etc/systemd/system/cbnode.service",
+		etcDir:      "/etc/cbnode",
+
+		probeDial:      defaultProbeDial,
+		probeResolve:   defaultProbeResolve,
+		probeEgressURL: "https://www.cloudflare.com/cdn-cgi/trace",
+		probeSites:     defaultProbeSites,
+	}
+}
+
+// HandleOp dispatches one agent.op request through the whitelist registry.
+// Unknown actions are rejected with an unsupported ack. Maintenance actions
+// share a single concurrency lock; a duplicate is rejected immediately.
+func (a *AgentOps) HandleOp(req AgentOpRequest) {
+	spec, ok := agentOpRegistry[req.Action]
+	if !ok {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "unsupported",
+			Message: fmt.Sprintf("unknown action %q", req.Action),
+		})
+		return
+	}
+	if spec.maintenance {
+		if !a.maintenance.CompareAndSwap(false, true) {
+			a.sendAck(panel.AgentAck{
+				RequestID: req.RequestID, Action: req.Action, Status: "failed",
+				Message: "another maintenance operation is already running",
+			})
+			return
+		}
+		defer a.maintenance.Store(false)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), spec.timeout)
+	defer cancel()
+	spec.handler(a, ctx, req)
+}
+
+func (a *AgentOps) sendAck(ack panel.AgentAck) {
+	ack.CurrentVersion = a.currentVersion
+	ack.Output = truncateTail(ack.Output, agentOpOutputLimit)
+	if a.ws != nil {
+		a.ws.SendAgentAck(ack, a.ackTimeout)
+	}
+	nlog.Core().Info("agent ack", "action", ack.Action, "status", ack.Status,
+		"request_id", ack.RequestID, "message", ack.Message)
+}
+
+func (a *AgentOps) waitFlush() {
+	if a.flushDelay > 0 {
+		time.Sleep(a.flushDelay)
+	}
+}
+
+// truncateTail keeps the last limit bytes of s (used for the 32KB output cap).
+func truncateTail(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	return s[len(s)-limit:]
+}
+
+// ─── sysinfo ────────────────────────────────────────────────────────────────
+
+func (a *AgentOps) runSysinfo(ctx context.Context, req AgentOpRequest) {
+	start := time.Now()
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "os: %s\n", readOSRelease(a.osReleasePath))
+	fmt.Fprintf(&sb, "kernel: %s\n", readProcFile(a.procRoot, "sys/kernel/osrelease"))
+	fmt.Fprintf(&sb, "uptime: %s\n", readHostUptime(a.procRoot))
+	fmt.Fprintf(&sb, "tcp_congestion_control: %s\n", readProcFile(a.procRoot, "sys/net/ipv4/tcp_congestion_control"))
+	rebootRequired := fileExists(a.rebootRequiredPath)
+	fmt.Fprintf(&sb, "reboot_required: %t\n", rebootRequired)
+
+	memTotal, memUsed, diskTotal, diskUsed := a.collectResources()
+	fmt.Fprintf(&sb, "mem_total: %s\n", formatHumanBytes(memTotal))
+	fmt.Fprintf(&sb, "mem_used: %s\n", formatHumanBytes(memUsed))
+	fmt.Fprintf(&sb, "mem_free: %s\n", formatHumanBytes(subBytes(memTotal, memUsed)))
+	fmt.Fprintf(&sb, "disk_total: %s\n", formatHumanBytes(diskTotal))
+	fmt.Fprintf(&sb, "disk_used: %s\n", formatHumanBytes(diskUsed))
+	fmt.Fprintf(&sb, "disk_free: %s\n", formatHumanBytes(subBytes(diskTotal, diskUsed)))
+
+	certs := scanCertDirs(a.certDirs())
+	if len(certs) == 0 {
+		sb.WriteString("certs: none\n")
+	} else {
+		for _, c := range certs {
+			fmt.Fprintf(&sb, "cert: %s not_after=%s\n", c.domain, c.notAfter.UTC().Format(time.RFC3339))
+		}
+	}
+
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: "succeeded",
+		Message: "sysinfo collected", Output: sb.String(),
+		RebootRequired: rebootRequired, DurationMS: time.Since(start).Milliseconds(),
+	})
+}
+
+func subBytes(total, used uint64) uint64 {
+	if used > total {
+		return 0
+	}
+	return total - used
+}
+
+func formatHumanBytes(b uint64) string {
+	const (
+		kb = 1024
+		mb = 1024 * kb
+		gb = 1024 * mb
+	)
+	switch {
+	case b >= gb:
+		return fmt.Sprintf("%.2f GB", float64(b)/float64(gb))
+	case b >= mb:
+		return fmt.Sprintf("%.1f MB", float64(b)/float64(mb))
+	case b >= kb:
+		return fmt.Sprintf("%.1f KB", float64(b)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func defaultCollectResources() (memTotal, memUsed, diskTotal, diskUsed uint64) {
+	s := monitor.Collect()
+	return s.MemTotal, s.MemUsed, s.DiskTotal, s.DiskUsed
+}
+
+func readOSRelease(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "unknown"
+	}
+	var pretty, name, version string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "PRETTY_NAME="):
+			pretty = unquoteOSRelease(strings.TrimPrefix(line, "PRETTY_NAME="))
+		case strings.HasPrefix(line, "NAME="):
+			name = unquoteOSRelease(strings.TrimPrefix(line, "NAME="))
+		case strings.HasPrefix(line, "VERSION_ID="):
+			version = unquoteOSRelease(strings.TrimPrefix(line, "VERSION_ID="))
+		}
+	}
+	if pretty != "" {
+		return pretty
+	}
+	if name != "" {
+		if version != "" {
+			return name + " " + version
+		}
+		return name
+	}
+	return "unknown"
+}
+
+func unquoteOSRelease(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func readProcFile(root, rel string) string {
+	data, err := os.ReadFile(filepath.Join(root, rel))
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// readHostUptime reads the host's Linux /proc/uptime and formats it for the
+// sysinfo report. The file contains "<uptime_sec> <idle_sec>"; only the first
+// field (host uptime) is used. This is deliberately not monitor.Collect():
+// that reports the cbnode process uptime, not the system uptime.
+func readHostUptime(procRoot string) string {
+	data, err := os.ReadFile(filepath.Join(procRoot, "uptime"))
+	if err != nil {
+		return "unknown"
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return "unknown"
+	}
+	seconds, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 ||
+		seconds > float64(math.MaxInt64) {
+		return "unknown"
+	}
+	return formatUptime(int64(seconds))
+}
+
+// formatUptime renders whole seconds as a compact human-readable duration:
+// "12d 3h 45m", "3h 45m", "45m", or "45s" below one minute.
+func formatUptime(seconds int64) string {
+	if seconds < 0 {
+		return "unknown"
+	}
+	if seconds < 60 {
+		return fmt.Sprintf("%ds", seconds)
+	}
+	days := seconds / 86400
+	hours := (seconds % 86400) / 3600
+	minutes := (seconds % 3600) / 60
+
+	var parts []string
+	if days > 0 {
+		parts = append(parts, fmt.Sprintf("%dd", days))
+	}
+	if hours > 0 {
+		parts = append(parts, fmt.Sprintf("%dh", hours))
+	}
+	if minutes > 0 {
+		parts = append(parts, fmt.Sprintf("%dm", minutes))
+	}
+	if len(parts) == 0 {
+		return "0s"
+	}
+	return strings.Join(parts, " ")
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// agentCertInfo is one issued certificate discovered under a cert dir.
+type agentCertInfo struct {
+	domain   string
+	notAfter time.Time
+}
+
+// scanCertDirs walks the given cert directories (bounded depth / file count)
+// and collects the domain + expiry of every PEM certificate found. It reads
+// both the cbnode cert.pem layout and certmagic's certificates/<issuer>/<domain>
+// *.crt layout. Best-effort: unreadable entries are skipped.
+func scanCertDirs(dirs []string) []agentCertInfo {
+	seen := make(map[string]time.Time)
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		files := 0
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				rel, _ := filepath.Rel(dir, path)
+				if rel != "." && strings.Count(rel, string(os.PathSeparator)) >= 4 {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			name := d.Name()
+			if name != "cert.pem" && !strings.HasSuffix(name, ".crt") {
+				return nil
+			}
+			files++
+			if files > 200 {
+				return filepath.SkipAll
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || len(data) > 1<<20 {
+				return nil
+			}
+			for {
+				block, rest := pem.Decode(data)
+				if block == nil {
+					break
+				}
+				data = rest
+				if block.Type != "CERTIFICATE" {
+					continue
+				}
+				cert, err := x509.ParseCertificate(block.Bytes)
+				if err != nil {
+					continue
+				}
+				domains := cert.DNSNames
+				if len(domains) == 0 && cert.Subject.CommonName != "" {
+					domains = []string{cert.Subject.CommonName}
+				}
+				for _, domain := range domains {
+					if prev, ok := seen[domain]; !ok || cert.NotAfter.After(prev) {
+						seen[domain] = cert.NotAfter
+					}
+				}
+			}
+			return nil
+		})
+	}
+	out := make([]agentCertInfo, 0, len(seen))
+	for domain, notAfter := range seen {
+		out = append(out, agentCertInfo{domain: domain, notAfter: notAfter})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].domain < out[j].domain })
+	return out
+}
+
+// ─── logs ───────────────────────────────────────────────────────────────────
+
+func (a *AgentOps) runLogs(ctx context.Context, req AgentOpRequest) {
+	start := time.Now()
+	lines := paramInt(req.Params, "lines", 100)
+	if lines < 50 {
+		lines = 50
+	}
+	if lines > 300 {
+		lines = 300
+	}
+	if _, err := a.lookPath("journalctl"); err != nil {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "unsupported",
+			Message: "journalctl not available", DurationMS: time.Since(start).Milliseconds(),
+		})
+		return
+	}
+	output, code, err := a.execCommand(ctx, "journalctl", "-u", "cbnode", "-n", strconv.Itoa(lines), "--no-pager")
+	output = maskSecrets(output)
+	status, message := "succeeded", fmt.Sprintf("last %d log lines", lines)
+	if err != nil || code != 0 {
+		status, message = "failed", fmt.Sprintf("journalctl exited with code %d", code)
+	}
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: status, Message: message,
+		Output: output, ExitCode: code, DurationMS: time.Since(start).Milliseconds(),
+	})
+}
+
+// Secret-masking patterns: key=value (env / slog / URL query) and JSON
+// "key": "value" forms whose key contains token/secret/password/apikey/psk.
+var (
+	secretKVRE   = regexp.MustCompile(`(?i)([a-z0-9_]*(?:token|secret|password|api_?key|psk)[a-z0-9_]*=)[^\s&"']+`)
+	secretJSONRE = regexp.MustCompile(`(?i)("[a-z0-9_]*(?:token|secret|password|api_?key|psk)[a-z0-9_]*"\s*:\s*")[^"]*(")`)
+)
+
+func maskSecrets(s string) string {
+	s = secretKVRE.ReplaceAllString(s, "${1}***")
+	s = secretJSONRE.ReplaceAllString(s, "${1}***${2}")
+	return s
+}
+
+// ─── probe ──────────────────────────────────────────────────────────────────
+
+func (a *AgentOps) runProbe(ctx context.Context, req AgentOpRequest) {
+	start := time.Now()
+	target := paramString(req.Params, "target")
+	var output, message, status string
+	if target == "" {
+		output = a.probeDefault(ctx)
+		status, message = "succeeded", "outbound probe completed"
+	} else {
+		var ok bool
+		output, message, ok = a.probeTarget(ctx, target)
+		if ok {
+			status = "succeeded"
+		} else {
+			status = "failed"
+		}
+	}
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: status, Message: message,
+		Output: output, DurationMS: time.Since(start).Milliseconds(),
+	})
+}
+
+// probeDefault fetches the egress IPv4/IPv6 concurrently and measures TCP/TLS
+// connect latency to the common sites concurrently (3s budget each).
+func (a *AgentOps) probeDefault(ctx context.Context) string {
+	var sb strings.Builder
+
+	type ipResult struct{ network, ip, errStr string }
+	ipCh := make(chan ipResult, 2)
+	for _, network := range []string{"tcp4", "tcp6"} {
+		go func(network string) {
+			ip, err := a.fetchEgressIP(ctx, network)
+			r := ipResult{network: network, ip: ip}
+			if err != nil {
+				r.errStr = err.Error()
+			}
+			ipCh <- r
+		}(network)
+	}
+	ips := make(map[string]ipResult, 2)
+	for i := 0; i < 2; i++ {
+		r := <-ipCh
+		ips[r.network] = r
+	}
+	for _, network := range []string{"tcp4", "tcp6"} {
+		r := ips[network]
+		label := "egress_ipv4"
+		if network == "tcp6" {
+			label = "egress_ipv6"
+		}
+		if r.errStr != "" {
+			fmt.Fprintf(&sb, "%s: unavailable (%s)\n", label, r.errStr)
+		} else {
+			fmt.Fprintf(&sb, "%s: %s\n", label, r.ip)
+		}
+	}
+
+	type siteResult struct {
+		addr   string
+		ms     float64
+		errStr string
+	}
+	sites := a.probeSites
+	results := make([]siteResult, len(sites))
+	var wg sync.WaitGroup
+	for i, addr := range sites {
+		wg.Add(1)
+		go func(i int, addr string) {
+			defer wg.Done()
+			d, err := a.probeSiteTLS(ctx, addr)
+			if err != nil {
+				results[i] = siteResult{addr: addr, errStr: err.Error()}
+			} else {
+				results[i] = siteResult{addr: addr, ms: float64(d.Microseconds()) / 1000.0}
+			}
+		}(i, addr)
+	}
+	wg.Wait()
+	for _, r := range results {
+		if r.errStr != "" {
+			fmt.Fprintf(&sb, "site %s: error (%s)\n", r.addr, r.errStr)
+		} else {
+			fmt.Fprintf(&sb, "site %s: %.1fms\n", r.addr, r.ms)
+		}
+	}
+	return sb.String()
+}
+
+// fetchEgressIP queries the lightweight trace endpoint forcing the given IP
+// family (tcp4 / tcp6) with a 3s budget.
+func (a *AgentOps) fetchEgressIP(ctx context.Context, network string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, addr)
+		},
+		TLSHandshakeTimeout: 3 * time.Second,
+		// One-shot probe: never pool idle connections, and release any that
+		// linger so repeated probes do not accumulate sockets/goroutines.
+		DisableKeepAlives: true,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: transport,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.probeEgressURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return "", err
+	}
+	text := strings.TrimSpace(string(body))
+	ip := text
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "ip=") {
+			ip = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+			break
+		}
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return "", fmt.Errorf("invalid egress ip %q", ip)
+	}
+	return addr.String(), nil
+}
+
+// probeSiteTLS measures TCP + TLS handshake latency to addr (3s budget).
+func (a *AgentOps) probeSiteTLS(ctx context.Context, addr string) (time.Duration, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	conn, err := a.probeDial("tcp", addr, 3*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: host})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return 0, err
+	}
+	return time.Since(start), nil
+}
+
+// probeTarget resolves the custom target once, then runs 5 serial TCP connects
+// (1s each, 100ms apart) and reports success/loss and min/avg/max latency.
+func (a *AgentOps) probeTarget(ctx context.Context, target string) (output, message string, ok bool) {
+	host, port, err := splitProbeTarget(target)
+	if err != nil {
+		return "", err.Error(), false
+	}
+	var ip string
+	if addr, err := netip.ParseAddr(host); err == nil {
+		ip = addr.String()
+	} else {
+		ips, err := a.probeResolve(ctx, host)
+		if err != nil {
+			return "", fmt.Sprintf("dns lookup failed: %v", err), false
+		}
+		if len(ips) == 0 {
+			return "", "dns lookup returned no addresses", false
+		}
+		ip = ips[0]
+	}
+	address := net.JoinHostPort(ip, strconv.Itoa(port))
+
+	const attempts = 5
+	var latencies []float64
+	success := 0
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+			}
+		}
+		start := time.Now()
+		conn, err := a.probeDial("tcp", address, time.Second)
+		if err == nil {
+			latencies = append(latencies, float64(time.Since(start).Microseconds())/1000.0)
+			success++
+			conn.Close()
+		}
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "target: %s\n", target)
+	fmt.Fprintf(&sb, "resolved_ip: %s\n", ip)
+	fmt.Fprintf(&sb, "success: %d/%d\n", success, attempts)
+	fmt.Fprintf(&sb, "loss_rate: %.1f%%\n", float64(attempts-success)/float64(attempts)*100)
+	if len(latencies) > 0 {
+		min, max, sum := latencies[0], latencies[0], 0.0
+		for _, l := range latencies {
+			if l < min {
+				min = l
+			}
+			if l > max {
+				max = l
+			}
+			sum += l
+		}
+		fmt.Fprintf(&sb, "latency_ms min/avg/max: %.1f/%.1f/%.1f\n", min, sum/float64(len(latencies)), max)
+	} else {
+		sb.WriteString("latency_ms min/avg/max: n/a\n")
+	}
+	if success == 0 {
+		return sb.String(), "all 5 connection attempts failed", false
+	}
+	return sb.String(), fmt.Sprintf("success %d/%d", success, attempts), true
+}
+
+// splitProbeTarget parses "host:port" or a bare host/IP (default port 443),
+// strictly validating the host and the port range 1..65535.
+func splitProbeTarget(target string) (string, int, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", 0, fmt.Errorf("invalid target: empty")
+	}
+	if addr, err := netip.ParseAddr(target); err == nil {
+		return addr.String(), 443, nil
+	}
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		host, portStr = target, "443"
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("invalid target port: %q", portStr)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.String(), port, nil
+	}
+	if !isValidProbeHost(host) {
+		return "", 0, fmt.Errorf("invalid target host: %q", host)
+	}
+	return host, port, nil
+}
+
+func isValidProbeHost(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func defaultProbeDial(network, address string, timeout time.Duration) (net.Conn, error) {
+	return net.DialTimeout(network, address, timeout)
+}
+
+func defaultProbeResolve(ctx context.Context, host string) ([]string, error) {
+	return net.DefaultResolver.LookupHost(ctx, host)
+}
+
+// ─── sys_upgrade ────────────────────────────────────────────────────────────
+
+func (a *AgentOps) runSysUpgrade(ctx context.Context, req AgentOpRequest) {
+	start := time.Now()
+	if _, err := a.lookPath("apt-get"); err != nil {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "unsupported",
+			Message: "apt-get not available", DurationMS: time.Since(start).Milliseconds(),
+		})
+		return
+	}
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: "running",
+		Message: "system upgrade started", DurationMS: time.Since(start).Milliseconds(),
+	})
+
+	out1, code1, err1 := a.execCommand(ctx, "apt-get", "update")
+	if err1 != nil || code1 != 0 {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "failed",
+			Message: fmt.Sprintf("apt-get update exited with code %d", code1),
+			Output:  out1, ExitCode: code1, DurationMS: time.Since(start).Milliseconds(),
+		})
+		return
+	}
+	out2, code2, err2 := a.execCommand(ctx, "apt-get", "-y",
+		"-o", "Dpkg::Options::=--force-confdef",
+		"-o", "Dpkg::Options::=--force-confold",
+		"full-upgrade")
+	rebootRequired := fileExists(a.rebootRequiredPath)
+	status, message := "succeeded", "system upgrade completed"
+	if err2 != nil || code2 != 0 {
+		status, message = "failed", fmt.Sprintf("apt-get full-upgrade exited with code %d", code2)
+	}
+	// Never auto-reboot the host; only report reboot_required.
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: status, Message: message,
+		Output: out1 + "\n" + out2, ExitCode: code2, RebootRequired: rebootRequired,
+		DurationMS: time.Since(start).Milliseconds(),
+	})
+}
+
+// ─── upgrade (self-upgrade from GitHub release) ─────────────────────────────
+
+func (a *AgentOps) runUpgrade(ctx context.Context, req AgentOpRequest) {
+	start := time.Now()
+	version := paramString(req.Params, "version")
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: "running",
+		Message: "downloading release", TargetVersion: version,
+		DurationMS: time.Since(start).Milliseconds(),
+	})
+	fail := func(msg string) {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "failed",
+			Message: msg, TargetVersion: version, DurationMS: time.Since(start).Milliseconds(),
+		})
+	}
+
+	tag, assetURL, checksumURL, err := a.resolveRelease(version)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	assetName := releaseAssetName()
+	expected, err := a.fetchChecksum(checksumURL, assetName)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	exePath, err := a.executablePath()
+	if err != nil {
+		fail(fmt.Sprintf("resolve executable: %v", err))
+		return
+	}
+	tmpPath, err := a.downloadAndVerify(ctx, assetURL, exePath, expected)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		os.Remove(tmpPath)
+		fail(fmt.Sprintf("chmod new binary: %v", err))
+		return
+	}
+	if err := os.Rename(tmpPath, exePath); err != nil {
+		os.Remove(tmpPath)
+		fail(fmt.Sprintf("replace binary: %v", err))
+		return
+	}
+
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: "succeeded",
+		Message: "upgraded; restarting", TargetVersion: tag,
+		DurationMS: time.Since(start).Milliseconds(),
+	})
+	a.waitFlush()
+	nlog.Core().Info("agent: exiting for upgrade", "target_version", tag)
+	a.requestExit(0)
+}
+
+// releaseAssetName matches the CI release artifact naming: cbnode-<goos>-<goarch>
+// (e.g. cbnode-linux-amd64). See .github/workflows/ci.yml and Makefile.
+func releaseAssetName() string {
+	return fmt.Sprintf("cbnode-%s-%s", runtime.GOOS, runtime.GOARCH)
+}
+
+type githubRelease struct {
+	TagName string `json:"tag_name"`
+	Assets  []struct {
+		Name               string `json:"name"`
+		BrowserDownloadURL string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+func (a *AgentOps) resolveRelease(version string) (tag, assetURL, checksumURL string, err error) {
+	endpoint := a.apiBase + "/releases/latest"
+	if v := strings.TrimSpace(version); v != "" {
+		endpoint = a.apiBase + "/releases/tags/" + url.PathEscape(v)
+	}
+	var rel githubRelease
+	if err := a.getJSON(endpoint, &rel); err != nil {
+		return "", "", "", fmt.Errorf("release lookup: %w", err)
+	}
+	assetName := releaseAssetName()
+	for _, as := range rel.Assets {
+		switch as.Name {
+		case assetName:
+			assetURL = as.BrowserDownloadURL
+		case "checksums.txt":
+			checksumURL = as.BrowserDownloadURL
+		}
+	}
+	if assetURL == "" {
+		return "", "", "", fmt.Errorf("release %s has no asset %q", rel.TagName, assetName)
+	}
+	if checksumURL == "" {
+		return "", "", "", fmt.Errorf("release %s has no checksums.txt asset", rel.TagName)
+	}
+	return rel.TagName, assetURL, checksumURL, nil
+}
+
+func (a *AgentOps) getJSON(endpoint string, out any) error {
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, endpoint, strings.TrimSpace(string(body)))
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// fetchChecksum downloads checksums.txt and returns the lowercase SHA256 for
+// assetName. The file uses standard sha256sum output: "<hex>  <filename>".
+func (a *AgentOps) fetchChecksum(checksumURL, assetName string) (string, error) {
+	data, err := a.downloadBytes(checksumURL)
+	if err != nil {
+		return "", fmt.Errorf("download checksums: %w", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[len(fields)-1], "*")
+		if name == assetName {
+			sum := strings.ToLower(fields[0])
+			if len(sum) != 64 {
+				return "", fmt.Errorf("invalid checksum for %s", assetName)
+			}
+			return sum, nil
+		}
+	}
+	return "", fmt.Errorf("checksums.txt has no entry for %s", assetName)
+}
+
+func (a *AgentOps) downloadBytes(endpoint string) ([]byte, error) {
+	resp, err := a.httpClient.Get(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, endpoint)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+}
+
+// downloadAndVerify streams the asset into a temp file beside exePath while
+// hashing it, then compares the SHA256 to expected. On any error the temp file
+// is removed and the current executable is left untouched. The request inherits
+// the operation ctx and the body is capped at 256 MiB.
+func (a *AgentOps) downloadAndVerify(ctx context.Context, assetURL, exePath, expected string) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(exePath), ".cbnode-upgrade-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp binary: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(tmpPath)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
+	if err != nil {
+		cleanup()
+		return "", fmt.Errorf("download binary: %w", err)
+	}
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		cleanup()
+		return "", fmt.Errorf("download binary: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		cleanup()
+		return "", fmt.Errorf("download binary: HTTP %d from %s", resp.StatusCode, assetURL)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, 256<<20)); err != nil {
+		cleanup()
+		return "", fmt.Errorf("write binary: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return "", fmt.Errorf("close temp binary: %w", err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, expected) {
+		os.Remove(tmpPath)
+		return "", fmt.Errorf("checksum mismatch: got %s, want %s", got, expected)
+	}
+	return tmpPath, nil
+}
+
+// defaultExecutablePath resolves the real running binary (following symlinks)
+// so the upgrade replaces the actual file systemd launched.
+func defaultExecutablePath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(exe)
+}
+
+// ─── reboot ─────────────────────────────────────────────────────────────────
+
+func (a *AgentOps) runReboot(ctx context.Context, req AgentOpRequest) {
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: "accepted",
+		Message: "rebooting host",
+	})
+	a.waitFlush()
+	a.stopNodes()
+	// Best-effort flush of filesystem buffers before rebooting.
+	_, _, _ = a.execCommand(ctx, "sync")
+	_, _, err := a.execCommand(ctx, "systemctl", "reboot")
+	if err != nil {
+		_, _, err = a.execCommand(ctx, "/sbin/reboot")
+	}
+	if err != nil {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "failed",
+			Message: fmt.Sprintf("reboot command failed: %v", err),
+		})
+		return
+	}
+	nlog.Core().Info("agent: reboot issued")
+	a.requestExit(0)
+}
+
+// ─── uninstall ──────────────────────────────────────────────────────────────
+
+func (a *AgentOps) runUninstall(ctx context.Context, req AgentOpRequest) {
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: "accepted",
+		Message: "uninstalling cbnode",
+	})
+	a.waitFlush()
+	a.stopNodes()
+
+	var errs []string
+	runCmd := func(name string, args ...string) {
+		if _, _, err := a.execCommand(ctx, name, args...); err != nil {
+			errs = append(errs, fmt.Sprintf("%s %s: %v", name, strings.Join(args, " "), err))
+		}
+	}
+	remove := func(path string) {
+		if err := os.RemoveAll(path); err != nil {
+			errs = append(errs, fmt.Sprintf("remove %s: %v", path, err))
+		}
+	}
+
+	// Hardcoded whitelist cleanup; disable first so systemd does not relaunch.
+	runCmd("systemctl", "disable", "cbnode.service")
+	remove(a.servicePath)
+	runCmd("systemctl", "daemon-reload")
+	remove(a.etcDir)
+	if exe, err := a.executablePath(); err == nil {
+		remove(exe)
+	} else {
+		errs = append(errs, fmt.Sprintf("resolve executable: %v", err))
+	}
+
+	status, message := "succeeded", "cbnode uninstalled"
+	if len(errs) > 0 {
+		status, message = "failed", strings.Join(errs, "; ")
+	}
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: status, Message: message,
+	})
+	a.waitFlush()
+	nlog.Core().Info("agent: exiting after uninstall")
+	a.requestExit(0)
+}
+
+// ─── command execution & param helpers ──────────────────────────────────────
+
+// defaultExecCommand runs a command with DEBIAN_FRONTEND=noninteractive so
+// apt-get never prompts. Returns combined output, exit code (-1 on spawn
+// failure) and error.
+func defaultExecCommand(ctx context.Context, name string, args ...string) (string, int, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else {
+			code = -1
+		}
+	}
+	return string(out), code, err
+}
+
+func paramString(params map[string]any, key string) string {
+	if v, ok := params[key]; ok {
+		if s, ok := v.(string); ok {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func paramInt(params map[string]any, key string, def int) int {
+	v, ok := params[key]
+	if !ok {
+		return def
+	}
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case int64:
+		return int(t)
+	case json.Number:
+		if n, err := t.Int64(); err == nil {
+			return int(n)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(t)); err == nil {
+			return n
+		}
+	}
+	return def
+}

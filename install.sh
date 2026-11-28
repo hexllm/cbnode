@@ -1,0 +1,791 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+APP_NAME="cbnode"
+INSTALL_ROOT="/etc/cbnode"
+BACKUP_DIR="${INSTALL_ROOT}/backups"
+CONFIG_FILE="${INSTALL_ROOT}/config.yml"
+CREDENTIALS_FILE="${INSTALL_ROOT}/credentials.env"
+BINARY_PATH="/usr/local/bin/cbnode"
+SERVICE_NAME="cbnode.service"
+SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
+INSTALLER_COPY_PATH="${INSTALL_ROOT}/install.sh"
+DEFAULT_HEALTH_PORT=65530
+DEFAULT_ACTION="install"
+DEFAULT_RELEASE_VERSION="latest"
+DEFAULT_DOWNLOAD_BASE="https://github.com/hexllm/cbnode/releases"
+GITHUB_REPO="hexllm/cbnode"
+GITHUB_API_BASE="https://api.github.com/repos/${GITHUB_REPO}"
+
+ACTION="${DEFAULT_ACTION}"
+PANEL_URL=""
+TOKEN=""
+GH_TOKEN_ARG=""
+GH_TOKEN_VALUE=""
+MACHINE_ID=""
+RELEASE_VERSION="${DEFAULT_RELEASE_VERSION}"
+HEALTH_PORT="${DEFAULT_HEALTH_PORT}"
+HEALTH_PORT_SET=0
+HEALTH_ENABLED=1
+RUNTIME_GOMEMLIMIT=""
+RUNTIME_GOGC=""
+BINARY_SOURCE=""
+CBNODE_DOWNLOADED=0
+REFRESH_BINARY_ONLY=0
+PURGE=0
+YES=0
+ARCH=""
+OS=""
+DOWNLOAD_URL=""
+TMP_DIR=""
+BACKUP_PATH=""
+SERVICE_EXISTED=0
+CLEANUP_DONE=0
+
+log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
+log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
+log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
+log_step()  { echo -e "${CYAN}[STEP]${NC} ${BOLD}$1${NC}"; }
+
+cleanup_tmp() {
+    if [ "$CLEANUP_DONE" -eq 1 ]; then
+        return
+    fi
+    CLEANUP_DONE=1
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+
+load_health_port_from_config() {
+    local cfg_path="$1"
+    if [ ! -f "$cfg_path" ]; then
+        return
+    fi
+    local parsed
+    parsed=$(grep -m1 -E '^[[:space:]]*health_port:' "$cfg_path" 2>/dev/null \
+        | sed -E 's/^[^:]+:[[:space:]]*//' | tr -cd '0-9' || true)
+    if [ -z "$parsed" ]; then
+        # Config default is 0 (disabled) when the key is absent.
+        HEALTH_ENABLED=0
+        return
+    fi
+    if [ "$parsed" -ge 0 ] 2>/dev/null; then
+        HEALTH_PORT="$parsed"
+        if [ "$HEALTH_PORT" -eq 0 ]; then
+            HEALTH_ENABLED=0
+        else
+            HEALTH_ENABLED=1
+        fi
+    fi
+}
+
+rollback_install() {
+    log_warn "Rolling back installation"
+    if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
+        if [ -f "$BACKUP_PATH/cbnode" ]; then
+            install -m 755 "$BACKUP_PATH/cbnode" "$BINARY_PATH"
+        else
+            rm -f "$BINARY_PATH"
+        fi
+        if [ -f "$BACKUP_PATH/config.yml" ]; then
+            install -m 600 "$BACKUP_PATH/config.yml" "$CONFIG_FILE"
+        else
+            rm -f "$CONFIG_FILE"
+        fi
+        if [ -f "$BACKUP_PATH/credentials.env" ]; then
+            install -m 600 "$BACKUP_PATH/credentials.env" "$CREDENTIALS_FILE"
+        else
+            rm -f "$CREDENTIALS_FILE"
+        fi
+        if [ -f "$BACKUP_PATH/${SERVICE_NAME}" ]; then
+            install -m 644 "$BACKUP_PATH/${SERVICE_NAME}" "$SERVICE_PATH"
+        else
+            rm -f "$SERVICE_PATH"
+        fi
+    fi
+    load_health_port_from_config "$CONFIG_FILE"
+    systemctl daemon-reload || true
+    if [ "$SERVICE_EXISTED" -eq 1 ] || [ -f "$SERVICE_PATH" ]; then
+        systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+        if ! wait_for_health; then
+            log_error "Rollback completed but restored service did not become healthy"
+            show_recent_logs
+            return 1
+        fi
+    else
+        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
+    log_warn "Rollback complete"
+}
+
+on_error() {
+    local exit_code=$?
+    local line_no=${1:-unknown}
+    if [ "$exit_code" -ne 0 ]; then
+        log_error "Install failed at line ${line_no} (exit=${exit_code})"
+        if [ -n "$BACKUP_PATH" ]; then
+            rollback_install || true
+        fi
+    fi
+    cleanup_tmp
+    exit "$exit_code"
+}
+trap 'on_error $LINENO' ERR
+trap cleanup_tmp EXIT
+
+usage() {
+    cat <<'HELP'
+
+  cbnode Installer (single-machine Machine mode)
+
+  ACTIONS:
+    install      Install or update the binary and restart the service (default)
+    uninstall    Remove the service and binary (config kept unless --purge)
+
+  INSTALL OPTIONS:
+    --panel, -a        Panel URL
+    --machine-id       Machine ID (positive integer)
+    --token, -t        Machine token (written to credentials.env as MACHINE_TOKEN)
+    --version          Release version or latest (default: latest)
+    --gh-token         Optional GitHub token to raise API rate limits
+                       (falls back to GITHUB_TOKEN / GH_TOKEN env vars)
+    --health-port      Local health port (default: 65530, use 0 to disable)
+    --gomemlimit       Runtime GOMEMLIMIT value, e.g. 256MiB
+    --gogc             Runtime GOGC value, e.g. 50
+    --binary           Use a local cbnode binary path instead of downloading
+
+  UNINSTALL OPTIONS:
+    --purge            Also delete /etc/cbnode
+    --yes, -y          Non-interactive confirmation for destructive operations
+
+  Re-running install with --version vX.Y.Z and no --panel/--machine-id/--token
+  keeps the existing /etc/cbnode/config.yml and only replaces the binary and
+  restarts the service (useful for emergency rollback after losing access).
+
+  NOTE: hexllm/cbnode is a public GitHub repository; no token is required to
+  download release assets. Optionally pass --gh-token xxx (or export
+  GITHUB_TOKEN / GH_TOKEN) to raise GitHub API rate limits.
+
+  EXAMPLES (run as root, or prefix bash with sudo):
+    bash install.sh --panel https://panel.example.com --machine-id 1 --token MACHINE_TOKEN --yes
+    bash install.sh --version v1.2.3
+    bash install.sh uninstall --purge --yes
+
+HELP
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            install|uninstall)
+                ACTION="$1"
+                shift
+                ;;
+            --panel|-a)
+                PANEL_URL="$2"
+                shift 2
+                ;;
+            --token|-t)
+                TOKEN="$2"
+                shift 2
+                ;;
+            --machine-id)
+                MACHINE_ID="$2"
+                shift 2
+                ;;
+            --gh-token)
+                GH_TOKEN_ARG="$2"
+                shift 2
+                ;;
+            --version)
+                RELEASE_VERSION="$2"
+                shift 2
+                ;;
+            --health-port)
+                HEALTH_PORT="$2"
+                HEALTH_PORT_SET=1
+                shift 2
+                ;;
+            --gomemlimit)
+                RUNTIME_GOMEMLIMIT="$2"
+                shift 2
+                ;;
+            --gogc)
+                RUNTIME_GOGC="$2"
+                shift 2
+                ;;
+            --binary)
+                BINARY_SOURCE="$2"
+                shift 2
+                ;;
+            --purge)
+                PURGE=1
+                shift
+                ;;
+            --yes|-y)
+                YES=1
+                shift
+                ;;
+            --help|-h)
+                usage
+                exit 0
+                ;;
+            *)
+                log_error "Unknown argument: $1"
+                usage
+                exit 1
+                ;;
+        esac
+    done
+
+    case "$ACTION" in
+        install|uninstall) ;;
+        *)
+            log_error "Unknown action: $ACTION"
+            usage
+            exit 1
+            ;;
+    esac
+}
+
+check_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        log_error "Please run as root or with sudo"
+        exit 1
+    fi
+}
+
+detect_arch() {
+    local raw
+    raw=$(uname -m)
+    case "$raw" in
+        x86_64|amd64) ARCH="amd64" ;;
+        aarch64|arm64) ARCH="arm64" ;;
+        *)
+            log_error "Unsupported architecture: $raw"
+            exit 1
+            ;;
+    esac
+}
+
+detect_os() {
+    if [ -f /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        OS="$ID"
+    else
+        OS="unknown"
+    fi
+}
+
+ensure_systemd() {
+    if ! command -v systemctl >/dev/null 2>&1; then
+        log_error "systemd is required for this installer"
+        exit 1
+    fi
+    if [ ! -d /run/systemd/system ]; then
+        log_error "This host does not appear to be running systemd"
+        exit 1
+    fi
+}
+
+run_with_retry() {
+    local attempts="$1"
+    local delay="$2"
+    shift 2
+    local i=1
+    while [ "$i" -le "$attempts" ]; do
+        if "$@"; then
+            return 0
+        fi
+        if [ "$i" -lt "$attempts" ]; then
+            log_warn "Command failed, retrying in ${delay}s: $*"
+            sleep "$delay"
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+install_dependencies() {
+    case "$OS" in
+        ubuntu|debian)
+            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get install -y -qq curl ca-certificates >/dev/null 2>&1
+            ;;
+        centos|rhel|rocky|almalinux|fedora)
+            if command -v dnf >/dev/null 2>&1; then
+                run_with_retry 5 3 dnf install -y -q curl ca-certificates >/dev/null 2>&1
+            else
+                run_with_retry 5 3 yum install -y -q curl ca-certificates >/dev/null 2>&1
+            fi
+            ;;
+        *)
+            log_warn "OS ${OS} is not in the official support set; continuing best-effort"
+            ;;
+    esac
+}
+
+ensure_dirs() {
+    mkdir -p "$INSTALL_ROOT" "$BACKUP_DIR" "${INSTALL_ROOT}/certs"
+    chmod 700 "$INSTALL_ROOT"
+}
+
+validate_positive_int() {
+    local label="$1"
+    local value="$2"
+    if ! [[ "$value" =~ ^[0-9]+$ ]] || [ "$value" -le 0 ]; then
+        log_error "${label} must be a positive integer, got: ${value}"
+        exit 1
+    fi
+}
+
+validate_install_request() {
+    # Emergency/rollback path: an existing flat config is enough when no
+    # deployment arguments were supplied.
+    if [ -z "$PANEL_URL" ] && [ -z "$MACHINE_ID" ] && [ -z "$TOKEN" ] && [ -f "$CONFIG_FILE" ]; then
+        REFRESH_BINARY_ONLY=1
+        load_health_port_from_config "$CONFIG_FILE"
+        if [ "$HEALTH_PORT_SET" -eq 1 ]; then
+            log_warn "--health-port is ignored when refreshing with the existing config"
+        fi
+    else
+        if [ -z "$PANEL_URL" ]; then
+            log_error "Panel URL is required (--panel/-a)"
+            exit 1
+        fi
+        if [ -z "$MACHINE_ID" ]; then
+            log_error "Machine ID is required (--machine-id)"
+            exit 1
+        fi
+        if [ -z "$TOKEN" ]; then
+            log_error "Machine token is required (--token/-t)"
+            exit 1
+        fi
+        validate_positive_int "Machine ID" "$MACHINE_ID"
+        if ! [[ "$HEALTH_PORT" =~ ^[0-9]+$ ]]; then
+            log_error "health-port must be a non-negative integer"
+            exit 1
+        fi
+        if [ "$HEALTH_PORT" -eq 0 ]; then
+            HEALTH_ENABLED=0
+        else
+            HEALTH_ENABLED=1
+        fi
+    fi
+
+    if [ -n "$RUNTIME_GOGC" ] && { ! [[ "$RUNTIME_GOGC" =~ ^[0-9]+$ ]] || [ "$RUNTIME_GOGC" -le 0 ]; }; then
+        log_error "--gogc must be a positive integer"
+        exit 1
+    fi
+}
+
+select_binary_source() {
+    if [ -n "$BINARY_SOURCE" ]; then
+        if [ ! -f "$BINARY_SOURCE" ]; then
+            log_error "Binary source not found: $BINARY_SOURCE"
+            exit 1
+        fi
+        echo "$BINARY_SOURCE"
+        return
+    fi
+    if [ -f "./cbnode" ]; then
+        echo "./cbnode"
+        return
+    fi
+    if [ -f "./cbnode-linux-${ARCH}" ]; then
+        echo "./cbnode-linux-${ARCH}"
+        return
+    fi
+    echo ""
+}
+
+resolve_download_url() {
+    local artifact="$1"
+    if [ "$RELEASE_VERSION" = "latest" ]; then
+        DOWNLOAD_URL="${DEFAULT_DOWNLOAD_BASE}/latest/download/${artifact}"
+    else
+        DOWNLOAD_URL="${DEFAULT_DOWNLOAD_BASE}/download/${RELEASE_VERSION}/${artifact}"
+    fi
+}
+
+# resolve_github_token picks an optional GitHub token (rate-limit headroom):
+# --gh-token flag > GITHUB_TOKEN env > GH_TOKEN env.
+resolve_github_token() {
+    if [ -n "$GH_TOKEN_ARG" ]; then
+        GH_TOKEN_VALUE="$GH_TOKEN_ARG"
+    elif [ -n "${GITHUB_TOKEN:-}" ]; then
+        GH_TOKEN_VALUE="$GITHUB_TOKEN"
+    else
+        GH_TOKEN_VALUE="${GH_TOKEN:-}"
+    fi
+}
+
+# github_release_json <version>: fetch release metadata via the GitHub API.
+github_release_json() {
+    local version="$1" api_url
+    if [ "$version" = "latest" ]; then
+        api_url="${GITHUB_API_BASE}/releases/latest"
+    else
+        api_url="${GITHUB_API_BASE}/releases/tags/${version}"
+    fi
+    curl -fsSL \
+        -H "Authorization: Bearer ${GH_TOKEN_VALUE}" \
+        -H "Accept: application/vnd.github+json" \
+        "$api_url"
+}
+
+# github_asset_id <release-json> <artifact-name>: extract the numeric asset id.
+github_asset_id() {
+    printf '%s' "$1" \
+        | { grep -oE '"(id|name)"[[:space:]]*:[[:space:]]*("[^"]*"|[0-9]+)' || true; } \
+        | awk -v want="$2" '
+            /^"id"/   { id = $0; sub(/^"id"[[:space:]]*:[[:space:]]*/, "", id) }
+            /^"name"/ {
+                n = $0
+                sub(/^"name"[[:space:]]*:[[:space:]]*"/, "", n)
+                sub(/"$/, "", n)
+                if (n == want && found == "") { found = id }
+            }
+            END { if (found != "") print found }
+        '
+}
+
+# download_release_asset <artifact> <dest>: token-aware release download.
+download_release_asset() {
+    local artifact="$1" dest="$2"
+    if [ -n "$GH_TOKEN_VALUE" ]; then
+        local release_json asset_id
+        if ! release_json=$(github_release_json "$RELEASE_VERSION"); then
+            log_error "Failed to query release '${RELEASE_VERSION}' via GitHub API; check that GITHUB_TOKEN/GH_TOKEN/--gh-token is valid for ${GITHUB_REPO} and the release exists"
+            exit 1
+        fi
+        asset_id=$(github_asset_id "$release_json" "$artifact")
+        if [ -z "$asset_id" ]; then
+            log_error "Asset '${artifact}' not found in release '${RELEASE_VERSION}'"
+            exit 1
+        fi
+        log_step "Downloading ${artifact} via GitHub API (asset ${asset_id})"
+        if ! curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN_VALUE}" \
+            -H "Accept: application/octet-stream" \
+            "${GITHUB_API_BASE}/releases/assets/${asset_id}" -o "$dest"; then
+            log_error "Failed to download ${artifact} via GitHub API"
+            exit 1
+        fi
+    else
+        resolve_download_url "$artifact"
+        log_step "Downloading ${artifact}: ${DOWNLOAD_URL}"
+        local http_code
+        http_code=$(curl -sSL -w '%{http_code}' -o "$dest" "$DOWNLOAD_URL") || true
+        if [ "$http_code" != "200" ]; then
+            rm -f "$dest"
+            case "$http_code" in
+                401|403|404)
+                    log_error "Download failed (HTTP ${http_code}). The release '${RELEASE_VERSION}' may not exist yet, or GitHub rate-limited this host; optionally set GITHUB_TOKEN/GH_TOKEN or pass --gh-token TOKEN"
+                    ;;
+                *)
+                    log_error "Failed to download ${artifact} from ${DOWNLOAD_URL} (HTTP ${http_code})"
+                    ;;
+            esac
+            exit 1
+        fi
+    fi
+}
+
+stage_binary() {
+    local staged="$TMP_DIR/cbnode"
+    local local_src
+    local_src=$(select_binary_source)
+    if [ -n "$local_src" ]; then
+        log_step "Using local binary: ${local_src}"
+        cp "$local_src" "$staged"
+    else
+        download_release_asset "cbnode-linux-${ARCH}" "$staged"
+        CBNODE_DOWNLOADED=1
+    fi
+}
+
+# verify_sha256 <artifact> <file>: compare the staged file's SHA256 against the
+# matching entry in the downloaded checksums.txt (standard sha256sum format).
+verify_sha256() {
+    local artifact="$1" file="$2" expected actual
+    expected=$(awk -v a="$artifact" '{ n=$2; sub(/^\*/,"",n); if (n==a) print $1 }' "$TMP_DIR/checksums.txt" | head -1)
+    if [ -z "$expected" ]; then
+        log_error "checksums.txt has no entry for ${artifact}"
+        exit 1
+    fi
+    actual=$(sha256sum "$file" | awk '{print $1}')
+    if [ "$actual" != "$expected" ]; then
+        log_error "SHA256 mismatch for ${artifact}: got ${actual}, want ${expected}"
+        exit 1
+    fi
+    log_info "Checksum OK: ${artifact}"
+}
+
+# verify_staged_binary enforces SHA256 verification for downloaded releases
+# (local --binary sources are exempt), then chmod +x and runs a version smoke.
+verify_staged_binary() {
+    if [ "$CBNODE_DOWNLOADED" -eq 1 ]; then
+        if ! command -v sha256sum >/dev/null 2>&1; then
+            log_error "sha256sum is required to verify release checksums"
+            exit 1
+        fi
+        log_step "Verifying release SHA256 checksum"
+        download_release_asset "checksums.txt" "$TMP_DIR/checksums.txt"
+        verify_sha256 "cbnode-linux-${ARCH}" "$TMP_DIR/cbnode"
+    fi
+
+    chmod +x "$TMP_DIR/cbnode"
+    if ! "$TMP_DIR/cbnode" -v >/dev/null 2>&1; then
+        log_error "Staged cbnode binary failed version check"
+        exit 1
+    fi
+}
+
+render_config() {
+    {
+        cat <<EOF_CONFIG
+# cbnode single-machine Machine mode configuration
+panel:
+  url: "${PANEL_URL}"
+machine:
+  machine_id: ${MACHINE_ID}
+  token_env: MACHINE_TOKEN
+kernel:
+  type: singbox
+  config_dir: ${INSTALL_ROOT}
+  log_level: warn
+log:
+  level: info
+  output: stdout
+health_port: ${HEALTH_PORT}
+EOF_CONFIG
+
+        local want_runtime=0
+        [ -n "$RUNTIME_GOMEMLIMIT" ] && want_runtime=1
+        if [[ "$RUNTIME_GOGC" =~ ^[0-9]+$ ]] && [ "$RUNTIME_GOGC" -gt 0 ]; then
+            want_runtime=1
+        fi
+        if [ "$want_runtime" -eq 1 ]; then
+            echo "runtime:"
+            if [ -n "$RUNTIME_GOMEMLIMIT" ]; then
+                echo "  gomemlimit: \"${RUNTIME_GOMEMLIMIT}\""
+            fi
+            if [[ "$RUNTIME_GOGC" =~ ^[0-9]+$ ]] && [ "$RUNTIME_GOGC" -gt 0 ]; then
+                echo "  gogc: ${RUNTIME_GOGC}"
+            fi
+        fi
+    } > "$TMP_DIR/config.yml"
+}
+
+render_credentials() {
+    printf 'MACHINE_TOKEN=%s\n' "$TOKEN" > "$TMP_DIR/credentials.env"
+    chmod 600 "$TMP_DIR/credentials.env"
+}
+
+render_service() {
+    cat >"$TMP_DIR/${SERVICE_NAME}" <<EOF_UNIT
+[Unit]
+Description=cbnode (CloudBox machine node backend)
+Documentation=https://github.com/hexllm/cbnode
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${INSTALL_ROOT}
+EnvironmentFile=-${CREDENTIALS_FILE}
+ExecStart=${BINARY_PATH} -c ${CONFIG_FILE}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF_UNIT
+}
+
+backup_existing_state() {
+    BACKUP_PATH="${BACKUP_DIR}/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$BACKUP_PATH"
+    if [ -x "$BINARY_PATH" ]; then
+        cp "$BINARY_PATH" "$BACKUP_PATH/cbnode"
+    fi
+    if [ -f "$CONFIG_FILE" ]; then
+        cp "$CONFIG_FILE" "$BACKUP_PATH/config.yml"
+    fi
+    if [ -f "$CREDENTIALS_FILE" ]; then
+        cp "$CREDENTIALS_FILE" "$BACKUP_PATH/credentials.env"
+    fi
+    if [ -f "$SERVICE_PATH" ]; then
+        cp "$SERVICE_PATH" "$BACKUP_PATH/${SERVICE_NAME}"
+        SERVICE_EXISTED=1
+    else
+        SERVICE_EXISTED=0
+    fi
+}
+
+stop_existing_service() {
+    if [ -f "$SERVICE_PATH" ] || systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
+}
+
+install_staged_files() {
+    stop_existing_service
+    install -m 755 "$TMP_DIR/cbnode" "$BINARY_PATH"
+    if [ "$REFRESH_BINARY_ONLY" -eq 0 ]; then
+        install -m 600 "$TMP_DIR/config.yml" "$CONFIG_FILE"
+        install -m 600 "$TMP_DIR/credentials.env" "$CREDENTIALS_FILE"
+    else
+        log_info "Refreshing binary only; existing config and credentials kept"
+    fi
+    case "$0" in
+        *install.sh)
+            if [ -f "$0" ]; then
+                install -m 755 "$0" "$INSTALLER_COPY_PATH"
+            fi
+            ;;
+    esac
+    install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
+    systemctl daemon-reload
+    systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
+}
+
+wait_for_health() {
+    if ! systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+        return 1
+    fi
+    if [ "$HEALTH_ENABLED" -eq 0 ]; then
+        return 0
+    fi
+    local attempt=0
+    local max_attempts=30
+    while [ "$attempt" -lt "$max_attempts" ]; do
+        if ! systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+            return 1
+        fi
+        if curl -fsS "http://127.0.0.1:${HEALTH_PORT}/healthz" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+show_recent_logs() {
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
+    fi
+}
+
+start_service() {
+    if systemctl is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
+        systemctl restart "$SERVICE_NAME"
+    else
+        systemctl start "$SERVICE_NAME"
+    fi
+    if ! wait_for_health; then
+        log_error "Service failed health check"
+        show_recent_logs
+        return 1
+    fi
+}
+
+perform_install() {
+    validate_install_request
+    TMP_DIR=$(mktemp -d)
+    ensure_dirs
+    stage_binary
+    verify_staged_binary
+    if [ "$REFRESH_BINARY_ONLY" -eq 1 ]; then
+        render_service
+    else
+        render_config
+        render_credentials
+        render_service
+    fi
+    backup_existing_state
+    install_staged_files
+    start_service
+
+    log_info "Installation succeeded"
+    log_info "Service: ${SERVICE_NAME}"
+    log_info "Config: ${CONFIG_FILE}"
+    log_info "Credentials: ${CREDENTIALS_FILE}"
+    if [ "$HEALTH_ENABLED" -eq 1 ]; then
+        log_info "Health: http://127.0.0.1:${HEALTH_PORT}/healthz"
+    fi
+}
+
+confirm_uninstall() {
+    if [ "$YES" -eq 1 ]; then
+        return
+    fi
+    echo
+    read -r -p "Proceed with uninstall? [y/N]: " answer
+    if ! [[ "$answer" =~ ^[Yy]$ ]]; then
+        log_warn "Uninstall cancelled"
+        exit 0
+    fi
+}
+
+perform_uninstall() {
+    confirm_uninstall
+    if [ -f "$SERVICE_PATH" ]; then
+        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+        rm -f "$SERVICE_PATH"
+        systemctl daemon-reload || true
+    fi
+    rm -f "$BINARY_PATH"
+    if [ "$PURGE" -eq 1 ]; then
+        rm -rf "$INSTALL_ROOT"
+        log_info "Removed ${INSTALL_ROOT}"
+    else
+        log_info "Config preserved under ${INSTALL_ROOT}"
+    fi
+    log_info "Uninstall complete"
+}
+
+main() {
+    parse_args "$@"
+    resolve_github_token
+
+    if [ "$ACTION" = "help" ]; then
+        usage
+        exit 0
+    fi
+
+    check_root
+    ensure_systemd
+
+    case "$ACTION" in
+        install)
+            detect_arch
+            detect_os
+            install_dependencies
+            perform_install
+            ;;
+        uninstall)
+            # Uninstall must not run apt-get or any dependency install.
+            perform_uninstall
+            ;;
+    esac
+}
+
+main "$@"

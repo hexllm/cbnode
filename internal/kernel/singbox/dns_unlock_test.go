@@ -1,0 +1,476 @@
+package singbox
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/option"
+	singJSON "github.com/sagernet/sing/common/json"
+
+	"github.com/hexllm/cbnode/internal/config"
+	"github.com/hexllm/cbnode/internal/kernel"
+	"github.com/hexllm/cbnode/internal/panel"
+)
+
+func TestParseDNSUnlockValue(t *testing.T) {
+	tests := []struct {
+		in   string
+		host string
+		port uint16
+		path string
+		doh  bool
+		ok   bool
+	}{
+		{"1.2.3.4", "1.2.3.4", 53, "", false, true},
+		{"1.2.3.4:53", "1.2.3.4", 53, "", false, true},
+		{"1.2.3.4:5353", "1.2.3.4", 5353, "", false, true},
+		{"[2001:db8::1]:53", "2001:db8::1", 53, "", false, true},
+		{"[2001:db8::1]:5353", "2001:db8::1", 5353, "", false, true},
+		{"2001:db8::1", "2001:db8::1", 53, "", false, true},
+		{"  8.8.8.8  ", "8.8.8.8", 53, "", false, true},
+		{"", "", 0, "", false, false},
+		{"   ", "", 0, "", false, false},
+		{"not-an-ip", "", 0, "", false, false},
+		{"my-dns", "", 0, "", false, false},
+		{"1.2.3.4:abc", "", 0, "", false, false},
+		{"1.2.3.4:0", "", 0, "", false, false},
+		{"1.2.3.4:70000", "", 0, "", false, false},
+		{"999.1.1.1", "", 0, "", false, false},
+		// DoH URLs: default port 443 and default path /dns-query.
+		{"https://dns.example.com/dns-query", "dns.example.com", 443, "/dns-query", true, true},
+		{"https://dns.example.com", "dns.example.com", 443, "/dns-query", true, true},
+		{"https://dns.example.com/", "dns.example.com", 443, "/dns-query", true, true},
+		{"https://dns.example.com:8443/custom-query", "dns.example.com", 8443, "/custom-query", true, true},
+		{"https://1.1.1.1/dns-query", "1.1.1.1", 443, "/dns-query", true, true},
+		{"https://[2001:db8::1]:443/dns-query", "2001:db8::1", 443, "/dns-query", true, true},
+		{"  https://dns.example.com/dns-query  ", "dns.example.com", 443, "/dns-query", true, true},
+		// Invalid DoH URLs are skipped (ok=false), never crash the node.
+		{"http://dns.example.com/dns-query", "", 0, "", false, false},
+		{"https://", "", 0, "", false, false},
+		{"https:///dns-query", "", 0, "", false, false},
+		{"https://dns.example.com:0/dns-query", "", 0, "", false, false},
+		{"https://dns.example.com:70000/dns-query", "", 0, "", false, false},
+		{"https://dns.example.com:abc/dns-query", "", 0, "", false, false},
+		{"https://bad host/dns-query", "", 0, "", false, false},
+		{"https://bad_host/dns-query", "", 0, "", false, false},
+		{"https://user:pass@dns.example.com/dns-query", "", 0, "", false, false},
+		{"https://dns.example.com/dns-query?x=1", "", 0, "", false, false},
+		{"https://dns.example.com/dns-query#frag", "", 0, "", false, false},
+	}
+	for _, tc := range tests {
+		target, ok := parseDNSUnlockValue(tc.in)
+		if ok != tc.ok || target.host != tc.host || target.port != tc.port || target.path != tc.path || target.doh != tc.doh {
+			t.Errorf("parseDNSUnlockValue(%q) = (%q,%d,%q,%v,%v), want (%q,%d,%q,%v,%v)",
+				tc.in, target.host, target.port, target.path, target.doh, ok, tc.host, tc.port, tc.path, tc.doh, tc.ok)
+		}
+	}
+}
+
+func TestDNSUnlockTag(t *testing.T) {
+	if got := dnsUnlockTag("1.2.3.4", 53); got != "dns-unlock-1-2-3-4-53" {
+		t.Errorf("ipv4 tag = %q", got)
+	}
+	if got := dnsUnlockTag("2001:db8::1", 5353); got != "dns-unlock-2001-db8--1-5353" {
+		t.Errorf("ipv6 tag = %q", got)
+	}
+}
+
+// unmarshalOptions validates that a generated config deserializes against the
+// real sing-box v1.14 option.Options (registry-backed extended unmarshal).
+func unmarshalOptions(t *testing.T, cfg M) option.Options {
+	t.Helper()
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	ctx := include.Context(t.Context())
+	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
+	if err != nil {
+		t.Fatalf("sing-box option.Options rejected generated config: %v\nconfig: %s", err, data)
+	}
+	return opts
+}
+
+func TestBuildConfig_DNSUnlockMixed(t *testing.T) {
+	dir := t.TempDir()
+	listURL := "https://lists.example.com/stream.text.list"
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"netflix.com", "*.netflix.com", "geosite:netflix", listURL}, Action: "dns", ActionValue: "1.2.3.4"},
+			{ID: 2, Match: []string{"hulu.com", "geosite:hulu"}, Action: "dns", ActionValue: "5.6.7.8:5353"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: dir}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+
+	// DNS servers: local default + two distinct unlock UDP servers.
+	dns := cfg["dns"].(M)
+	assertMapValue(t, dns, "final", "dns-default")
+	servers := dns["servers"].([]M)
+	if len(servers) != 3 {
+		t.Fatalf("dns servers: got %d, want 3", len(servers))
+	}
+	assertMapValue(t, servers[0], "type", "local")
+	assertMapValue(t, servers[1], "type", "udp")
+	assertMapValue(t, servers[1], "tag", "dns-unlock-1-2-3-4-53")
+	assertMapValue(t, servers[1], "server", "1.2.3.4")
+	assertMapValue(t, servers[1], "server_port", 53)
+	assertMapValue(t, servers[2], "tag", "dns-unlock-5-6-7-8-5353")
+	assertMapValue(t, servers[2], "server_port", 5353)
+
+	// DNS rules: domain_suffix (dedup *.netflix.com -> netflix.com) + rule_set per IP.
+	dnsRules := dns["rules"].([]M)
+	if len(dnsRules) != 4 {
+		t.Fatalf("dns rules: got %d, want 4", len(dnsRules))
+	}
+	assertMapValue(t, dnsRules[0], "domain_suffix", []string{"netflix.com", "netflix.com"})
+	assertMapValue(t, dnsRules[0], "server", "dns-unlock-1-2-3-4-53")
+	assertMapValue(t, dnsRules[1], "server", "dns-unlock-1-2-3-4-53")
+	rs1 := dnsRules[1]["rule_set"].([]string)
+	if len(rs1) != 2 || rs1[0] != "geosite-netflix" || rs1[1] != remoteListTag(listURL) {
+		t.Fatalf("dns rule[1] rule_set = %v", rs1)
+	}
+	assertMapValue(t, dnsRules[2], "domain_suffix", []string{"hulu.com"})
+	assertMapValue(t, dnsRules[2], "server", "dns-unlock-5-6-7-8-5353")
+	assertMapValue(t, dnsRules[3], "rule_set", []string{"geosite-hulu"})
+
+	// Route: default_domain_resolver + resolve/direct pairs + rule_set definitions.
+	route := cfg["route"].(M)
+	assertMapValue(t, route["default_domain_resolver"].(M), "server", "dns-default")
+	// Every resolve must be followed by private IPv4/IPv6 SSRF blocks before
+	// direct (DNS rebinding protection for panel unlock routes).
+	assertSSRFBlocksBetweenResolveAndDirect(t, route["rules"].([]M))
+
+	var ruleSets []M
+	for _, rs := range route["rule_set"].([]M) {
+		ruleSets = append(ruleSets, rs)
+	}
+	byTag := make(map[string]M)
+	for _, rs := range ruleSets {
+		byTag[rs["tag"].(string)] = rs
+	}
+	// geosite remote .srs
+	assertMapValue(t, byTag["geosite-netflix"], "type", "remote")
+	assertMapValue(t, byTag["geosite-netflix"], "format", "binary")
+	// remote plain-text list -> local source rule_set
+	listRS := byTag[remoteListTag(listURL)]
+	assertMapValue(t, listRS, "type", "local")
+	assertMapValue(t, listRS, "format", "source")
+	assertMapValue(t, listRS, "path", filepath.Join(dir, "rulesets", remoteListHash(listURL)+".json"))
+
+	// No dns-out outbound anywhere.
+	for _, ob := range cfg["outbounds"].([]M) {
+		if ob["tag"] == "dns-out" {
+			t.Fatalf("unexpected dns-out outbound: %v", ob)
+		}
+	}
+
+	// The whole config must be accepted by sing-box option.Options.
+	unmarshalOptions(t, cfg)
+}
+
+func TestBuildConfig_DNSUnlockIPv6(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"example.com"}, Action: "dns", ActionValue: "[2001:db8::1]:5353"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	servers := cfg["dns"].(M)["servers"].([]M)
+	assertMapValue(t, servers[1], "server", "2001:db8::1")
+	assertMapValue(t, servers[1], "server_port", 5353)
+	assertMapValue(t, servers[1], "tag", "dns-unlock-2001-db8--1-5353")
+	unmarshalOptions(t, cfg)
+}
+
+func TestBuildConfig_DNSUnlockDedupServer(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"a.com"}, Action: "dns", ActionValue: "1.2.3.4"},
+			{ID: 2, Match: []string{"b.com"}, Action: "dns", ActionValue: "1.2.3.4:53"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	servers := cfg["dns"].(M)["servers"].([]M)
+	if len(servers) != 2 {
+		t.Fatalf("same IP:port must dedup to one unlock server, got %d", len(servers))
+	}
+	unmarshalOptions(t, cfg)
+}
+
+func TestBuildConfig_DNSUnlockCustomDNSOverride(t *testing.T) {
+	dir := t.TempDir()
+	customPath := filepath.Join(dir, "custom.json")
+	customJSON := `{"dns":{"servers":[{"type":"udp","tag":"my-dns","server":"9.9.9.9"}],"final":"my-dns"}}`
+	if err := os.WriteFile(customPath, []byte(customJSON), 0o600); err != nil {
+		t.Fatalf("write custom: %v", err)
+	}
+	listURL := "https://lists.example.com/x.list"
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"netflix.com", listURL}, Action: "dns", ActionValue: "1.2.3.4"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: dir, CustomConfig: customPath}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+
+	// Custom dns wins: no auto dns-default / default_domain_resolver.
+	dns := cfg["dns"].(M)
+	assertMapValue(t, dns, "final", "my-dns")
+	if _, ok := cfg["route"].(M)["default_domain_resolver"]; ok {
+		t.Fatal("must not inject default_domain_resolver when custom dns is present")
+	}
+	// Remote list rule_set is still injected and resolve/direct rules remain.
+	byTag := make(map[string]M)
+	for _, rs := range cfg["route"].(M)["rule_set"].([]M) {
+		byTag[rs["tag"].(string)] = rs
+	}
+	if _, ok := byTag[remoteListTag(listURL)]; !ok {
+		t.Fatal("remote list rule_set must still be injected under custom dns")
+	}
+	unmarshalOptions(t, cfg)
+}
+
+// box.New must accept the generated unlock config (full structural validation).
+func TestBuildConfig_DNSUnlockBoxNew(t *testing.T) {
+	dir := t.TempDir()
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"netflix.com"}, Action: "dns", ActionValue: "1.2.3.4"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: dir}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	opts := unmarshalOptions(t, cfg)
+	ctx := include.Context(t.Context())
+	instance, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatalf("box.New rejected unlock config: %v", err)
+	}
+	instance.Close()
+}
+
+// dohUnlockServer returns the single https unlock server from a generated
+// config (servers[0] is always the local dns-default).
+func dohUnlockServer(t *testing.T, cfg M) M {
+	t.Helper()
+	servers := cfg["dns"].(M)["servers"].([]M)
+	if len(servers) != 2 {
+		t.Fatalf("dns servers: got %d, want 2 (local + one DoH)", len(servers))
+	}
+	assertMapValue(t, servers[1], "type", "https")
+	return servers[1]
+}
+
+// TestBuildConfig_DNSUnlockDoHDomain: a domain-based DoH endpoint generates a
+// sing-box v1.14 "https" server with domain_resolver=dns-default so resolving
+// the DoH hostname itself cannot loop through dns.rules.
+func TestBuildConfig_DNSUnlockDoHDomain(t *testing.T) {
+	dir := t.TempDir()
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"netflix.com"}, Action: "dns", ActionValue: "https://dns.example.com/dns-query"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: dir}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	server := dohUnlockServer(t, cfg)
+	assertMapValue(t, server, "server", "dns.example.com")
+	assertMapValue(t, server, "server_port", 443)
+	assertMapValue(t, server, "path", "/dns-query")
+	assertMapValue(t, server, "domain_resolver", "dns-default")
+	tag := server["tag"].(string)
+	if !strings.HasPrefix(tag, "dns-unlock-") {
+		t.Errorf("DoH tag = %q, want dns-unlock-<hash>", tag)
+	}
+
+	// dns.rules point at the DoH server; route keeps resolve/direct pairs.
+	dnsRules := cfg["dns"].(M)["rules"].([]M)
+	if len(dnsRules) != 1 {
+		t.Fatalf("dns rules: got %d, want 1", len(dnsRules))
+	}
+	assertMapValue(t, dnsRules[0], "server", tag)
+	unmarshalOptions(t, cfg)
+
+	// box.New must accept the DoH config end to end.
+	opts := unmarshalOptions(t, cfg)
+	ctx := include.Context(t.Context())
+	instance, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatalf("box.New rejected DoH unlock config: %v", err)
+	}
+	instance.Close()
+}
+
+// TestBuildConfig_DNSUnlockDoHIP: an IP-literal DoH endpoint needs no
+// domain_resolver (nothing to resolve).
+func TestBuildConfig_DNSUnlockDoHIP(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"netflix.com"}, Action: "dns", ActionValue: "https://1.1.1.1/dns-query"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	server := dohUnlockServer(t, cfg)
+	assertMapValue(t, server, "server", "1.1.1.1")
+	assertMapValue(t, server, "server_port", 443)
+	assertMapValue(t, server, "path", "/dns-query")
+	if _, ok := server["domain_resolver"]; ok {
+		t.Errorf("IP-based DoH server must not carry domain_resolver: %v", server)
+	}
+	unmarshalOptions(t, cfg)
+}
+
+// TestBuildConfig_DNSUnlockDoHCustomPortPath: custom port and path are kept,
+// and the default path applies when the URL has none.
+func TestBuildConfig_DNSUnlockDoHCustomPortPath(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"netflix.com"}, Action: "dns", ActionValue: "https://dns.example.com:8443/custom-query"},
+			{ID: 2, Match: []string{"hulu.com"}, Action: "dns", ActionValue: "https://other.example.com"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	servers := cfg["dns"].(M)["servers"].([]M)
+	if len(servers) != 3 {
+		t.Fatalf("dns servers: got %d, want 3", len(servers))
+	}
+	assertMapValue(t, servers[1], "server", "dns.example.com")
+	assertMapValue(t, servers[1], "server_port", 8443)
+	assertMapValue(t, servers[1], "path", "/custom-query")
+	assertMapValue(t, servers[2], "server", "other.example.com")
+	assertMapValue(t, servers[2], "server_port", 443)
+	assertMapValue(t, servers[2], "path", "/dns-query")
+	unmarshalOptions(t, cfg)
+}
+
+// TestBuildConfig_DNSUnlockDoHWithRemoteList: a DoH unlock target combines
+// with a remote plain-text domain list match entry.
+func TestBuildConfig_DNSUnlockDoHWithRemoteList(t *testing.T) {
+	dir := t.TempDir()
+	listURL := "https://lists.example.com/stream.text.list"
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"netflix.com", listURL}, Action: "dns", ActionValue: "https://dns.example.com/dns-query"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: dir}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	server := dohUnlockServer(t, cfg)
+	tag := server["tag"].(string)
+
+	dnsRules := cfg["dns"].(M)["rules"].([]M)
+	if len(dnsRules) != 2 {
+		t.Fatalf("dns rules: got %d, want 2 (domain_suffix + rule_set)", len(dnsRules))
+	}
+	assertMapValue(t, dnsRules[0], "server", tag)
+	assertMapValue(t, dnsRules[1], "rule_set", []string{remoteListTag(listURL)})
+	assertMapValue(t, dnsRules[1], "server", tag)
+
+	byTag := make(map[string]M)
+	for _, rs := range cfg["route"].(M)["rule_set"].([]M) {
+		byTag[rs["tag"].(string)] = rs
+	}
+	listRS := byTag[remoteListTag(listURL)]
+	assertMapValue(t, listRS, "type", "local")
+	assertMapValue(t, listRS, "format", "source")
+	assertMapValue(t, listRS, "path", filepath.Join(dir, "rulesets", remoteListHash(listURL)+".json"))
+	unmarshalOptions(t, cfg)
+}
+
+// TestBuildConfig_DNSUnlockDoHDedup: the same DoH endpoint used by two rules
+// dedups to one server; different paths stay distinct.
+func TestBuildConfig_DNSUnlockDoHDedup(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"a.com"}, Action: "dns", ActionValue: "https://dns.example.com/dns-query"},
+			{ID: 2, Match: []string{"b.com"}, Action: "dns", ActionValue: "https://dns.example.com:443/dns-query"},
+			{ID: 3, Match: []string{"c.com"}, Action: "dns", ActionValue: "https://dns.example.com/other-query"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	servers := cfg["dns"].(M)["servers"].([]M)
+	if len(servers) != 3 {
+		t.Fatalf("same DoH endpoint must dedup, different path must not: got %d servers, want 3", len(servers))
+	}
+	unmarshalOptions(t, cfg)
+}
+
+// TestBuildConfig_DNSUnlockInvalidDoHSkipped: invalid DoH URLs skip the rule
+// with a warning; the rest of the node config stays valid.
+func TestBuildConfig_DNSUnlockInvalidDoHSkipped(t *testing.T) {
+	for _, bad := range []string{
+		"http://dns.example.com/dns-query",
+		"https://",
+		"https://dns.example.com:0/dns-query",
+		"https://dns.example.com:99999/dns-query",
+		"https://bad_host/dns-query",
+	} {
+		nc := &panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 111,
+			Cipher:     "aes-128-gcm",
+			Routes: []panel.RouteRule{
+				{ID: 1, Match: []string{"netflix.com"}, Action: "dns", ActionValue: bad},
+			},
+		}
+		cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+		if _, ok := cfg["dns"]; ok {
+			t.Errorf("invalid DoH target %q must skip the dns rule entirely, got dns section: %v", bad, cfg["dns"])
+		}
+		unmarshalOptions(t, cfg)
+	}
+}
+
+// TestBuildConfig_DNSUnlockDoHCustomRoute: structured custom_route_rules accept
+// DoH targets too.
+func TestBuildConfig_DNSUnlockDoHCustomRoute(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		CustomRouteRules: []panel.CustomRouteRule{
+			{
+				Name:   "doh-unlock",
+				Match:  panel.RouteMatch{DomainSuffixes: []string{"netflix.com"}},
+				Action: panel.RouteAction{Type: "dns", Target: "https://dns.example.com:8443/dns-query"},
+			},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	server := dohUnlockServer(t, cfg)
+	assertMapValue(t, server, "server", "dns.example.com")
+	assertMapValue(t, server, "server_port", 8443)
+	assertMapValue(t, server, "domain_resolver", "dns-default")
+	unmarshalOptions(t, cfg)
+}

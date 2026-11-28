@@ -1,0 +1,1083 @@
+package singbox
+
+import (
+	"encoding/base64"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/go-viper/mapstructure/v2"
+	"github.com/hexllm/cbnode/internal/config"
+	"github.com/hexllm/cbnode/internal/kernel"
+	"github.com/hexllm/cbnode/internal/model"
+	"github.com/hexllm/cbnode/internal/nlog"
+)
+
+// M is a shorthand for building JSON-like maps
+type M = map[string]interface{}
+
+func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	cfg, _ := buildConfigPlan(kcfg, nc, users, tc)
+	return cfg
+}
+
+// buildConfigPlan is buildConfig plus the DNS unlock plan, which the runtime
+// (SingBox.startLocked) uses to drive the remote plain-text domain list manager.
+func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, *dnsUnlockCollector) {
+	var outbounds []M
+	tags := make(map[string]bool)
+
+	// Panel-defined custom outbounds (structured, converted to sing-box native)
+	for _, co := range nc.CustomOutbounds {
+		outbounds = append(outbounds, outboundConfigToSingbox(co))
+		tags[strings.ToLower(co.Tag)] = true
+	}
+
+	// Static outbounds from local config file
+	for _, co := range kcfg.CustomOutbound {
+		tag, _ := co["tag"].(string)
+		if tag != "" {
+			tags[strings.ToLower(tag)] = true
+		}
+		outbounds = append(outbounds, M(co))
+	}
+
+	// Add default outbounds only if not already defined
+	if !tags["direct"] {
+		outbounds = append([]M{{"type": "direct", "tag": "direct"}}, outbounds...)
+	}
+	if !tags["block"] {
+		outbounds = append(outbounds, M{"type": "block", "tag": "block"})
+	}
+
+	cfg := M{
+		"log": M{
+			"level":     kcfg.LogLevel,
+			"timestamp": true,
+		},
+		"outbounds": outbounds,
+	}
+
+	inbound := buildInbound(nc, users, tc)
+	if inbound != nil {
+		cfg["inbounds"] = []M{inbound}
+	}
+
+	// Merge panel routes and static config routes, collecting the DNS unlock plan.
+	unlock := newDNSUnlockCollector(kcfg.ConfigDir)
+	cfg["route"] = buildRoutesUnlock(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), unlock)
+
+	// Automatically enable rule_set caching (cache_file) when panel routes
+	// reference geoip:/geosite: entries so that the downloaded .srs rule_set
+	// files survive across process restarts.
+	if kernel.NeedsGeoIP(nc.Routes) || kernel.NeedsGeoSite(nc.Routes) || kernel.NeedsGeoIPRules(nc.CustomRouteRules) || kernel.NeedsGeoSiteRules(nc.CustomRouteRules) {
+		cfg["experimental"] = M{
+			"cache_file": M{
+				"enabled": true,
+				"path":    filepath.Join(kcfg.ConfigDir, "cache.db"),
+			},
+		}
+	}
+
+	mergeCustomSingbox(cfg, kcfg)
+	// Generate the DNS unlock section only when the user has not supplied a
+	// custom dns section (custom_config dns replaces the auto-generated one).
+	if cfg["dns"] == nil {
+		applyDNSUnlock(cfg, unlock)
+	}
+	ensureRemoteListRuleSets(cfg, unlock)
+	ensureDNSOutbound(cfg)
+	ensureGeoRuleSets(cfg)
+	return cfg, unlock
+}
+
+// ensureDNSOutbound appends a {"type":"dns","tag":"dns-out"} outbound when
+// compiled route rules reference "dns-out" but no outbound declares that tag.
+// Panel routes with action "dns" (and structured dns rules without a target)
+// rely on this outbound existing, otherwise sing-box fails to start.
+func ensureDNSOutbound(cfg M) {
+	route, ok := cfg["route"].(M)
+	if !ok || !routeUsesDNSOut(route) {
+		return
+	}
+	outbounds, ok := cfg["outbounds"].([]M)
+	if !ok {
+		return
+	}
+	for _, ob := range outbounds {
+		if tag, _ := ob["tag"].(string); strings.ToLower(tag) == "dns-out" {
+			return
+		}
+	}
+	cfg["outbounds"] = append(outbounds, M{"type": "dns", "tag": "dns-out"})
+}
+
+// routeUsesDNSOut reports whether the final outbound or any compiled route
+// rule references the "dns-out" tag.
+func routeUsesDNSOut(route M) bool {
+	if final, _ := route["final"].(string); final == "dns-out" {
+		return true
+	}
+	rules, _ := route["rules"].([]M)
+	for _, r := range rules {
+		if ob, _ := r["outbound"].(string); ob == "dns-out" {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureGeoRuleSets injects remote .srs rule_set definitions for every
+// geoip-*/geosite-* tag referenced by route rules. It runs after
+// mergeCustomSingbox so rule_sets already declared via custom_config are
+// neither overridden nor duplicated. Injected definitions are deduplicated
+// and sorted by tag for a stable config.
+func ensureGeoRuleSets(cfg M) {
+	route, ok := cfg["route"].(M)
+	if !ok {
+		return
+	}
+	rules, _ := route["rules"].([]M)
+	referenced := make(map[string]bool)
+	for _, r := range rules {
+		for _, tag := range ruleSetTagsOf(r) {
+			if strings.HasPrefix(tag, "geoip-") || strings.HasPrefix(tag, "geosite-") {
+				referenced[tag] = true
+			}
+		}
+	}
+	if len(referenced) == 0 {
+		return
+	}
+
+	var ruleSets []M
+	switch v := route["rule_set"].(type) {
+	case []M:
+		ruleSets = v
+	case []any:
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				ruleSets = append(ruleSets, m)
+			}
+		}
+	}
+	declared := make(map[string]bool, len(ruleSets))
+	for _, rs := range ruleSets {
+		if tag, _ := rs["tag"].(string); tag != "" {
+			declared[tag] = true
+		}
+	}
+
+	var missing []string
+	for tag := range referenced {
+		if !declared[tag] {
+			missing = append(missing, tag)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	sort.Strings(missing)
+	for _, tag := range missing {
+		ruleSets = append(ruleSets, geoRuleSetDefinition(tag))
+	}
+	route["rule_set"] = ruleSets
+}
+
+// ruleSetTagsOf extracts the rule_set tag list of a route rule, accepting
+// both compiled []string and raw JSON/YAML []any representations.
+func ruleSetTagsOf(rule M) []string {
+	switch v := rule["rule_set"].(type) {
+	case []string:
+		return v
+	case []any:
+		var tags []string
+		for _, item := range v {
+			if tag, ok := item.(string); ok {
+				tags = append(tags, tag)
+			}
+		}
+		return tags
+	}
+	return nil
+}
+
+// geoRuleSetDefinition builds the remote binary rule_set definition for a
+// geoip-<code> / geosite-<code> tag, downloaded via the "direct" outbound.
+func geoRuleSetDefinition(tag string) M {
+	repo := "sing-geoip"
+	if strings.HasPrefix(tag, "geosite-") {
+		repo = "sing-geosite"
+	}
+	return M{
+		"tag":             tag,
+		"type":            "remote",
+		"format":          "binary",
+		"url":             "https://raw.githubusercontent.com/SagerNet/" + repo + "/rule-set/" + tag + ".srs",
+		"download_detour": "direct",
+	}
+}
+
+// outboundConfigToSingbox converts a structured OutboundConfig (from the panel)
+// into a sing-box outbound object. sing-box uses a flat layout where all
+// protocol-specific fields sit at the top level alongside "type" and "tag".
+func outboundConfigToSingbox(oc model.OutboundConfig) M {
+	m := M{
+		"type": oc.Protocol,
+		"tag":  oc.Tag,
+	}
+
+	// Transform common protocol keys to sing-box native format.
+	// wireguard outbounds were removed in sing-box 1.14 (endpoint-only); the
+	// validation layer rejects them, so no wireguard transform remains here.
+	if oc.Protocol == "snell" {
+		// sing-box SnellOutboundOptions is flat (server/server_port/psk/version
+		// plus v4 obfs_mode/obfs_host or v6 mode). Normalize version to an int so
+		// panel JSON numbers (float64) marshal as a clean integer.
+		for k, v := range oc.Settings {
+			if k == "version" {
+				m["version"] = normalizeSnellVersion(v)
+				continue
+			}
+			m[k] = v
+		}
+	} else {
+		for k, v := range oc.Settings {
+			m[k] = v
+		}
+	}
+
+	if oc.ProxyTag != "" {
+		// sing-box DialerOptions chains via "detour"; "proxy_tag" is only the
+		// panel/model wire key and is rejected by option.Options unmarshal.
+		m["detour"] = oc.ProxyTag
+	}
+	return m
+}
+
+// normalizeSnellVersion coerces a panel-provided snell version (int/float64/
+// string) to an int. Validation already restricts it to 4 or 6; an unparseable
+// value is passed through unchanged so sing-box reports a clear error.
+func normalizeSnellVersion(v any) any {
+	switch t := v.(type) {
+	case int:
+		return t
+	case int64:
+		return int(t)
+	case float64:
+		return int(t)
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(t)); err == nil {
+			return n
+		}
+	}
+	return v
+}
+
+func mergeRouteList(a, b []map[string]any) []map[string]any {
+	res := make([]map[string]any, 0, len(a)+len(b))
+	res = append(res, a...)
+	res = append(res, b...)
+	return res
+}
+
+// ssrfPrivateIPv4CIDRs / ssrfPrivateIPv6CIDRs are the private/reserved ranges
+// blocked to prevent SSRF. They are emitted both as front blocks (catching
+// bare private IPs) and after every DNS-unlock resolve action (catching
+// private answers from a malicious/hijacked unlock DNS — DNS rebinding).
+var ssrfPrivateIPv4CIDRs = []string{
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"169.254.0.0/16",
+	"172.16.0.0/12",
+	"192.0.0.0/24",
+	"192.168.0.0/16",
+	"198.18.0.0/15",
+	"240.0.0.0/4",
+	"255.255.255.255/32",
+}
+
+var ssrfPrivateIPv6CIDRs = []string{
+	"::/128",
+	"::1/128",
+	"::ffff:0:0/96",
+	"fc00::/7",
+	"fe80::/10",
+}
+
+func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any) M {
+	return buildRoutesUnlock(panelRoutes, customRules, custom, newDNSUnlockCollector(""))
+}
+
+func buildRoutesUnlock(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, unlock *dnsUnlockCollector) M {
+	var rules []M
+	var unlockRules []M
+
+	// Structured custom routes now take the highest priority for panel-managed
+	// overrides. DNS unlock rules are the exception: their resolve+direct egress
+	// is deferred below the private-IP blocks so SSRF protection always wins.
+	for _, rule := range customRules {
+		if rule.Disabled {
+			continue
+		}
+		compiled := compileCustomRouteRuleUnlock(rule, unlock)
+		if isDNSRouteAction(rule.Action.Type) {
+			unlockRules = append(unlockRules, compiled...)
+		} else {
+			rules = append(rules, compiled...)
+		}
+	}
+
+	// Raw custom routes remain the escape hatch, but no longer outrank structured rules.
+	for _, cr := range custom {
+		rules = append(rules, M(cr))
+	}
+
+	// Standard blocks for private IPv4 and IPv6 ranges to prevent SSRF.
+	rules = append(rules,
+		M{
+			"outbound": "block",
+			"ip_cidr":  copyStrings(ssrfPrivateIPv4CIDRs),
+		},
+		M{
+			"outbound": "block",
+			"ip_cidr":  copyStrings(ssrfPrivateIPv6CIDRs),
+		},
+	)
+
+	// Custom DNS unlock rules sit below the SSRF blocks but still ahead of
+	// panel routes, preserving the custom-over-panel override order.
+	rules = append(rules, unlockRules...)
+
+	for _, pr := range panelRoutes {
+		rules = append(rules, compilePanelRouteRuleUnlock(pr, unlock)...)
+	}
+
+	return M{
+		"final": "direct",
+		"rules": rules,
+	}
+}
+
+// isDNSRouteAction reports whether a route action type is the DNS unlock split
+// (case-insensitive, surrounding whitespace ignored).
+func isDNSRouteAction(action string) bool {
+	return strings.EqualFold(strings.TrimSpace(action), "dns")
+}
+
+func compilePanelRouteRuleUnlock(pr model.RouteRule, unlock *dnsUnlockCollector) []M {
+	if len(pr.Match) == 0 {
+		return nil
+	}
+
+	// action "dns" is a real DNS unlock split: action_value is the unlock DNS
+	// IP[:port] or DoH URL (https://host[:port][/path]); matched domains resolve
+	// through dns.rules via that server and then egress direct. Invalid/empty
+	// values are skipped with a warning.
+	if isDNSRouteAction(pr.Action) {
+		target, ok := parseDNSUnlockValue(pr.ActionValue)
+		if !ok {
+			warnInvalidDNSUnlock("panel route", pr.ActionValue)
+			return nil
+		}
+		m := classifyDNSMatch(pr.Match, true, unlock)
+		return compileDNSUnlockMatch(m, target, unlock)
+	}
+
+	var domains, cidrs, ruleSets []string
+	for _, item := range pr.Match {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if tag, isGeo := geoRuleSetTag(item); isGeo {
+			if tag != "" {
+				ruleSets = append(ruleSets, tag)
+			}
+			continue
+		}
+		item = strings.TrimPrefix(item, "*.")
+		if strings.Contains(item, "/") {
+			cidrs = append(cidrs, item)
+			continue
+		}
+		domains = append(domains, item)
+	}
+
+	outbound := "block"
+	switch pr.Action {
+	case "direct":
+		outbound = "direct"
+	case "proxy":
+		if pr.ActionValue != "" {
+			outbound = pr.ActionValue
+		}
+	}
+
+	var compiled []M
+	if len(domains) > 0 {
+		compiled = append(compiled, M{
+			"domain_suffix": copyStrings(domains),
+			"outbound":      outbound,
+		})
+	}
+	if len(cidrs) > 0 {
+		compiled = append(compiled, M{
+			"ip_cidr":  copyStrings(cidrs),
+			"outbound": outbound,
+		})
+	}
+	if len(ruleSets) > 0 {
+		compiled = append(compiled, M{
+			"rule_set": copyStrings(ruleSets),
+			"outbound": outbound,
+		})
+	}
+	return compiled
+}
+
+// geoRuleSetTag detects a "geoip:<code>" / "geosite:<code>" match entry
+// (case-insensitive) and returns the corresponding sing-box rule_set tag
+// ("geoip-<code>" / "geosite-<code>", code trimmed and lowercased). The bool
+// result reports whether the entry is a geo entry at all; an empty code
+// yields an empty tag so callers can skip the entry entirely.
+func geoRuleSetTag(item string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(item))
+	for _, prefix := range []string{"geoip:", "geosite:"} {
+		if strings.HasPrefix(lower, prefix) {
+			code := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
+			if code == "" {
+				return "", true
+			}
+			return strings.TrimSuffix(prefix, ":") + "-" + code, true
+		}
+	}
+	return "", false
+}
+
+// splitGeoEntries partitions match values into plain entries and rule_set
+// tags extracted from geoip:/geosite: entries (empty codes are dropped).
+func splitGeoEntries(values []string) (plain, tags []string) {
+	for _, v := range values {
+		if tag, isGeo := geoRuleSetTag(v); isGeo {
+			if tag != "" {
+				tags = append(tags, tag)
+			}
+			continue
+		}
+		plain = append(plain, v)
+	}
+	return plain, tags
+}
+
+func compileCustomRouteRuleUnlock(rule model.CustomRouteRule, unlock *dnsUnlockCollector) []M {
+	if rule.Disabled {
+		return nil
+	}
+
+	// Structured dns action: action.target is the unlock DNS IP[:port] or DoH
+	// URL (https://host[:port][/path]).
+	if isDNSRouteAction(rule.Action.Type) {
+		target, ok := parseDNSUnlockValue(rule.Action.Target)
+		if !ok {
+			warnInvalidDNSUnlock("custom route "+rule.Name, rule.Action.Target)
+			return nil
+		}
+		m := classifyDNSMatch(rule.Match.Domains, false, unlock)
+		m = mergeDNSMatch(m, classifyDNSMatch(rule.Match.DomainSuffixes, true, unlock))
+		m = mergeDNSMatch(m, classifyDNSMatch(rule.Match.IPCIDRs, true, unlock))
+		return compileDNSUnlockMatch(m, target, unlock)
+	}
+
+	outbound := singboxOutboundForAction(rule.Action)
+
+	// All non-empty match fields of one structured rule compile with AND
+	// semantics: sing-box ANDs distinct keys inside a single rule (values
+	// within one key stay OR). Splitting each field into its own rule would
+	// turn e.g. {ip_cidrs, ports:["443"]} into "all port-443 traffic".
+	domains, domainTags := splitGeoEntries(rule.Match.Domains)
+	suffixes, suffixTags := splitGeoEntries(rule.Match.DomainSuffixes)
+	cidrs, cidrTags := splitGeoEntries(rule.Match.IPCIDRs)
+	ruleSets := append(append(append([]string{}, domainTags...), suffixTags...), cidrTags...)
+
+	// Cross-field AND conditions shared by every emitted sub-rule.
+	andFields := M{}
+	if len(rule.Match.Ports) > 0 {
+		ports, portRanges := splitPorts(rule.Match.Ports)
+		if len(ports) > 0 {
+			andFields["port"] = ports
+		}
+		if len(portRanges) > 0 {
+			andFields["port_range"] = portRanges
+		}
+	}
+	if len(rule.Match.Networks) > 0 {
+		andFields["network"] = copyStrings(rule.Match.Networks)
+	}
+	if len(rule.Match.SourceCIDRs) > 0 {
+		andFields["source_ip_cidr"] = copyStrings(rule.Match.SourceCIDRs)
+	}
+	if len(rule.Match.SourcePorts) > 0 {
+		ports, portRanges := splitPorts(rule.Match.SourcePorts)
+		if len(ports) > 0 {
+			andFields["source_port"] = ports
+		}
+		if len(portRanges) > 0 {
+			andFields["source_port_range"] = portRanges
+		}
+	}
+
+	// Plain destination matchers: AND across fields, OR within each list.
+	plain := M{}
+	if len(domains) > 0 {
+		plain["domain"] = copyStrings(domains)
+	}
+	if len(suffixes) > 0 {
+		plain["domain_suffix"] = copyStrings(suffixes)
+	}
+	if len(cidrs) > 0 {
+		plain["ip_cidr"] = copyStrings(cidrs)
+	}
+
+	var compiled []M
+	emit := func(match M) {
+		entry := M{"outbound": outbound}
+		for k, v := range match {
+			entry[k] = v
+		}
+		for k, v := range andFields {
+			entry[k] = v
+		}
+		compiled = append(compiled, entry)
+	}
+	if len(plain) > 0 {
+		emit(plain)
+	}
+	// geoip:/geosite: entries stay an alternative branch (same-kind lists
+	// merged into one rule_set), but every sub-rule still carries the other
+	// AND fields so ports/network/source constraints are never lost.
+	if len(ruleSets) > 0 {
+		emit(M{"rule_set": copyStrings(ruleSets)})
+	}
+	if len(plain) == 0 && len(ruleSets) == 0 && len(andFields) > 0 {
+		emit(M{})
+	}
+	return compiled
+}
+
+func singboxOutboundForAction(action model.RouteAction) string {
+	switch action.Type {
+	case "direct":
+		return "direct"
+	case "route":
+		if action.Target != "" {
+			return action.Target
+		}
+		return "block"
+	default:
+		return "block"
+	}
+}
+
+func splitPorts(values []string) ([]int, []string) {
+	var ports []int
+	var ranges []string
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if strings.ContainsAny(value, ":-") {
+			ranges = append(ranges, strings.ReplaceAll(value, "-", ":"))
+			continue
+		}
+		if port, err := strconv.Atoi(value); err == nil {
+			ports = append(ports, port)
+		}
+	}
+	return ports, ranges
+}
+
+func copyStrings(src []string) []string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]string, len(src))
+	copy(out, src)
+	return out
+}
+
+func mergeCustomSingbox(cfg M, kcfg config.KernelConfig) {
+	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
+	if err != nil {
+		nlog.Core().Error("failed to load custom sing-box config", "error", err)
+		return
+	}
+	if custom == nil {
+		return
+	}
+
+	// dns — custom replaces
+	if v, ok := custom["dns"]; ok {
+		cfg["dns"] = v
+	}
+
+	// experimental — custom replaces
+	if v, ok := custom["experimental"]; ok {
+		cfg["experimental"] = v
+	}
+
+	// outbounds — append custom entries
+	if v, ok := custom["outbounds"]; ok {
+		if existing, ok := cfg["outbounds"].([]M); ok {
+			cfg["outbounds"] = kernel.MergeAppendList(existing, v)
+		}
+	}
+
+	// endpoints (sing-box 1.11+ wireguard etc.) — append
+	if v, ok := custom["endpoints"]; ok {
+		if existing, ok := cfg["endpoints"].([]M); ok {
+			cfg["endpoints"] = kernel.MergeAppendList(existing, v)
+		} else {
+			if items := kernel.MergeAppendList(nil, v); len(items) > 0 {
+				cfg["endpoints"] = items
+			}
+		}
+	}
+
+	// route — merge sub-fields
+	if customRoute, ok := custom["route"]; ok {
+		if customRouteMap, ok := customRoute.(map[string]any); ok {
+			mergeCustomSingboxRoute(cfg, customRouteMap)
+		}
+	}
+}
+
+func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
+	route, ok := cfg["route"].(M)
+	if !ok {
+		route = M{}
+		cfg["route"] = route
+	}
+
+	// rules — custom rules prepended (so they match before panel rules)
+	if v, ok := customRoute["rules"]; ok {
+		if existing, ok := route["rules"].([]M); ok {
+			route["rules"] = kernel.MergePrependList(existing, v)
+		}
+	}
+
+	// rule_set — custom rule_sets appended
+	if v, ok := customRoute["rule_set"]; ok {
+		if existing, ok := route["rule_set"].([]M); ok {
+			route["rule_set"] = kernel.MergeAppendList(existing, v)
+		} else {
+			route["rule_set"] = kernel.MergeAppendList(nil, v)
+		}
+	}
+
+	// final, auto_detect_interface, default_interface, etc. — custom overrides
+	for k, v := range customRoute {
+		if k == "rules" || k == "rule_set" {
+			continue
+		}
+		route[k] = v
+	}
+}
+
+func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	base := M{
+		"tag":         nc.Protocol + "-in",
+		"listen":      "::",
+		"listen_port": nc.ServerPort,
+		// Smooth restarts overlap the old and new instances; reuse_addr
+		// (SO_REUSEADDR+SO_REUSEPORT on unix) lets both listeners share the
+		// port during the drain window. Upstream sing-box has no other way
+		// to overlap instances on the same port.
+		"reuse_addr": true,
+	}
+
+	switch nc.Protocol {
+	case "shadowsocks":
+		return buildShadowsocks(base, nc, users)
+	case "trojan":
+		return buildTrojan(base, nc, users, tc)
+	case "anytls":
+		return buildAnyTLS(base, nc, users, tc)
+	case "snell":
+		return buildSnell(base, nc, users)
+	default:
+		return nil
+	}
+}
+
+type ss2022Config struct {
+	size int
+}
+
+var ss2022Methods = map[string]ss2022Config{
+	"2022-blake3-aes-128-gcm":       {16},
+	"2022-blake3-aes-256-gcm":       {32},
+	"2022-blake3-chacha20-poly1305": {32},
+}
+
+func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
+	base["type"] = "shadowsocks"
+	base["method"] = nc.Cipher
+
+	ss2022, isSS2022 := ss2022Methods[nc.Cipher]
+	if isSS2022 {
+		base["password"] = nc.ServerKey
+	}
+
+	userList := make([]M, len(users))
+	var rawBuf []byte
+	if isSS2022 {
+		rawBuf = make([]byte, ss2022.size)
+	}
+
+	for i := range users {
+		u := &users[i]
+		user := M{
+			"name":     u.UUID,
+			"password": u.UUID,
+		}
+
+		if isSS2022 {
+			// Reuse buffer and clear it to maintain SS2022 key integrity
+			for j := range rawBuf {
+				rawBuf[j] = 0
+			}
+			copy(rawBuf, u.UUID)
+			user["password"] = base64.StdEncoding.EncodeToString(rawBuf)
+		}
+		userList[i] = user
+	}
+	base["users"] = userList
+
+	if nc.Plugin != "" {
+		nlog.Core().Warn("sing-box shadowsocks inbound does not support plugin, ignoring", "plugin", nc.Plugin)
+	}
+
+	return base
+}
+
+func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	base["type"] = "trojan"
+
+	userList := make([]M, len(users))
+	for i := range users {
+		u := &users[i]
+		userList[i] = M{
+			"name":     u.UUID,
+			"password": u.UUID,
+		}
+	}
+	base["users"] = userList
+
+	applyTransport(base, nc)
+	applyProxyProtocol(base, nc)
+	applyMultiplex(base, nc)
+
+	if nc.TLS == 1 {
+		if tls := buildTLSConfig(nc, tc); tls != nil {
+			base["tls"] = tls
+		}
+	} else if nc.TLS == 2 {
+		base["tls"] = buildRealityConfig(nc)
+	}
+
+	// If still no TLS/Reality but cert paths exist, enable TLS (panel may omit tls=1).
+	if _, ok := base["tls"]; !ok {
+		if tls := buildTLSConfig(nc, tc); tls != nil {
+			base["tls"] = tls
+		}
+	}
+
+	if base["tls"] == nil {
+		nlog.Core().Warn("trojan inbound has no TLS (no certificate paths and no Reality); sing-box may refuse to start until cert_mode provides cert/key or Reality is configured")
+	}
+
+	return base
+}
+
+func buildAnyTLS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	base["type"] = "anytls"
+
+	userList := make([]M, 0, len(users))
+	for _, u := range users {
+		userList = append(userList, M{
+			"name":     u.UUID,
+			"password": u.UUID,
+		})
+	}
+	base["users"] = userList
+
+	if nc.PaddingScheme != "" {
+		base["padding_scheme"] = nc.PaddingScheme
+	}
+
+	if tls := buildTLSConfig(nc, tc); tls != nil {
+		base["tls"] = tls
+	} else {
+		nlog.Core().Warn("anytls requires TLS certificate files on disk; configure cert_mode (self, file, http, dns, or content). Sing-box will not start this inbound without tls.")
+	}
+	return base
+}
+
+// buildSnell emits cbnode's multi-PSK Snell v6 inbound (TypeSnellMulti).
+// cloudbox contract: version fixed 6 (0 = unset → 6), mode default/unshaped/
+// unsafe-raw (empty → default), and every enabled user's UUID is both the
+// inbound user name and that user's PSK — clients connect natively without
+// any userkey. The inbound trial-decrypts the first record per user PSK.
+func buildSnell(base M, nc *model.NodeSpec, users []model.UserSpec) M {
+	base["type"] = TypeSnellMulti
+	if nc.Version != 0 && nc.Version != 6 {
+		nlog.Core().Warn("snell: only version 6 is supported, using 6", "version", nc.Version)
+	}
+	mode := strings.ToLower(strings.TrimSpace(nc.SnellMode))
+	if mode == "" {
+		mode = "default"
+	}
+	base["mode"] = mode
+
+	userList := make([]M, 0, len(users))
+	for _, u := range users {
+		userList = append(userList, M{
+			"name": u.UUID,
+			"psk":  u.UUID,
+		})
+	}
+	base["users"] = userList
+	return base
+}
+
+func applyTransport(base M, nc *model.NodeSpec) {
+	if nc.Network == "" || nc.Network == "tcp" {
+		return
+	}
+
+	transport := M{"type": nc.Network}
+
+	if nc.NetworkSettings != nil {
+		switch nc.Network {
+		case "ws":
+			if v, ok := nc.NetworkSettings["path"]; ok {
+				transport["path"] = v
+			}
+			if v, ok := nc.NetworkSettings["headers"]; ok {
+				transport["headers"] = v
+			}
+			if v, ok := nc.NetworkSettings["host"]; ok {
+				if transport["headers"] == nil {
+					transport["headers"] = M{"Host": v}
+				}
+			}
+			if v, ok := nc.NetworkSettings["max_early_data"]; ok {
+				transport["max_early_data"] = v
+			}
+			if v, ok := nc.NetworkSettings["early_data_header_name"]; ok {
+				transport["early_data_header_name"] = v
+			}
+		case "grpc":
+			if v, ok := nc.NetworkSettings["serviceName"]; ok {
+				transport["service_name"] = v
+			} else if v, ok := nc.NetworkSettings["service_name"]; ok {
+				transport["service_name"] = v
+			}
+		case "httpupgrade":
+			if v, ok := nc.NetworkSettings["path"]; ok {
+				transport["path"] = v
+			}
+			if v, ok := nc.NetworkSettings["host"]; ok {
+				transport["host"] = v
+			}
+		case "h2", "http":
+			transport["type"] = "http"
+			if v, ok := nc.NetworkSettings["path"]; ok {
+				transport["path"] = v
+			}
+			if v, ok := nc.NetworkSettings["host"]; ok {
+				transport["host"] = v
+			}
+		}
+	}
+
+	base["transport"] = transport
+}
+
+// buildTLSConfig returns sing-box inbound TLS options when certificate material
+// is available. Returns nil if no TLS material is provided.
+func buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
+	if !tc.HasCert() {
+		return nil
+	}
+
+	t := M{"enabled": true}
+
+	serverName := nc.ServerName
+	if serverName == "" && nc.Host != "" {
+		serverName = nc.Host
+	}
+	if serverName != "" {
+		t["server_name"] = serverName
+	}
+
+	if nc.TLSSettings != nil {
+		if sn, ok := nc.TLSSettings["server_name"]; ok && sn != "" {
+			t["server_name"] = sn
+		}
+		if alpn, ok := nc.TLSSettings["alpn"]; ok {
+			t["alpn"] = alpn
+		}
+		// ECH server-side: only key/key_path needed for inbound
+		if ech := extractECHInbound(nc.TLSSettings); ech != nil {
+			t["ech"] = ech
+		}
+	}
+
+	t["certificate"] = []string{string(tc.CertPEM)}
+	t["key"] = []string{string(tc.KeyPEM)}
+
+	return t
+}
+
+func buildRealityConfig(nc *model.NodeSpec) M {
+	tls := M{"enabled": true}
+	if nc.TLSSettings == nil {
+		return tls
+	}
+
+	reality := M{"enabled": true}
+	var settings struct {
+		PrivateKey string `mapstructure:"private_key"`
+		ShortID    any    `mapstructure:"short_id"`
+		Dest       string `mapstructure:"dest"`
+		ServerName string `mapstructure:"server_name"`
+		ServerPort int    `mapstructure:"server_port"`
+	}
+
+	decoderConfig := &mapstructure.DecoderConfig{
+		Metadata:         nil,
+		Result:           &settings,
+		WeaklyTypedInput: true,
+	}
+	decoder, _ := mapstructure.NewDecoder(decoderConfig)
+	_ = decoder.Decode(nc.TLSSettings)
+
+	if settings.PrivateKey != "" {
+		reality["private_key"] = settings.PrivateKey
+	}
+
+	switch v := settings.ShortID.(type) {
+	case string:
+		reality["short_id"] = []string{v}
+	case []any:
+		ids := make([]string, 0, len(v))
+		for _, item := range v {
+			ids = append(ids, fmt.Sprintf("%v", item))
+		}
+		reality["short_id"] = ids
+	case []string:
+		reality["short_id"] = v
+	}
+
+	dest := settings.Dest
+	if dest == "" {
+		dest = settings.ServerName
+	}
+
+	if dest != "" {
+		handshake := M{"server": dest, "server_port": 443}
+		if parts := strings.SplitN(dest, ":", 2); len(parts) == 2 {
+			handshake["server"] = parts[0]
+			if p, err := strconv.Atoi(parts[1]); err == nil {
+				handshake["server_port"] = p
+			}
+		} else if settings.ServerPort > 0 {
+			handshake["server_port"] = settings.ServerPort
+		}
+		reality["handshake"] = handshake
+	}
+
+	if settings.ServerName != "" {
+		tls["server_name"] = settings.ServerName
+	}
+
+	tls["reality"] = reality
+	return tls
+}
+
+func applyMultiplex(base M, nc *model.NodeSpec) {
+	if nc.Multiplex == nil || !nc.Multiplex.Enabled {
+		return
+	}
+
+	mux := M{
+		"enabled": true,
+	}
+	if nc.Multiplex.Padding {
+		mux["padding"] = true
+	}
+
+	if nc.Multiplex.Brutal != nil && nc.Multiplex.Brutal.Enabled {
+		brutal := M{
+			"enabled": true,
+		}
+		if nc.Multiplex.Brutal.UpMbps > 0 {
+			brutal["up_mbps"] = nc.Multiplex.Brutal.UpMbps
+		}
+		if nc.Multiplex.Brutal.DownMbps > 0 {
+			brutal["down_mbps"] = nc.Multiplex.Brutal.DownMbps
+		}
+		mux["brutal"] = brutal
+	}
+
+	base["multiplex"] = mux
+}
+
+// applyProxyProtocol is a no-op on official sing-box: inbound PROXY protocol
+// support was removed upstream (sing-box 1.6.0) and setting proxy_protocol
+// makes the listener fail to start. Emit a warning instead so operators know
+// to terminate PROXY protocol in front of the node (e.g. nginx/CDN).
+func applyProxyProtocol(base M, nc *model.NodeSpec) {
+	if !nc.GetProxyProtocol() {
+		return
+	}
+	nlog.Core().Warn("sing-box inbound does not support proxy_protocol (removed upstream), ignoring; strip PROXY protocol in front of the node")
+}
+
+// extractECHInbound extracts ECH config for sing-box server (inbound).
+// sing-box InboundECHOptions needs: enabled, key (PEM array), key_path.
+func extractECHInbound(tlsSettings map[string]interface{}) M {
+	echRaw, ok := tlsSettings["ech"]
+	if !ok {
+		return nil
+	}
+	echMap, ok := echRaw.(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	enabled, _ := echMap["enabled"].(bool)
+	if !enabled {
+		return nil
+	}
+	ech := M{"enabled": true}
+	hasSource := false
+	if key, _ := echMap["key"].(string); key != "" {
+		ech["key"] = []string{key} // sing-box expects PEM as-is
+		hasSource = true
+	}
+	if keyPath, _ := echMap["key_path"].(string); keyPath != "" {
+		ech["key_path"] = keyPath
+		hasSource = true
+	}
+	if !hasSource {
+		nlog.Core().Warn("ECH enabled but no key or key_path provided")
+	}
+	return ech // let sing-box report a clear error if key is missing
+}
