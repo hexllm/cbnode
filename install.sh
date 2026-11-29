@@ -46,6 +46,11 @@ OS=""
 DOWNLOAD_URL=""
 TMP_DIR=""
 BACKUP_PATH=""
+BACKUP_READY=0
+HAD_BINARY=0
+HAD_CONFIG=0
+HAD_CREDENTIALS=0
+HAD_SERVICE=0
 SERVICE_EXISTED=0
 CLEANUP_DONE=0
 
@@ -89,27 +94,36 @@ load_health_port_from_config() {
 
 rollback_install() {
     log_warn "Rolling back installation"
-    if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
+    # Only a fully staged backup (BACKUP_READY=1) may be used for restore.
+    # Without it, never delete a file that existed before this install: the
+    # original is still in place (or the backup did not finish, so removing it
+    # would destroy the only copy). Cleanup is limited to files this run created.
+    if [ -n "$BACKUP_PATH" ] && [ "$BACKUP_READY" -eq 1 ] && [ -d "$BACKUP_PATH" ]; then
         if [ -f "$BACKUP_PATH/cbnode" ]; then
             install -m 755 "$BACKUP_PATH/cbnode" "$BINARY_PATH"
-        else
+        elif [ "$HAD_BINARY" -eq 0 ]; then
             rm -f "$BINARY_PATH"
         fi
         if [ -f "$BACKUP_PATH/config.yml" ]; then
             install -m 600 "$BACKUP_PATH/config.yml" "$CONFIG_FILE"
-        else
+        elif [ "$HAD_CONFIG" -eq 0 ]; then
             rm -f "$CONFIG_FILE"
         fi
         if [ -f "$BACKUP_PATH/credentials.env" ]; then
             install -m 600 "$BACKUP_PATH/credentials.env" "$CREDENTIALS_FILE"
-        else
+        elif [ "$HAD_CREDENTIALS" -eq 0 ]; then
             rm -f "$CREDENTIALS_FILE"
         fi
         if [ -f "$BACKUP_PATH/${SERVICE_NAME}" ]; then
             install -m 644 "$BACKUP_PATH/${SERVICE_NAME}" "$SERVICE_PATH"
-        else
+        elif [ "$HAD_SERVICE" -eq 0 ]; then
             rm -f "$SERVICE_PATH"
         fi
+    else
+        if [ "$HAD_BINARY" -eq 0 ]; then rm -f "$BINARY_PATH"; fi
+        if [ "$HAD_CONFIG" -eq 0 ]; then rm -f "$CONFIG_FILE"; fi
+        if [ "$HAD_CREDENTIALS" -eq 0 ]; then rm -f "$CREDENTIALS_FILE"; fi
+        if [ "$HAD_SERVICE" -eq 0 ]; then rm -f "$SERVICE_PATH"; fi
     fi
     load_health_port_from_config "$CONFIG_FILE"
     systemctl daemon-reload || true
@@ -619,23 +633,59 @@ EOF_UNIT
 }
 
 backup_existing_state() {
+    # Record what existed BEFORE any copy so rollback can distinguish files this
+    # install created from originals that must never be deleted.
+    HAD_BINARY=0
+    HAD_CONFIG=0
+    HAD_CREDENTIALS=0
+    HAD_SERVICE=0
+    if [ -f "$BINARY_PATH" ]; then HAD_BINARY=1; fi
+    if [ -f "$CONFIG_FILE" ]; then HAD_CONFIG=1; fi
+    if [ -f "$CREDENTIALS_FILE" ]; then HAD_CREDENTIALS=1; fi
+    if [ -f "$SERVICE_PATH" ]; then HAD_SERVICE=1; fi
+    SERVICE_EXISTED="$HAD_SERVICE"
+
+    BACKUP_READY=0
+    local staging="${BACKUP_DIR}/.tmp-$$"
+    rm -rf "$staging"
+    mkdir -p "$staging"
+
+    # Stage every copy first; mv into the final path only after all succeed so a
+    # partial backup can never masquerade as a complete one.
+    if [ "$HAD_BINARY" -eq 1 ]; then
+        if ! cp "$BINARY_PATH" "$staging/cbnode"; then
+            rm -rf "$staging"
+            return 1
+        fi
+    fi
+    if [ "$HAD_CONFIG" -eq 1 ]; then
+        if ! cp "$CONFIG_FILE" "$staging/config.yml"; then
+            rm -rf "$staging"
+            return 1
+        fi
+    fi
+    if [ "$HAD_CREDENTIALS" -eq 1 ]; then
+        if ! cp "$CREDENTIALS_FILE" "$staging/credentials.env"; then
+            rm -rf "$staging"
+            return 1
+        fi
+    fi
+    if [ "$HAD_SERVICE" -eq 1 ]; then
+        if ! cp "$SERVICE_PATH" "$staging/${SERVICE_NAME}"; then
+            rm -rf "$staging"
+            return 1
+        fi
+    fi
+
     BACKUP_PATH="${BACKUP_DIR}/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$BACKUP_PATH"
-    if [ -x "$BINARY_PATH" ]; then
-        cp "$BINARY_PATH" "$BACKUP_PATH/cbnode"
+    if [ -e "$BACKUP_PATH" ]; then
+        BACKUP_PATH="${BACKUP_PATH}-$$"
     fi
-    if [ -f "$CONFIG_FILE" ]; then
-        cp "$CONFIG_FILE" "$BACKUP_PATH/config.yml"
+    if ! mv "$staging" "$BACKUP_PATH"; then
+        rm -rf "$staging"
+        return 1
     fi
-    if [ -f "$CREDENTIALS_FILE" ]; then
-        cp "$CREDENTIALS_FILE" "$BACKUP_PATH/credentials.env"
-    fi
-    if [ -f "$SERVICE_PATH" ]; then
-        cp "$SERVICE_PATH" "$BACKUP_PATH/${SERVICE_NAME}"
-        SERVICE_EXISTED=1
-    else
-        SERVICE_EXISTED=0
-    fi
+    BACKUP_READY=1
 }
 
 stop_existing_service() {

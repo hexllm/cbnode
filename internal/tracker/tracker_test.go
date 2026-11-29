@@ -378,3 +378,31 @@ func TestProcess_PrunesLastSeen(t *testing.T) {
 		t.Errorf("lastSeen size = %d, want 1", n)
 	}
 }
+
+// TestResetAliveIPsConsumer verifies the WS retry path: resetting one
+// consumer's dedup hash forces a resend without affecting other consumers.
+func TestResetAliveIPsConsumer(t *testing.T) {
+	tr := New()
+	alive := map[int]map[string]bool{1: {"1.2.3.4": true}}
+	tr.Process(nil, alive, 1)
+
+	first := tr.FlushAliveIPsFor(ConsumerWS)
+	if first == nil {
+		t.Fatal("first WS flush must return the snapshot")
+	}
+	if again := tr.FlushAliveIPsFor(ConsumerWS); again != nil {
+		t.Fatal("unchanged WS snapshot must be deduplicated")
+	}
+
+	// REST consumer has independent state and must still emit once.
+	if got := tr.FlushAliveIPsFor(ConsumerReport); got == nil {
+		t.Fatal("report consumer was incorrectly deduplicated")
+	}
+
+	tr.ResetAliveIPsConsumer(ConsumerWS)
+	if resent := tr.FlushAliveIPsFor(ConsumerWS); resent == nil {
+		t.Fatal("reset consumer must retransmit the current snapshot")
+	} else if len(resent[1]) != 1 || resent[1][0] != "1.2.3.4" {
+		t.Fatalf("unexpected retransmitted snapshot: %+v", resent)
+	}
+}

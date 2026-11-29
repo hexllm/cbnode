@@ -56,6 +56,11 @@ type Service struct {
 	// pushActive prevents overlapping push/pull goroutines.
 	pushActive atomic.Bool
 	pullActive atomic.Bool
+	// userVersion increments whenever a WS or REST user snapshot is applied.
+	// An async REST pull that started before a newer WS user event must not
+	// overwrite the fresher state when it completes. Only the service's main
+	// goroutine mutates it; the pull goroutine just carries a snapshot value.
+	userVersion uint64
 	// pullResults delivers async pullViaAPI results back to the main goroutine.
 	pullResults chan pullResult
 
@@ -74,11 +79,12 @@ type Service struct {
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type pullResult struct {
-	config      *model.NodeSpec
-	users       []model.UserSpec
-	configHash  string
-	userHash    string
-	certChanged bool
+	config       *model.NodeSpec
+	users        []model.UserSpec
+	configHash   string
+	userHash     string
+	certChanged  bool
+	startUserVer uint64
 }
 
 // apiBackoff implements simple exponential backoff for API failures.
@@ -246,6 +252,18 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
+// resolveReportInterval applies the interval precedence local config (>0) →
+// handshake bootstrap (>0) → NodeConfig.BaseConfig (>0) → default 60, and
+// normalises every non-positive value to 60.
+func resolveReportInterval(local, bootstrap, base int) int {
+	for _, v := range []int{local, bootstrap, base} {
+		if v > 0 {
+			return v
+		}
+	}
+	return 60
+}
+
 func (s *Service) initialSetup(ctx context.Context) error {
 	// Register speed limit lookup with kernel unconditionally (before push/poll branch).
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
@@ -256,23 +274,8 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		return err
 	}
 
-	if s.cfg.Node.PushInterval == 0 && bootstrap.PushInterval > 0 {
-		s.pushInterval = bootstrap.PushInterval
-	} else {
-		s.pushInterval = s.cfg.Node.PushInterval
-	}
-	if s.pushInterval == 0 {
-		s.pushInterval = 60
-	}
-
-	if s.cfg.Node.PullInterval == 0 && bootstrap.PullInterval > 0 {
-		s.pullInterval = bootstrap.PullInterval
-	} else {
-		s.pullInterval = s.cfg.Node.PullInterval
-	}
-	if s.pullInterval == 0 {
-		s.pullInterval = 60
-	}
+	s.pushInterval = resolveReportInterval(s.cfg.Node.PushInterval, bootstrap.PushInterval, bootstrap.ConfigPushInterval)
+	s.pullInterval = resolveReportInterval(s.cfg.Node.PullInterval, bootstrap.PullInterval, bootstrap.ConfigPullInterval)
 
 	if bootstrap.Push != nil {
 		s.wsClient = bootstrap.Push
@@ -463,8 +466,12 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		} else {
 			nlog.Core().Info("ws connected")
 		}
-		// After reconnect, proactively pull once to ensure we haven't missed
-		// any updates during the disconnection window.
+		// After reconnect, proactively pull once to catch missed updates, and
+		// clear the WS device dedup hash so a report missed while offline is
+		// retransmitted immediately.
+		if s.tracker != nil {
+			s.tracker.ResetAliveIPsConsumer(tracker.ConsumerWS)
+		}
 		s.pullViaAPIAsync(ctx)
 	} else {
 		s.metricsMu.Lock()
@@ -640,6 +647,7 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	}
 
 	currentConfigHash := s.lastConfigHash
+	startUserVer := s.userVersion
 
 	go func() {
 		defer s.pullActive.Store(false)
@@ -655,7 +663,7 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		}
 		s.pullBackoff.onSuccess()
 
-		result := pullResult{certChanged: certChanged}
+		result := pullResult{certChanged: certChanged, startUserVer: startUserVer}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
@@ -678,6 +686,11 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 // applyPullResult processes the result of an async pullViaAPI on the main goroutine.
 func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	s.wsResyncPending.Store(false)
+	if result.users != nil && s.userVersion != result.startUserVer {
+		nlog.Core().Debug("discarding stale REST user snapshot; WS users are newer",
+			"start_version", result.startUserVer, "current_version", s.userVersion)
+		result.users = nil
+	}
 	configChanged := false
 	s.metricsMu.Lock()
 	prevConfig := s.lastConfig
@@ -747,6 +760,9 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	if users == nil {
 		users = []model.UserSpec{}
 	}
+	// Bump before applying so any REST poll that captured the previous version
+	// cannot later overwrite this newer WS/REST user state.
+	s.userVersion++
 
 	s.metricsMu.RLock()
 	prevUsers = append([]model.UserSpec(nil), s.lastUsers...)
@@ -1241,7 +1257,13 @@ func (s *Service) sendDeviceBatch() {
 		nlog.Core().Debug("device snapshot unchanged, skipping")
 		return
 	}
-	s.sink.ReportDevices(s.wsClient, devices)
+	if !s.sink.ReportDevices(s.wsClient, devices) {
+		// Enqueue failed (disconnected/slow socket): roll back the dedup hash so
+		// the next opportunity retransmits instead of being suppressed forever.
+		s.tracker.ResetAliveIPsConsumer(tracker.ConsumerWS)
+		nlog.Core().Warn("device snapshot enqueue failed, will retransmit", "users", len(devices))
+		return
+	}
 	nlog.Core().Debug("device snapshot sent", "users", len(devices))
 }
 
@@ -1275,7 +1297,16 @@ func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert) error {
 		needsCert = true
 	case "trojan":
 		if spec.TLS != 2 {
-			needsCert = true
+			// Trojan may terminate TLS upstream (CDN/Nginx). Only require a
+			// local certificate when cert_config explicitly asks for one;
+			// empty/"none" preserves the plaintext fallback used by buildTrojan.
+			mode := ""
+			if spec.CertConfig != nil {
+				mode = strings.ToLower(strings.TrimSpace(spec.CertConfig.CertMode))
+			}
+			if mode != "" && mode != "none" {
+				needsCert = true
+			}
 		}
 	}
 	if needsCert && !hasUsableTLSConfig(spec, tls) {

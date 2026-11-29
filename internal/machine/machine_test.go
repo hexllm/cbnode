@@ -2,6 +2,7 @@ package machine
 
 import (
 	"testing"
+	"time"
 
 	"github.com/hexllm/cbnode/internal/config"
 )
@@ -38,5 +39,26 @@ func TestOrchestrator_StopAllCancelsWS(t *testing.T) {
 
 	if !cancelled {
 		t.Error("stopAll must cancel the shared WS")
+	}
+}
+
+// TestStopNodeTimeoutDoesNotBlock guards rediscover: a service that ignores
+// cancellation must not block stopNode forever.
+func TestStopNodeTimeoutDoesNotBlock(t *testing.T) {
+	o := New(&config.Config{Machine: &config.MachineConfig{}})
+	o.nodeStopTimeout = 20 * time.Millisecond
+	o.nodes[1] = &nodeHandle{cancel: func() {}, done: make(chan struct{})}
+
+	start := time.Now()
+	o.stopNode(1)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("stopNode blocked for %s, want ~20ms timeout", elapsed)
+	}
+
+	o.mu.Lock()
+	_, exists := o.nodes[1]
+	o.mu.Unlock()
+	if exists {
+		t.Fatal("stopNode must remove the handle even after timeout")
 	}
 }

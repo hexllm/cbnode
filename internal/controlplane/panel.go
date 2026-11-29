@@ -62,6 +62,8 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("initial config normalize: %w", err)
 	}
+	bootstrap.ConfigPushInterval = configSnapshot.BaseConfig.PushInterval
+	bootstrap.ConfigPullInterval = configSnapshot.BaseConfig.PullInterval
 	bootstrap.Users = model.UserSpecsFromPanel(users)
 	return bootstrap, nil
 }
@@ -107,10 +109,11 @@ func (p *PanelControlPlane) Report(payload ReportPayload) error {
 	return p.client.Report(payload.Traffic, payload.Alive, payload.Online, payload.CPU, payload.Mem, payload.Swap, payload.Disk, payload.Metrics)
 }
 
-func (p *PanelControlPlane) ReportDevices(push PushClient, devices map[int][]string) {
+func (p *PanelControlPlane) ReportDevices(push PushClient, devices map[int][]string) bool {
 	if push != nil {
-		push.SendDeviceReport(devices)
+		return push.SendDeviceReport(devices)
 	}
+	return false
 }
 
 func (p *PanelControlPlane) Metrics() APIMetrics {
@@ -177,6 +180,6 @@ func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, err
 
 func (p *panelPushClient) Run(ctx context.Context) { p.inner.Run(ctx) }
 func (p *panelPushClient) IsConnected() bool       { return p.inner.IsConnected() }
-func (p *panelPushClient) SendDeviceReport(devices map[int][]string) {
-	p.inner.SendDeviceReport(devices)
+func (p *panelPushClient) SendDeviceReport(devices map[int][]string) bool {
+	return p.inner.SendDeviceReport(devices)
 }

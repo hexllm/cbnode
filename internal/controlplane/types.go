@@ -37,10 +37,14 @@ type APIMetrics struct {
 type Bootstrap struct {
 	PushInterval int
 	PullInterval int
-	Push         PushClient
-	Config       *model.NodeSpec
-	Users        []model.UserSpec
-	Mailbox      *NodeMailbox
+	// ConfigPushInterval/ConfigPullInterval mirror NodeConfig.base_config and
+	// are used as the third interval fallback when handshake settings are absent.
+	ConfigPushInterval int
+	ConfigPullInterval int
+	Push               PushClient
+	Config             *model.NodeSpec
+	Users              []model.UserSpec
+	Mailbox            *NodeMailbox
 }
 
 type Snapshot struct {
@@ -62,7 +66,7 @@ type ReportPayload struct {
 type PushClient interface {
 	Run(ctx context.Context)
 	IsConnected() bool
-	SendDeviceReport(devices map[int][]string)
+	SendDeviceReport(devices map[int][]string) bool
 }
 
 type Source interface {
@@ -76,7 +80,7 @@ type Source interface {
 
 type Sink interface {
 	Report(payload ReportPayload) error
-	ReportDevices(push PushClient, devices map[int][]string)
+	ReportDevices(push PushClient, devices map[int][]string) bool
 	SupportsReporting() bool
 	SupportsDeviceReports() bool
 }

@@ -1,12 +1,15 @@
 package singbox
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,14 +75,119 @@ func TestDomainListRuleSetJSON(t *testing.T) {
 		t.Fatalf("unexpected rules: %+v", rs.Rules)
 	}
 
-	// Empty: still a valid version-2 rule-set placeholder.
+	// Empty: still a valid version-2 rule-set placeholder, but with an empty
+	// rules array (an empty {} rule is rejected by NewHeadlessRule).
 	empty := domainListRuleSetJSON(nil)
+	if string(empty) != `{"version":2,"rules":[]}` {
+		t.Fatalf("empty rule_set = %s, want {\"version\":2,\"rules\":[]}", empty)
+	}
 	var emptyCompat option.PlainRuleSetCompat
 	if err := json.Unmarshal(empty, &emptyCompat); err != nil {
 		t.Fatalf("sing-box rejected empty rule_set: %v (%s)", err, empty)
 	}
 	if emptyCompat.Version != 2 {
 		t.Fatalf("empty version = %d, want 2", emptyCompat.Version)
+	}
+	if rs := decodeRuleSetFile(t, empty); len(rs.Rules) != 0 {
+		t.Fatalf("empty placeholder must have no rules, got %+v", rs.Rules)
+	}
+}
+
+// newTestRemoteListManager returns a manager configured for httptest servers:
+// plain HTTP is allowed and the SSRF-safe production dialer is replaced with a
+// normal client so 127.0.0.1 is reachable. Production defaults are covered by
+// TestRemoteListDefaultClientPolicy.
+func newTestRemoteListManager(dir string, retry time.Duration) *RemoteListManager {
+	m := NewRemoteListManager(dir, retry)
+	m.allowInsecureHTTP = true
+	m.client = &http.Client{Timeout: remoteListFetchTimeout}
+	return m
+}
+
+func TestValidateRemoteListURL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		url     string
+		allow   bool
+		wantErr bool
+	}{
+		{"https production", "https://lists.example.com/a.txt", false, false},
+		{"https private literal rejected", "https://127.0.0.1/a.txt", false, true},
+		{"https metadata literal rejected", "https://169.254.169.254/a.txt", false, true},
+		{"http production rejected", "http://lists.example.com/a.txt", false, true},
+		{"http test allowed", "http://127.0.0.1:1/a.txt", true, false},
+		{"ftp rejected", "ftp://lists.example.com/a.txt", true, true},
+		{"missing host", "https:///a.txt", false, true},
+		{"userinfo rejected", "https://user:pass@lists.example.com/a.txt", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateRemoteListURL(tc.url, tc.allow)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateRemoteListURL(%q, allow=%v) = %v, wantErr=%v", tc.url, tc.allow, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestIsBlockedRemoteAddr(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1",
+		"127.1.2.3",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"169.254.169.254", // cloud metadata
+		"0.0.0.0",
+		"0.1.2.3",
+		"100.64.0.1", // CGNAT
+		"240.0.0.1",  // reserved
+		"255.255.255.255",
+		"::",
+		"::1",
+		"fc00::1", // ULA
+		"fd12::1",
+		"fe80::1",          // link-local
+		"::ffff:127.0.0.1", // IPv4-mapped
+		"::ffff:8.8.8.8",
+		"64:ff9b::7f00:1", // NAT64
+		"2001:db8::1",
+	}
+	for _, raw := range blocked {
+		addr := netip.MustParseAddr(raw)
+		if !isBlockedRemoteAddr(addr) {
+			t.Errorf("isBlockedRemoteAddr(%s) = false, want blocked", raw)
+		}
+	}
+
+	allowed := []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "2001:4860:4860::8888"}
+	for _, raw := range allowed {
+		addr := netip.MustParseAddr(raw)
+		if isBlockedRemoteAddr(addr) {
+			t.Errorf("isBlockedRemoteAddr(%s) = true, want allowed", raw)
+		}
+	}
+}
+
+// TestRemoteListDefaultClientPolicy verifies production defaults: plain HTTP is
+// rejected before any request and the safe dialer refuses loopback/private/
+// metadata literals without touching the network.
+func TestRemoteListDefaultClientPolicy(t *testing.T) {
+	m := NewRemoteListManager(t.TempDir(), 0)
+	defer m.Close()
+
+	if _, err := m.fetch(context.Background(), "http://127.0.0.1:1/list.txt"); err == nil {
+		t.Fatal("production fetch must reject plain http")
+	}
+
+	for _, addr := range []string{"127.0.0.1:443", "10.0.0.1:443", "169.254.169.254:80", "[::1]:443", "[::ffff:127.0.0.1]:443"} {
+		if _, err := safeRemoteListDialContext(context.Background(), "tcp", addr); err == nil {
+			t.Errorf("safe dialer must reject %s", addr)
+		}
+	}
+
+	redirectErr := m.client.CheckRedirect(&http.Request{}, nil)
+	if redirectErr == nil || !strings.Contains(redirectErr.Error(), "redirect") {
+		t.Fatalf("redirect must be rejected, got %v", redirectErr)
 	}
 }
 
@@ -133,7 +241,7 @@ func TestRemoteListManager_FetchSuccess(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	m := NewRemoteListManager(dir, 20*time.Millisecond)
+	m := newTestRemoteListManager(dir, 20*time.Millisecond)
 	defer m.Close()
 	url := srv.URL + "/list.txt"
 	m.Sync([]string{url})
@@ -153,7 +261,7 @@ func TestRemoteListManager_RetryThenStop(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	m := NewRemoteListManager(dir, 20*time.Millisecond)
+	m := newTestRemoteListManager(dir, 20*time.Millisecond)
 	defer m.Close()
 	url := srv.URL + "/list.txt"
 	m.Sync([]string{url})
@@ -174,7 +282,7 @@ func TestRemoteListManager_FailureKeepsCache(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	m := NewRemoteListManager(dir, 20*time.Millisecond)
+	m := newTestRemoteListManager(dir, 20*time.Millisecond)
 	defer m.Close()
 	url := srv.URL + "/list.txt"
 	// Pre-existing cache must survive fetch failures.
@@ -196,7 +304,7 @@ func TestRemoteListManager_FirstFailurePlaceholder(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	m := NewRemoteListManager(dir, 20*time.Millisecond)
+	m := newTestRemoteListManager(dir, 20*time.Millisecond)
 	defer m.Close()
 	url := srv.URL + "/list.txt"
 	m.Sync([]string{url})
@@ -213,7 +321,7 @@ func TestRemoteListManager_SyncCancelsRemoved(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	m := NewRemoteListManager(dir, 20*time.Millisecond)
+	m := newTestRemoteListManager(dir, 20*time.Millisecond)
 	defer m.Close()
 	url := srv.URL + "/list.txt"
 	m.Sync([]string{url})

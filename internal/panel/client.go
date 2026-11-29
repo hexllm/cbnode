@@ -2,12 +2,15 @@ package panel
 
 import (
 	"bytes"
+	cryptorand "crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,7 +170,66 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 		payload["metrics"] = metrics
 	}
 
-	return c.postJSON("/api/v2/server/report", payload)
+	headers := map[string]string(nil)
+	if len(traffic) > 0 {
+		reportID := newReportID(c.nodeID)
+		payload["report_id"] = reportID
+		headers = map[string]string{"X-Report-Id": reportID}
+	}
+
+	return c.postJSONWithHeaders("/api/v2/server/report", payload, headers)
+}
+
+// newReportID produces a unique idempotency key for a traffic-bearing report.
+// The nanosecond timestamp and random suffix keep concurrent reports distinct
+// even when the panel retries or the node id is reused.
+func newReportID(nodeID int) string {
+	var suffix [4]byte
+	if _, err := cryptorand.Read(suffix[:]); err != nil {
+		// crypto/rand failure is essentially impossible on Linux; the
+		// nanosecond component still keeps ids unique per call.
+		for i := range suffix {
+			suffix[i] = 0
+		}
+	}
+	return fmt.Sprintf("%d-%d-%x", nodeID, time.Now().UnixNano(), suffix)
+}
+
+var (
+	tokenInErrorRE = regexp.MustCompile(`token=[^&\s"']+`)
+	tokenQueryRE   = regexp.MustCompile(`(^|&)token=[^&]*`)
+)
+
+// redactURLError masks the machine token in *url.Error values (and in any
+// wrapped error text) so request failures can be logged without leaking it.
+func redactURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		cloned := *urlErr
+		cloned.URL = redactTokenInURL(urlErr.URL)
+		return &cloned
+	}
+	if msg := err.Error(); tokenInErrorRE.MatchString(msg) {
+		return errors.New(tokenInErrorRE.ReplaceAllString(msg, "token=***"))
+	}
+	return err
+}
+
+func redactTokenInURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return tokenInErrorRE.ReplaceAllString(raw, "token=***")
+	}
+	if u.Query().Get("token") == "" {
+		return raw
+	}
+	// Keep the replacement literal (***) rather than percent-encoding it, so
+	// logs remain easy to grep while the value is unmistakably masked.
+	u.RawQuery = tokenQueryRE.ReplaceAllString(u.RawQuery, "${1}token=***")
+	return u.String()
 }
 
 // certConfigLegacyKeysHook restores the legacy "mode"/"cert_domain" keys that
@@ -387,6 +449,10 @@ func (c *Client) authQuery() url.Values {
 
 // postJSON marshals a map payload (with auth fields injected) and POSTs it.
 func (c *Client) postJSON(path string, payload map[string]interface{}) error {
+	return c.postJSONWithHeaders(path, payload, nil)
+}
+
+func (c *Client) postJSONWithHeaders(path string, payload map[string]interface{}, headers map[string]string) error {
 	c.injectAuth(payload)
 
 	body, err := json.Marshal(payload)
@@ -394,7 +460,7 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	resp, err := c.doRequest("POST", path, body, "")
+	resp, err := c.doRequestWithHeaders("POST", path, body, "", headers)
 	if err != nil {
 		return fmt.Errorf("post %s: %w", path, err)
 	}
@@ -409,6 +475,10 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 }
 
 func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
+	return c.doRequestWithHeaders(method, path, body, ifNoneMatch, nil)
+}
+
+func (c *Client) doRequestWithHeaders(method, path string, body []byte, ifNoneMatch string, headers map[string]string) (*http.Response, error) {
 	fullURL := c.baseURL + path
 
 	var bodyReader io.Reader
@@ -433,13 +503,16 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 
 	nlog.Core().Debug("panel request", "method", method, "path", path)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.apiFailure.Add(1)
-		return nil, err
+		return nil, redactURLError(err)
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 400 {

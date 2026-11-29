@@ -884,6 +884,12 @@ func TestAgentOps_Uninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	a.lookPath = func(name string) (string, error) {
+		if name == "systemd-run" {
+			return "/usr/bin/systemd-run", nil
+		}
+		return "", fmt.Errorf("not found: %s", name)
+	}
 	var cmds []string
 	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
 		cmds = append(cmds, strings.TrimSpace(name+" "+strings.Join(args, " ")))
@@ -906,8 +912,19 @@ func TestAgentOps_Uninstall(t *testing.T) {
 			t.Errorf("uninstall must remove %s (err=%v)", p, err)
 		}
 	}
-	if len(cmds) != 2 || cmds[0] != "systemctl disable cbnode.service" || cmds[1] != "systemctl daemon-reload" {
-		t.Errorf("uninstall commands = %v, want disable then daemon-reload", cmds)
+	wantCmds := []string{
+		"systemctl disable cbnode.service",
+		"systemctl daemon-reload",
+		"systemctl reset-failed cbnode.service",
+		"systemd-run --no-block --on-active=1 --quiet systemctl stop cbnode.service",
+	}
+	if len(cmds) != len(wantCmds) {
+		t.Fatalf("uninstall commands = %v, want %v", cmds, wantCmds)
+	}
+	for i := range wantCmds {
+		if cmds[i] != wantCmds[i] {
+			t.Errorf("uninstall command[%d] = %q, want %q", i, cmds[i], wantCmds[i])
+		}
 	}
 }
 

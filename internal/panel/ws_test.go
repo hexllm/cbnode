@@ -254,6 +254,12 @@ func TestWSClient_SyncUsersEmptyList(t *testing.T) {
 		t.Fatalf("payload without users field must be ignored, got %d events", len(received))
 	}
 
+	// JSON null must never be treated as "clear all users".
+	w.handleDataEvent(wsMessage{Event: WSEventSyncUsers, Data: []byte(`{"users":null,"node_id":5}`)})
+	if len(received) != 1 {
+		t.Fatalf("payload with null users must be ignored, got %d events", len(received))
+	}
+
 	// Non-empty list keeps working.
 	data, _ := json.Marshal(syncUsersPayload{Users: []User{{ID: 1, UUID: "abc"}}})
 	w.handleDataEvent(wsMessage{Event: WSEventSyncUsers, Data: data})
@@ -575,6 +581,29 @@ func TestWSRecvLogDataRedactsUserSync(t *testing.T) {
 		}
 		if !strings.Contains(got, "bytes") {
 			t.Fatalf("%s: expected redacted size marker, got %q", event, got)
+		}
+	}
+}
+
+func TestWSClient_SendDeviceReportReturnsEnqueueStatus(t *testing.T) {
+	w := &WSClient{}
+	if w.SendDeviceReport(map[int][]string{1: {"1.2.3.4"}}) {
+		t.Fatal("disconnected client must report enqueue failure")
+	}
+
+	w.connected.Store(true)
+	w.writeCh = make(chan wsMessage, 1)
+	if !w.SendDeviceReport(map[int][]string{1: {"1.2.3.4"}}) {
+		t.Fatal("expected successful enqueue")
+	}
+	if w.SendDeviceReport(map[int][]string{1: {"1.2.3.4"}}) {
+		t.Fatal("full write channel must report enqueue failure")
+	}
+	if !w.SendRaw("test.event", json.RawMessage(`{}`)) {
+		// Drain the device frame first; the channel should then have room.
+		<-w.writeCh
+		if !w.SendRaw("test.event", json.RawMessage(`{}`)) {
+			t.Fatal("expected SendRaw enqueue success after draining")
 		}
 	}
 }

@@ -288,6 +288,15 @@ func (t *Tracker) RestoreAliveIPs(consumer string, data map[int][]string) {
 	t.lastAliveIPsHash[consumer] = aliveIPsHashDirty
 }
 
+// ResetAliveIPsConsumer clears a consumer's dedup hash so the next flush
+// retransmits the current alive snapshot even if it is unchanged. Used after a
+// failed WS send or a reconnect, when the previous frame may have been lost.
+func (t *Tracker) ResetAliveIPsConsumer(consumer string) {
+	t.mu.Lock()
+	delete(t.lastAliveIPsHash, consumer)
+	t.mu.Unlock()
+}
+
 // ActiveConnections returns the last observed active connection count.
 // Lock-free: reads from live snapshot.
 func (t *Tracker) ActiveConnections() int {

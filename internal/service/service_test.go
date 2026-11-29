@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/hexllm/cbnode/internal/kernel"
 	"github.com/hexllm/cbnode/internal/limiter"
 	"github.com/hexllm/cbnode/internal/model"
+	"github.com/hexllm/cbnode/internal/tracker"
 	"golang.org/x/time/rate"
 )
 
@@ -308,5 +310,122 @@ func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) 
 	}
 	if got := err.Error(); got != "reality tls requires tls_settings.server_name or tls_settings.dest" {
 		t.Fatalf("unexpected error: %v", got)
+	}
+}
+
+func TestResolveReportInterval(t *testing.T) {
+	for _, tc := range []struct {
+		local, bootstrap, base, want int
+	}{
+		{30, 60, 120, 30},
+		{0, 60, 120, 60},
+		{0, 0, 120, 120},
+		{0, 0, 0, 60},
+		{-5, 0, 0, 60},
+		{0, -1, 15, 15},
+		{-1, -1, -1, 60},
+	} {
+		if got := resolveReportInterval(tc.local, tc.bootstrap, tc.base); got != tc.want {
+			t.Errorf("resolveReportInterval(%d,%d,%d) = %d, want %d",
+				tc.local, tc.bootstrap, tc.base, got, tc.want)
+		}
+	}
+}
+
+// TestValidateTLSRequirementsTrojanUpstreamTLS covers CDN/Nginx-terminated
+// Trojan: no local cert is required unless cert_config explicitly asks for one.
+func TestValidateTLSRequirementsTrojanUpstreamTLS(t *testing.T) {
+	cases := []struct {
+		name    string
+		spec    *model.NodeSpec
+		wantErr bool
+	}{
+		{"no cert config", &model.NodeSpec{Protocol: "trojan", TLS: 1}, false},
+		{"empty cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{}}, false},
+		{"none cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "none"}}, false},
+		{"self cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "self"}}, false},
+		{"file mode without paths", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "file"}}, true},
+		{"content mode without content", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "content"}}, true},
+		{"anytls still requires local cert", &model.NodeSpec{Protocol: "anytls", TLS: 1}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateTLSRequirements(tc.spec, kernel.TLSCert{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateTLSRequirements() = %v, wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestApplyPullResultDropsStaleUsers simulates a REST poll that started before
+// a newer WS user update: the older snapshot must not overwrite WS state.
+func TestApplyPullResultDropsStaleUsers(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	ctx := context.Background()
+
+	oldUsers := []model.UserSpec{{ID: 1, UUID: "old"}}
+	s.updateUserState(oldUsers)
+	startVersion := s.userVersion
+
+	wsUsers := []model.UserSpec{{ID: 2, UUID: "ws-new"}}
+	s.updateUserState(wsUsers) // newer WS/REST state lands while poll is in flight
+
+	staleUsers := []model.UserSpec{{ID: 3, UUID: "stale-rest"}}
+	k.updateCalls = 0
+	s.applyPullResult(ctx, pullResult{
+		users:        staleUsers,
+		userHash:     computeUserHash(staleUsers),
+		startUserVer: startVersion,
+	})
+
+	if !reflect.DeepEqual(s.lastUsers, wsUsers) {
+		t.Fatalf("stale REST users overwrote newer WS users: got %+v, want %+v", s.lastUsers, wsUsers)
+	}
+	if k.updateCalls != 0 {
+		t.Fatalf("stale REST users must not reach the kernel, updateCalls=%d", k.updateCalls)
+	}
+
+	// A fresh pull (version captured after the WS update) is still applied.
+	freshUsers := []model.UserSpec{{ID: 4, UUID: "fresh-rest"}}
+	s.applyPullResult(ctx, pullResult{
+		users:        freshUsers,
+		userHash:     computeUserHash(freshUsers),
+		startUserVer: s.userVersion,
+	})
+	if !reflect.DeepEqual(s.lastUsers, freshUsers) {
+		t.Fatalf("fresh REST users were not applied: got %+v", s.lastUsers)
+	}
+}
+
+type fakePushClient struct {
+	connected bool
+	sendCalls int
+}
+
+func (f *fakePushClient) Run(ctx context.Context)                { <-ctx.Done() }
+func (f *fakePushClient) IsConnected() bool                      { return f.connected }
+func (f *fakePushClient) SendDeviceReport(map[int][]string) bool { f.sendCalls++; return false }
+
+// TestSendDeviceBatchResetsHashOnFailure ensures a failed WS enqueue does not
+// silently suppress the unchanged device snapshot forever.
+func TestSendDeviceBatchResetsHashOnFailure(t *testing.T) {
+	tr := tracker.New()
+	tr.Process(nil, map[int]map[string]bool{1: {"1.2.3.4": true}}, 1)
+
+	push := &fakePushClient{connected: true}
+	s := &Service{
+		tracker:  tr,
+		wsClient: push,
+		sink:     &fakeSource{},
+	}
+	s.sendDeviceBatch()
+
+	if push.sendCalls != 1 {
+		t.Fatalf("send calls = %d, want 1", push.sendCalls)
+	}
+	if resent := tr.FlushAliveIPsFor(tracker.ConsumerWS); resent == nil {
+		t.Fatal("failed device report must reset the WS dedup hash for retransmission")
 	}
 }

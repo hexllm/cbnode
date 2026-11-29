@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,18 +61,24 @@ func parseDomainList(content []byte) []string {
 // (version 2). An empty domain slice still produces a valid empty rule-set so
 // sing-box never fails to start on a missing/empty list.
 func domainListRuleSetJSON(domains []string) []byte {
-	rule := M{}
-	if len(domains) > 0 {
-		rule["domain_suffix"] = domains
+	// Use a struct (not a map) so the JSON key order is stable and an empty
+	// list is encoded as [] rather than null. sing-box's NewHeadlessRule
+	// rejects an empty rule object with "missing conditions", so the empty
+	// placeholder must have no rule entries at all.
+	rs := struct {
+		Version int `json:"version"`
+		Rules   []M `json:"rules"`
+	}{
+		Version: 2,
+		Rules:   []M{},
 	}
-	rs := M{
-		"version": 2,
-		"rules":   []M{rule},
+	if len(domains) > 0 {
+		rs.Rules = []M{{"domain_suffix": domains}}
 	}
 	data, err := json.Marshal(rs)
 	if err != nil {
 		// Cannot happen for this fixed shape; fall back to a valid empty set.
-		return []byte(`{"version":2,"rules":[{}]}`)
+		return []byte(`{"version":2,"rules":[]}`)
 	}
 	return data
 }
@@ -113,6 +122,11 @@ type RemoteListManager struct {
 	client        *http.Client
 	retryInterval time.Duration
 
+	// allowInsecureHTTP is test-only. Production always requires HTTPS and
+	// the default client's SSRF-safe dialer; tests using httptest may inject
+	// a plain client and set this to true for http://127.0.0.1.
+	allowInsecureHTTP bool
+
 	mu     sync.Mutex
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -130,12 +144,165 @@ func NewRemoteListManager(dir string, retryInterval time.Duration) *RemoteListMa
 	ctx, cancel := context.WithCancel(context.Background())
 	return &RemoteListManager{
 		dir:           dir,
-		client:        &http.Client{Timeout: remoteListFetchTimeout},
+		client:        newSecureRemoteListClient(),
 		retryInterval: retryInterval,
 		ctx:           ctx,
 		cancel:        cancel,
 		active:        make(map[string]context.CancelFunc),
 	}
+}
+
+// newSecureRemoteListClient builds the production HTTP client. Redirects are
+// rejected outright and every dial resolves the host first, rejects any
+// non-public address, then connects to the validated IP directly so a second
+// DNS answer cannot smuggle in a private target (DNS rebinding).
+func newSecureRemoteListClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Never let an environment proxy bypass the SSRF dial check.
+	transport.Proxy = nil
+	transport.DialContext = safeRemoteListDialContext
+	return &http.Client{
+		Timeout:   remoteListFetchTimeout,
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return fmt.Errorf("remote list: redirects are not allowed")
+		},
+	}
+}
+
+// validateRemoteListURL enforces the production HTTPS-only policy. Tests may
+// opt into plain HTTP for httptest servers only.
+func validateRemoteListURL(rawURL string, allowHTTP bool) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("remote list: invalid URL: %w", err)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("remote list: URL has no host")
+	}
+	if u.User != nil {
+		return fmt.Errorf("remote list: URL userinfo is not allowed")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(allowHTTP && scheme == "http") {
+		return fmt.Errorf("remote list: URL scheme %q is not allowed (https required)", scheme)
+	}
+	// Fail fast for a literal non-public host; DNS names are checked by the
+	// safe dialer after resolution.
+	if !allowHTTP {
+		if addr, err := netip.ParseAddr(u.Hostname()); err == nil && isBlockedRemoteAddr(addr) {
+			return fmt.Errorf("remote list: URL host %s is not a public address", addr)
+		}
+	}
+	return nil
+}
+
+// blockedRemoteV4/V6 are reserved, private or otherwise non-public ranges that
+// a remote plain-text list must never be fetched from. Loopback, RFC1918,
+// link-local, ULA, unspecified and multicast are also covered by the netip
+// predicate helpers in isBlockedRemoteAddr.
+var (
+	blockedRemoteV4 = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"), // CGNAT
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"),        // reserved
+		netip.MustParsePrefix("255.255.255.255/32"), // limited broadcast
+	}
+	blockedRemoteV6 = []netip.Prefix{
+		netip.MustParsePrefix("64:ff9b::/96"),  // NAT64
+		netip.MustParsePrefix("2001:db8::/32"), // documentation
+	}
+)
+
+// isBlockedRemoteAddr reports whether addr is not a safe public destination.
+func isBlockedRemoteAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	// Reject IPv4-mapped IPv6 (::ffff:0:0/96) outright instead of unwrapping
+	// it, per the SSRF policy.
+	if addr.Is4In6() {
+		return true
+	}
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsUnspecified() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() || addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	prefixes := blockedRemoteV6
+	if addr.Is4() {
+		prefixes = blockedRemoteV4
+	}
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveRemoteListIPs resolves host to validated candidate addresses. Literal
+// IP hosts are parsed directly so an IPv4-mapped literal is not normalised away
+// by the net package.
+func resolveRemoteListIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{addr}, nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		addr, ok := netip.AddrFromSlice(ip.IP)
+		if !ok {
+			continue
+		}
+		out = append(out, addr)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no addresses")
+	}
+	return out, nil
+}
+
+// safeRemoteListDialContext is the default Transport.DialContext. It validates
+// every resolved address before dialing and then dials the validated IP (not
+// the hostname) so a rebinding DNS server cannot swap in a private address.
+func safeRemoteListDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("remote list: invalid dial address: %w", err)
+	}
+	ips, err := resolveRemoteListIPs(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("remote list: resolve %q: %w", host, err)
+	}
+	for _, ip := range ips {
+		if isBlockedRemoteAddr(ip) {
+			return nil, fmt.Errorf("remote list: refusing to dial non-public address %s", ip)
+		}
+	}
+
+	dialer := &net.Dialer{Timeout: remoteListFetchTimeout}
+	var lastErr error
+	for _, ip := range ips {
+		conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no addresses")
+	}
+	return nil, lastErr
 }
 
 // Path returns the cache file path for a URL: <dir>/rulesets/<hash>.json.
@@ -202,6 +369,9 @@ func (m *RemoteListManager) fetchLoop(ctx context.Context, url, path string) {
 			}
 			return
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		nlog.Core().Warn("remote list: fetch failed, will retry", "url", url, "error", err, "retry_interval", m.retryInterval.String())
 		// Keep existing cache; only write a placeholder when no cache exists yet.
 		if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
@@ -218,6 +388,9 @@ func (m *RemoteListManager) fetchLoop(ctx context.Context, url, path string) {
 }
 
 func (m *RemoteListManager) fetch(ctx context.Context, url string) ([]byte, error) {
+	if err := validateRemoteListURL(url, m.allowInsecureHTTP); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err

@@ -48,6 +48,32 @@ func TestSSRFPrivateCIDRsCoverUnspecified(t *testing.T) {
 	}
 }
 
+// TestInboundListenIP guards the dual-stack contract: the panel default
+// 0.0.0.0 (and empty) must become "::", while an explicit valid IP is honoured
+// and invalid input falls back to "::".
+func TestInboundListenIP(t *testing.T) {
+	cases := map[string]string{
+		"":            "::",
+		"0.0.0.0":     "::",
+		"::":          "::",
+		"127.0.0.1":   "127.0.0.1",
+		"192.0.2.10":  "192.0.2.10",
+		"2001:db8::1": "2001:db8::1",
+		" 10.0.0.1 ":  "10.0.0.1",
+		"not-an-ip":   "::",
+		"0.0.0.0:443": "::",
+	}
+	for in, want := range cases {
+		if got := inboundListenIP(in); got != want {
+			t.Errorf("inboundListenIP(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	nc := &panel.NodeConfig{Protocol: "shadowsocks", ServerPort: 111, Cipher: "aes-128-gcm", ListenIP: "127.0.0.1"}
+	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	assertMapValue(t, inbound, "listen", "127.0.0.1")
+}
+
 func TestBuildInbound_Shadowsocks(t *testing.T) {
 	nc := &panel.NodeConfig{
 		Protocol:   "shadowsocks",

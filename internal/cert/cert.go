@@ -61,9 +61,24 @@ type Manager struct {
 
 	magic           *certmagic.Config
 	renewed         atomic.Bool
+	acmeGen         uint64
 	acmeStarted     bool
 	acmeFingerprint string
 	acmeCancel      context.CancelFunc
+}
+
+// acmeRun captures one ACME setup attempt so ObtainCertSync (slow network I/O)
+// can run outside m.mu, then be validated against the current generation before
+// its result is committed.
+type acmeRun struct {
+	ctx         context.Context
+	cancel      context.CancelFunc
+	magic       *certmagic.Config
+	storage     certmagic.Storage
+	domain      string
+	certDir     string
+	fingerprint string
+	gen         uint64
 }
 
 // certMaterial is an immutable snapshot of PEM-encoded cert + key.
@@ -178,30 +193,58 @@ func (m *Manager) loadPersistedPEM() bool {
 // Returns true when the PEM material changed (caller should restart kernel).
 func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bool, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	if newCfg.CertDir == "" {
 		newCfg.CertDir = m.cfg.CertDir
 	}
 
+	mode := resolveModeFor(newCfg)
+
 	// If ACME is running and the new config materially differs (or switches
-	// away from ACME), tear down the old certmagic instance first.
+	// away from ACME), tear down the old certmagic instance first. This bumps
+	// acmeGen so an in-flight renewal from the old config is ignored.
 	if m.acmeStarted {
 		newFp := acmeFingerprint(newCfg)
-		newMode := resolveModeFor(newCfg)
-		if newMode != "http" && newMode != "dns" || newFp != m.acmeFingerprint {
-			m.tearDownACME(newMode)
+		if (mode != "http" && mode != "dns") || newFp != m.acmeFingerprint {
+			m.tearDownACME(mode)
 		}
 	}
 
 	oldTLS := m.TLSCert()
 	m.cfg = newCfg
 
-	if err := m.startLocked(ctx); err != nil {
-		return false, fmt.Errorf("cert reconfigure: %w", err)
+	if mode == "http" || mode == "dns" {
+		if m.acmeStarted {
+			// Unchanged ACME config; the existing instance already owns it.
+			m.mu.Unlock()
+			return false, nil
+		}
+		// Complete the state/config/generation switch under the lock, then run
+		// the blocking ACME obtain outside it so renewal callbacks/readers are
+		// never stalled behind network I/O.
+		run, err := m.prepareACME(ctx)
+		if err != nil {
+			m.mu.Unlock()
+			return false, fmt.Errorf("cert reconfigure: %w", err)
+		}
+		m.mu.Unlock()
+
+		applied, err := m.finishACME(ctx, run)
+		if err != nil {
+			return false, fmt.Errorf("cert reconfigure: %w", err)
+		}
+		if !applied {
+			return false, nil
+		}
+		return !pemEqual(oldTLS, m.TLSCert()), nil
 	}
 
+	if err := m.startLocked(ctx); err != nil {
+		m.mu.Unlock()
+		return false, fmt.Errorf("cert reconfigure: %w", err)
+	}
 	newTLS := m.TLSCert()
+	m.mu.Unlock()
 	return !pemEqual(oldTLS, newTLS), nil
 }
 
@@ -211,6 +254,7 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 // all; otherwise the old material stays valid until the new cert is ready,
 // avoiding a window with no certificate.
 func (m *Manager) tearDownACME(newMode string) {
+	m.acmeGen++
 	if m.acmeCancel != nil {
 		m.acmeCancel()
 		m.acmeCancel = nil
@@ -304,12 +348,27 @@ func pemEqual(a, b kernel.TLSCert) bool {
 // Start initializes the cert manager based on the resolved mode.
 func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Lock()
+	mode := m.resolveMode()
+	if mode == "http" || mode == "dns" {
+		if m.acmeStarted {
+			m.mu.Unlock()
+			return nil
+		}
+		run, err := m.prepareACME(ctx)
+		if err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		m.mu.Unlock()
+		_, err = m.finishACME(ctx, run)
+		return err
+	}
 	defer m.mu.Unlock()
 	return m.startLocked(ctx)
 }
 
-// startLocked is Start with m.mu already held (used by Reconfigure so the
-// whole teardown → swap → start sequence is atomic).
+// startLocked handles the non-ACME modes with m.mu already held. ACME modes
+// are driven by Start/Reconfigure so ObtainCertSync can run outside the lock.
 func (m *Manager) startLocked(ctx context.Context) error {
 	mode := m.resolveMode()
 
@@ -325,14 +384,8 @@ func (m *Manager) startLocked(ctx context.Context) error {
 		return m.startSelfSigned()
 	case "content":
 		return m.startContent()
-	case "http":
-		return m.startACME(ctx, nil)
-	case "dns":
-		solver, err := m.buildDNSSolver()
-		if err != nil {
-			return fmt.Errorf("build dns solver: %w", err)
-		}
-		return m.startACME(ctx, solver)
+	case "http", "dns":
+		return fmt.Errorf("internal: ACME mode must be started via Start or Reconfigure")
 	default:
 		return fmt.Errorf("unknown cert_mode: %q (supported: http, dns, self, file, content, none)", mode)
 	}
@@ -464,27 +517,40 @@ func (m *Manager) startContent() error {
 
 // ─── Mode: http / dns (ACME) ──────────────────────────────────────────────
 
-func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solver) error {
-	// Idempotent for unchanged config: Reconfigure already tore down stale ACME state.
+// prepareACME builds the certmagic instance for one ACME run. Caller must
+// hold m.mu; the blocking ObtainCertSync is deliberately left to finishACME.
+func (m *Manager) prepareACME(ctx context.Context) (*acmeRun, error) {
 	if m.acmeStarted {
-		return nil
+		return nil, fmt.Errorf("acme already started")
+	}
+
+	mode := m.resolveMode()
+	var dnsSolver *certmagic.DNS01Solver
+	if mode == "dns" {
+		solver, err := m.buildDNSSolver()
+		if err != nil {
+			return nil, fmt.Errorf("build dns solver: %w", err)
+		}
+		dnsSolver = solver
 	}
 
 	if m.cfg.Domain == "" {
-		return fmt.Errorf("cert.domain is required for ACME modes (http/dns)")
+		return nil, fmt.Errorf("cert.domain is required for ACME modes (http/dns)")
 	}
 
 	if err := os.MkdirAll(m.cfg.CertDir, 0o755); err != nil {
-		return fmt.Errorf("create cert dir: %w", err)
+		return nil, fmt.Errorf("create cert dir: %w", err)
 	}
 
 	storage := &certmagic.FileStorage{Path: m.cfg.CertDir}
-
-	// Capture per-run values for the renewal callback: it runs on
-	// certmagic's goroutine without m.mu and must not read m.cfg, which
-	// Reconfigure may swap concurrently.
 	domain := m.cfg.Domain
 	certDir := m.cfg.CertDir
+	fingerprint := acmeFingerprint(m.cfg)
+
+	// Every start gets a fresh generation. The renewal callback captures it so
+	// a late event from an old certmagic instance can be ignored.
+	m.acmeGen++
+	gen := m.acmeGen
 
 	var magic *certmagic.Config
 	cache := certmagic.NewCache(certmagic.CacheOptions{
@@ -507,12 +573,7 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 			if issuerKey == "" {
 				return nil
 			}
-			if err := m.loadPEMFromStorage(evtCtx, storage, issuerKey, domain, certDir); err != nil {
-				nlog.Core().Error("failed to reload cert after renewal", "error", err)
-				return nil
-			}
-			m.renewed.Store(true)
-			nlog.Core().Info("TLS certificate reloaded after renewal", "domain", domain)
+			m.handleRenewalEvent(evtCtx, storage, issuerKey, domain, certDir, gen)
 			return nil
 		},
 	})
@@ -540,31 +601,87 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 	magic.Issuers = []certmagic.Issuer{
 		certmagic.NewACMEIssuer(magic, issuer),
 	}
-	m.magic = magic
 
-	// Derived ctx so Reconfigure can cancel ACME background goroutines.
 	acmeCtx, acmeCancel := context.WithCancel(ctx)
-
-	if err := magic.ObtainCertSync(acmeCtx, domain); err != nil {
-		acmeCancel()
-		return fmt.Errorf("obtain certificate: %w", err)
+	run := &acmeRun{
+		ctx:         acmeCtx,
+		cancel:      acmeCancel,
+		magic:       magic,
+		storage:     storage,
+		domain:      domain,
+		certDir:     certDir,
+		fingerprint: fingerprint,
+		gen:         gen,
 	}
-
-	issuerKey := magic.Issuers[0].IssuerKey()
-	if err := m.loadPEMFromStorage(acmeCtx, storage, issuerKey, domain, certDir); err != nil {
-		acmeCancel()
-		return fmt.Errorf("load cert from storage: %w", err)
-	}
-
-	if err := magic.ManageAsync(acmeCtx, []string{domain}); err != nil {
-		acmeCancel()
-		return fmt.Errorf("start cert manager: %w", err)
-	}
-
+	// Publish the in-flight instance immediately so a concurrent Reconfigure can
+	// cancel this obtain via tearDownACME.
+	m.magic = magic
 	m.acmeCancel = acmeCancel
-	m.acmeFingerprint = acmeFingerprint(m.cfg)
+	m.acmeFingerprint = fingerprint
 	m.acmeStarted = true
-	return nil
+	return run, nil
+}
+
+// finishACME performs the blocking certificate obtain outside m.mu, then
+// re-acquires the lock and commits the material only if this run is still the
+// current generation/domain. A superseded run returns (false, nil) and must not
+// overwrite the newer configuration's certificate.
+func (m *Manager) finishACME(ctx context.Context, run *acmeRun) (bool, error) {
+	if err := run.magic.ObtainCertSync(run.ctx, run.domain); err != nil {
+		run.cancel()
+		m.mu.Lock()
+		if run.gen == m.acmeGen {
+			m.tearDownACME(m.resolveMode())
+		}
+		m.mu.Unlock()
+		return false, fmt.Errorf("obtain certificate: %w", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if run.gen != m.acmeGen || m.cfg.Domain != run.domain {
+		run.cancel()
+		return false, nil
+	}
+
+	issuerKey := run.magic.Issuers[0].IssuerKey()
+	if err := m.loadPEMFromStorage(run.ctx, run.storage, issuerKey, run.domain, run.certDir); err != nil {
+		run.cancel()
+		m.tearDownACME(m.resolveMode())
+		return false, fmt.Errorf("load cert from storage: %w", err)
+	}
+
+	if err := run.magic.ManageAsync(run.ctx, []string{run.domain}); err != nil {
+		run.cancel()
+		m.tearDownACME(m.resolveMode())
+		return false, fmt.Errorf("start cert manager: %w", err)
+	}
+
+	m.acmeCancel = run.cancel
+	m.acmeFingerprint = run.fingerprint
+	m.acmeStarted = true
+	return true, nil
+}
+
+// handleRenewalEvent validates a renewal against the live generation/domain
+// while holding m.mu, so an old certmagic callback can never overwrite the
+// certificate material of a newer configuration.
+func (m *Manager) handleRenewalEvent(ctx context.Context, storage certmagic.Storage, issuerKey, domain, certDir string, gen uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if gen != m.acmeGen || m.cfg.Domain != domain {
+		nlog.Core().Debug("ignoring stale ACME renewal event",
+			"event_gen", gen, "current_gen", m.acmeGen, "domain", domain)
+		return
+	}
+	if err := m.loadPEMFromStorage(ctx, storage, issuerKey, domain, certDir); err != nil {
+		nlog.Core().Error("failed to reload cert after renewal", "error", err)
+		return
+	}
+	m.renewed.Store(true)
+	nlog.Core().Info("TLS certificate reloaded after renewal", "domain", domain)
 }
 
 func validateKeyPair(certPEM, keyPEM []byte) error {

@@ -382,3 +382,95 @@ func TestManagerConcurrentReconfigureAndRenewal(t *testing.T) {
 		t.Fatal("expected valid cert after concurrent operations")
 	}
 }
+
+// TestHandleRenewalEventValidatesGenerationAndDomain is the P1 regression for
+// old ACME callbacks overwriting a newer configuration's certificate.
+func TestHandleRenewalEventValidatesGenerationAndDomain(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	storage := &certmagic.FileStorage{Path: dir}
+	const domain = "new.example.test"
+	const issuerKey = "test-issuer"
+
+	certV1, keyV1 := generateSelfSignedPair(t, domain)
+	if err := storage.Store(ctx, certmagic.StorageKeys.SiteCert(issuerKey, domain), certV1); err != nil {
+		t.Fatalf("seed cert: %v", err)
+	}
+	if err := storage.Store(ctx, certmagic.StorageKeys.SitePrivateKey(issuerKey, domain), keyV1); err != nil {
+		t.Fatalf("seed key: %v", err)
+	}
+
+	m := NewManager(config.CertConfig{Domain: domain, CertDir: dir})
+	m.mu.Lock()
+	m.acmeGen = 2
+	m.mu.Unlock()
+
+	// Stale generation and mismatched domain must both be ignored.
+	m.handleRenewalEvent(ctx, storage, issuerKey, domain, dir, 1)
+	if m.HasCert() {
+		t.Fatal("stale generation renewal must be ignored")
+	}
+	m.handleRenewalEvent(ctx, storage, issuerKey, "old.example.test", dir, 2)
+	if m.HasCert() {
+		t.Fatal("domain-mismatched renewal must be ignored")
+	}
+
+	// Current generation/domain is accepted.
+	m.handleRenewalEvent(ctx, storage, issuerKey, domain, dir, 2)
+	if got := string(m.TLSCert().CertPEM); got != string(certV1) {
+		t.Fatal("current renewal was not loaded")
+	}
+	if !m.CertRenewed() {
+		t.Fatal("accepted renewal must mark the certificate renewed")
+	}
+
+	// A stale event after a newer cert is installed must not roll it back.
+	certV2, keyV2 := generateSelfSignedPair(t, domain)
+	if err := storage.Store(ctx, certmagic.StorageKeys.SiteCert(issuerKey, domain), certV2); err != nil {
+		t.Fatalf("seed v2 cert: %v", err)
+	}
+	if err := storage.Store(ctx, certmagic.StorageKeys.SitePrivateKey(issuerKey, domain), keyV2); err != nil {
+		t.Fatalf("seed v2 key: %v", err)
+	}
+	m.handleRenewalEvent(ctx, storage, issuerKey, "old.example.test", dir, 2)
+	if got := string(m.TLSCert().CertPEM); got != string(certV1) {
+		t.Fatal("stale domain event overwrote current certificate")
+	}
+	m.handleRenewalEvent(ctx, storage, issuerKey, domain, dir, 2)
+	if got := string(m.TLSCert().CertPEM); got != string(certV2) {
+		t.Fatal("current generation renewal did not refresh certificate")
+	}
+}
+
+// TestReconfigureBumpsACMEGeneration ensures tearing down an ACME instance
+// invalidates in-flight callbacks.
+func TestReconfigureBumpsACMEGeneration(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := NewManager(config.CertConfig{CertMode: "self", Domain: "x.test", CertDir: dir})
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	m.mu.Lock()
+	m.acmeStarted = true
+	m.acmeGen = 7
+	m.mu.Unlock()
+
+	certPEM, keyPEM := generateSelfSignedPair(t, "x.test")
+	if _, err := m.Reconfigure(ctx, config.CertConfig{
+		CertMode:    "content",
+		CertContent: string(certPEM),
+		KeyContent:  string(keyPEM),
+		CertDir:     dir,
+	}); err != nil {
+		t.Fatalf("reconfigure: %v", err)
+	}
+
+	m.mu.Lock()
+	gen := m.acmeGen
+	m.mu.Unlock()
+	if gen <= 7 {
+		t.Fatalf("ACME generation not bumped on teardown: got %d", gen)
+	}
+}

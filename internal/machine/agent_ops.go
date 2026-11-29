@@ -1083,6 +1083,12 @@ func (a *AgentOps) runUninstall(ctx context.Context, req AgentOpRequest) {
 	runCmd("systemctl", "disable", "cbnode.service")
 	remove(a.servicePath)
 	runCmd("systemctl", "daemon-reload")
+	// Drop any failed-unit state left by the removal so systemd does not keep
+	// the old unit queued for restart. Best-effort: after the file is gone
+	// systemd may report the unit as not loaded.
+	if _, _, err := a.execCommand(ctx, "systemctl", "reset-failed", "cbnode.service"); err != nil {
+		nlog.Core().Debug("agent: reset-failed after unit removal failed", "error", err)
+	}
 	remove(a.etcDir)
 	if exe, err := a.executablePath(); err == nil {
 		remove(exe)
@@ -1098,8 +1104,31 @@ func (a *AgentOps) runUninstall(ctx context.Context, req AgentOpRequest) {
 		RequestID: req.RequestID, Action: req.Action, Status: status, Message: message,
 	})
 	a.waitFlush()
+
+	// The terminal ack is flushed. systemd's Restart=always may still relaunch
+	// the process after we exit, so ask a detached transient unit to stop the
+	// (already removed) unit one second from now. Never stop cbnode.service
+	// synchronously before the ack — that would kill this process first.
+	a.scheduleResidualUnitStop()
+
 	nlog.Core().Info("agent: exiting after uninstall")
 	a.requestExit(0)
+}
+
+// scheduleResidualUnitStop uses systemd-run to stop cbnode.service shortly
+// after this process exits. It is best-effort and never affects the ack.
+func (a *AgentOps) scheduleResidualUnitStop() {
+	if a.lookPath == nil || a.execCommand == nil {
+		return
+	}
+	if _, err := a.lookPath("systemd-run"); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := a.execCommand(ctx, "systemd-run", "--no-block", "--on-active=1", "--quiet", "systemctl", "stop", "cbnode.service"); err != nil {
+		nlog.Core().Debug("agent: failed to schedule residual unit stop", "error", err)
+	}
 }
 
 // ─── command execution & param helpers ──────────────────────────────────────

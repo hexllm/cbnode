@@ -2,8 +2,11 @@ package panel
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -207,5 +210,69 @@ func TestStringOrArrayDecodeHook_String(t *testing.T) {
 	want := "stop=8\n0=30-30"
 	if string(cfg.PaddingScheme) != want {
 		t.Errorf("got %q, want %q", cfg.PaddingScheme, want)
+	}
+}
+
+func TestReport_GeneratesIdempotencyKeyForTraffic(t *testing.T) {
+	var headers []string
+	var bodyIDs []string
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		header := r.Header.Get("X-Report-Id")
+		headers = append(headers, header)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode report body: %v", err)
+		}
+		id, _ := body["report_id"].(string)
+		bodyIDs = append(bodyIDs, id)
+		w.WriteHeader(http.StatusOK)
+	})
+	defer ts.Close()
+
+	traffic := map[int][2]int64{1: {10, 20}}
+	for i := 0; i < 2; i++ {
+		if err := client.Report(traffic, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+	}
+	if len(headers) != 2 || headers[0] == "" || headers[1] == "" {
+		t.Fatalf("X-Report-Id missing: %v", headers)
+	}
+	if headers[0] != bodyIDs[0] || headers[1] != bodyIDs[1] {
+		t.Fatalf("header/body report_id mismatch: headers=%v body=%v", headers, bodyIDs)
+	}
+	if headers[0] == headers[1] {
+		t.Fatalf("report_id must be unique per report, got %q twice", headers[0])
+	}
+
+	// A report without traffic must not carry an idempotency key.
+	if err := client.Report(nil, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+		t.Fatalf("Report without traffic: %v", err)
+	}
+	if headers[2] != "" || bodyIDs[2] != "" {
+		t.Fatalf("report without traffic must omit report_id, header=%q body=%q", headers[2], bodyIDs[2])
+	}
+}
+
+func TestRedactURLErrorMasksToken(t *testing.T) {
+	const secret = "super-secret-token"
+	rawURL := "https://panel.example.com/api?token=" + secret + "&node_id=7"
+	original := &url.Error{Op: "Get", URL: rawURL, Err: errors.New("connection refused")}
+
+	redacted := redactURLError(original)
+	msg := redacted.Error()
+	if strings.Contains(msg, secret) {
+		t.Fatalf("redacted error leaked token: %s", msg)
+	}
+	if !strings.Contains(msg, "token=***") {
+		t.Fatalf("token was not masked: %s", msg)
+	}
+	if original.URL != rawURL {
+		t.Fatal("redactURLError must not mutate the original url.Error")
+	}
+
+	wrapped := errors.New("request failed: https://panel.example.com/api?token=" + secret + "&node_id=7")
+	if got := redactURLError(wrapped).Error(); strings.Contains(got, secret) || !strings.Contains(got, "token=***") {
+		t.Fatalf("wrapped error not redacted: %s", got)
 	}
 }

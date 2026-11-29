@@ -284,7 +284,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return fmt.Errorf("dial: %w", redactURLError(err))
 	}
 	defer conn.Close()
 
@@ -490,10 +490,16 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			nlog.Core().Warn("ws: cannot decode users payload", "error", err)
 			return
 		}
-		// Distinguish a missing "users" field from an explicit empty list:
-		// {"users": []} is a valid instruction to clear all users.
-		if _, ok := raw["users"]; !ok {
+		// Distinguish a missing field, JSON null and an explicit empty list:
+		// {"users": []} is a valid instruction to clear all users, while
+		// {"users": null} is a malformed snapshot that must never clear them.
+		usersRaw, ok := raw["users"]
+		if !ok {
 			nlog.Core().Warn("ws: users payload missing users field")
+			return
+		}
+		if usersRaw == nil {
+			nlog.Core().Warn("ws: users payload has null users field, ignoring")
 			return
 		}
 		var p syncUsersPayload
@@ -570,15 +576,17 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	w.onEvent(event)
 }
 
-// SendDeviceReport sends local device snapshot to panel via WS.
-func (w *WSClient) SendDeviceReport(devices map[int][]string) {
+// SendDeviceReport sends local device snapshot to panel via WS. It reports
+// whether the frame was successfully queued, so callers can roll back their
+// dedup state and retry after reconnect.
+func (w *WSClient) SendDeviceReport(devices map[int][]string) bool {
 	if !w.connected.Load() {
-		return
+		return false
 	}
 
 	d, err := json.Marshal(devices)
 	if err != nil {
-		return
+		return false
 	}
 	msg := wsMessage{
 		Event:     WSEventReportDevices,
@@ -590,19 +598,22 @@ func (w *WSClient) SendDeviceReport(devices map[int][]string) {
 	ch := w.writeCh
 	w.writeMu.RUnlock()
 	if ch == nil {
-		return
+		return false
 	}
 	select {
 	case ch <- msg:
+		return true
 	default:
 		nlog.Core().Warn("ws write channel full, skipping device report")
+		return false
 	}
 }
 
-// SendRaw sends a raw message to the panel via WebSocket.
-func (w *WSClient) SendRaw(event string, data json.RawMessage) {
+// SendRaw sends a raw message to the panel via WebSocket. It reports whether
+// the frame was queued on a live connection.
+func (w *WSClient) SendRaw(event string, data json.RawMessage) bool {
 	if !w.connected.Load() {
-		return
+		return false
 	}
 
 	msg := wsMessage{
@@ -615,12 +626,14 @@ func (w *WSClient) SendRaw(event string, data json.RawMessage) {
 	ch := w.writeCh
 	w.writeMu.RUnlock()
 	if ch == nil {
-		return
+		return false
 	}
 	select {
 	case ch <- msg:
+		return true
 	default:
 		nlog.Core().Warn("ws write channel full, skipping raw message", "event", event)
+		return false
 	}
 }
 

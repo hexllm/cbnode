@@ -34,9 +34,14 @@ func (f *fakeSource) SupportsDiscovery() bool          { return false }
 func (f *fakeSource) Report(payload controlplane.ReportPayload) error {
 	return nil
 }
-func (f *fakeSource) ReportDevices(push controlplane.PushClient, devices map[int][]string) {}
-func (f *fakeSource) SupportsReporting() bool                                              { return false }
-func (f *fakeSource) SupportsDeviceReports() bool                                          { return false }
+func (f *fakeSource) ReportDevices(push controlplane.PushClient, devices map[int][]string) bool {
+	if push != nil {
+		return push.SendDeviceReport(devices)
+	}
+	return false
+}
+func (f *fakeSource) SupportsReporting() bool     { return false }
+func (f *fakeSource) SupportsDeviceReports() bool { return false }
 
 // 3.6: bootstrapping with zero users must still apply panel overrides (kernel
 // log level, cert_config) so the first user batch starts with correct settings.

@@ -61,6 +61,10 @@ type Orchestrator struct {
 	pullInterval time.Duration
 	pushInterval time.Duration
 
+	// nodeStopTimeout bounds how long stopNode waits for a service to exit.
+	// Defaults to 15s; tests may shorten it.
+	nodeStopTimeout time.Duration
+
 	// version is the running binary version (reported in agent.ack).
 	version string
 	// agentOps handles the remote agent.op whitelist (sysinfo/logs/probe/
@@ -99,6 +103,7 @@ func New(cfg *config.Config) *Orchestrator {
 	o.nodes = make(map[int]*nodeHandle)
 	o.mailboxes = make(map[int]*controlplane.NodeMailbox)
 	o.statuses = make(map[int]chan<- controlplane.StatusChange)
+	o.nodeStopTimeout = 15 * time.Second
 	return o
 }
 
@@ -198,6 +203,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 
 	go func() {
 		defer close(done)
+		defer cancel() // release nodeCtx even when the service exits on its own
 		defer o.unregisterNode(mn.ID)
 		defer func() {
 			// If the service exited on its own (e.g. a transient error),
@@ -234,7 +240,16 @@ func (o *Orchestrator) stopNode(nodeID int) {
 
 	nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", nodeID))
 	h.cancel()
-	<-h.done
+
+	timeout := o.nodeStopTimeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	select {
+	case <-h.done:
+	case <-time.After(timeout):
+		nlog.Core().Warn(fmt.Sprintf("machine: node %d did not stop within %s, abandoning wait", nodeID, timeout))
+	}
 }
 
 // stopNodesOnly cancels every node service and waits for them to exit, but
@@ -494,9 +509,9 @@ func (p *machineNodePush) IsConnected() bool {
 	return p.ws != nil && p.ws.IsConnected()
 }
 
-func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
+func (p *machineNodePush) SendDeviceReport(devices map[int][]string) bool {
 	if p.ws == nil {
-		return
+		return false
 	}
 	payload := map[string]interface{}{
 		"node_id": p.nodeID,
@@ -507,6 +522,9 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 		strDevices[fmt.Sprintf("%d", uid)] = ips
 	}
 	payload["devices"] = strDevices
-	data, _ := json.Marshal(payload)
-	p.ws.SendRaw(panel.WSEventReportDevices, data)
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	return p.ws.SendRaw(panel.WSEventReportDevices, data)
 }

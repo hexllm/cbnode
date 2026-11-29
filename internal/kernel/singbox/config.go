@@ -3,6 +3,7 @@ package singbox
 import (
 	"encoding/base64"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -692,7 +693,7 @@ func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
 func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	base := M{
 		"tag":         nc.Protocol + "-in",
-		"listen":      "::",
+		"listen":      inboundListenIP(nc.ListenIP),
 		"listen_port": nc.ServerPort,
 		// Smooth restarts overlap the old and new instances; reuse_addr
 		// (SO_REUSEADDR+SO_REUSEPORT on unix) lets both listeners share the
@@ -713,6 +714,20 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 	default:
 		return nil
 	}
+}
+
+// inboundListenIP keeps dual-stack compatibility for the panel default
+// ("" / "0.0.0.0" -> "::") while honouring an explicitly configured, valid IP
+// such as 127.0.0.1 or a specific interface address.
+func inboundListenIP(listenIP string) string {
+	ip := strings.TrimSpace(listenIP)
+	if ip == "" || ip == "0.0.0.0" {
+		return "::"
+	}
+	if _, err := netip.ParseAddr(ip); err != nil {
+		return "::"
+	}
+	return ip
 }
 
 type ss2022Config struct {

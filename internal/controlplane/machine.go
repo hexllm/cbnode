@@ -80,6 +80,8 @@ func (p *MachinePanelControlPlane) Initial(
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config normalize: %w", err)
 	}
+	bootstrap.ConfigPushInterval = configSnapshot.BaseConfig.PushInterval
+	bootstrap.ConfigPullInterval = configSnapshot.BaseConfig.PullInterval
 	bootstrap.Users = model.UserSpecsFromPanel(users)
 
 	// Register mailbox access after the initial snapshot is prepared, so the
@@ -133,10 +135,11 @@ func (p *MachinePanelControlPlane) Report(payload ReportPayload) error {
 	)
 }
 
-func (p *MachinePanelControlPlane) ReportDevices(push PushClient, devices map[int][]string) {
+func (p *MachinePanelControlPlane) ReportDevices(push PushClient, devices map[int][]string) bool {
 	if push != nil {
-		push.SendDeviceReport(devices)
+		return push.SendDeviceReport(devices)
 	}
+	return false
 }
 
 func (p *MachinePanelControlPlane) Metrics() APIMetrics {
