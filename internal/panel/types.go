@@ -103,7 +103,7 @@ func (b *MachineBaseConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// NodeConfig is the response from GET /api/v1/server/UniProxy/config
+// NodeConfig is the response from GET /api/v2/server/config.
 type NodeConfig struct {
 	// NodeID is populated in machine-mode WS events for routing.
 	NodeID          int                    `json:"node_id,omitempty"`

@@ -833,11 +833,6 @@ main() {
     parse_args "$@"
     resolve_github_token
 
-    if [ "$ACTION" = "help" ]; then
-        usage
-        exit 0
-    fi
-
     check_root
     ensure_systemd
 

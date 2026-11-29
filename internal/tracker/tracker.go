@@ -303,12 +303,6 @@ func (t *Tracker) ActiveConnections() int {
 	return t.live.Load().connCount
 }
 
-// TotalConnections is deprecated — no longer tracked per-connection.
-// Returns 0 for backward compatibility.
-func (t *Tracker) TotalConnections() int64 {
-	return 0
-}
-
 // InboundSpeed returns the last observed inbound (download) speed in bytes/second.
 // Lock-free: reads from live snapshot.
 func (t *Tracker) InboundSpeed() int64 {

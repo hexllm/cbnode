@@ -119,11 +119,3 @@ func TestGetDeviceLimitByUUID(t *testing.T) {
 		t.Error("expected (_, false) for unknown UUID")
 	}
 }
-
-func TestSnapshotMetrics(t *testing.T) {
-	l := New()
-	m := l.SnapshotMetrics()
-	if m.DeviceLimitEvents != 0 {
-		t.Errorf("expected 0 events initially, got %d", m.DeviceLimitEvents)
-	}
-}

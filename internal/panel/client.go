@@ -27,14 +27,12 @@ var (
 	onlineMapPool  = sync.Pool{New: func() interface{} { return make(map[string]int) }}
 )
 
-// Client communicates with the CloudBox panel API.
-// When machineID > 0 the client uses machine-level authentication
-// (machine_id + token) instead of the legacy (token + node_type) scheme.
+// Client communicates with the CloudBox panel API using machine-level
+// authentication (machine_id + token).
 type Client struct {
 	baseURL    string
 	token      string
 	nodeID     int
-	nodeType   string
 	machineID  int
 	httpClient *http.Client
 
@@ -45,12 +43,11 @@ type Client struct {
 	apiFailure atomic.Uint64
 }
 
-// ClientConfig carries the panel endpoint and auth binding for a client.
+// ClientConfig carries the panel endpoint and machine auth binding for a client.
 type ClientConfig struct {
 	URL       string
 	Token     string
 	NodeID    int
-	NodeType  string
 	MachineID int
 }
 
@@ -60,7 +57,6 @@ func NewClient(cfg ClientConfig) *Client {
 		baseURL:   strings.TrimRight(cfg.URL, "/"),
 		token:     cfg.Token,
 		nodeID:    cfg.NodeID,
-		nodeType:  cfg.NodeType,
 		machineID: cfg.MachineID,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
@@ -80,7 +76,6 @@ func (c *Client) ForNode(nodeID int) *Client {
 		baseURL:    c.baseURL,
 		token:      c.token,
 		nodeID:     nodeID,
-		nodeType:   c.nodeType,
 		machineID:  c.machineID,
 		httpClient: c.httpClient,
 	}
@@ -296,26 +291,9 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 	return decoder.Decode(input)
 }
 
-// configPath returns the API path for config fetching.
-// Machine mode uses the v2 endpoint; legacy mode uses the v1 UniProxy endpoint.
-func (c *Client) configPath() string {
-	if c.machineID > 0 {
-		return "/api/v2/server/config"
-	}
-	return "/api/v1/server/UniProxy/config"
-}
-
-// userPath returns the API path for user fetching.
-func (c *Client) userPath() string {
-	if c.machineID > 0 {
-		return "/api/v2/server/user"
-	}
-	return "/api/v1/server/UniProxy/user"
-}
-
 // GetConfig fetches node configuration. Returns nil if not modified (304).
 func (c *Client) GetConfig() (*NodeConfig, error) {
-	resp, err := c.doRequest("GET", c.configPath(), nil, c.configETag)
+	resp, err := c.doRequest("GET", "/api/v2/server/config", nil, c.configETag)
 	if err != nil {
 		return nil, fmt.Errorf("get config: %w", err)
 	}
@@ -353,7 +331,7 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 
 // GetUsers fetches available users. Returns nil if not modified (304).
 func (c *Client) GetUsers() ([]User, error) {
-	resp, err := c.doRequest("GET", c.userPath(), nil, c.userETag)
+	resp, err := c.doRequest("GET", "/api/v2/server/user", nil, c.userETag)
 	if err != nil {
 		return nil, fmt.Errorf("get users: %w", err)
 	}
@@ -419,19 +397,12 @@ func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, net
 	return c.postJSON("/api/v2/server/machine/status", payload)
 }
 
-// injectAuth writes authentication fields into a payload map.
+// injectAuth writes machine authentication fields into a payload map.
 func (c *Client) injectAuth(m map[string]interface{}) {
 	m["token"] = c.token
-	if c.machineID > 0 {
-		m["machine_id"] = c.machineID
-		if c.nodeID > 0 {
-			m["node_id"] = c.nodeID
-		}
-	} else {
+	m["machine_id"] = c.machineID
+	if c.nodeID > 0 {
 		m["node_id"] = c.nodeID
-		if c.nodeType != "" {
-			m["node_type"] = c.nodeType
-		}
 	}
 }
 
@@ -439,16 +410,9 @@ func (c *Client) injectAuth(m map[string]interface{}) {
 func (c *Client) authQuery() url.Values {
 	q := url.Values{}
 	q.Set("token", c.token)
-	if c.machineID > 0 {
-		q.Set("machine_id", strconv.Itoa(c.machineID))
-		if c.nodeID > 0 {
-			q.Set("node_id", strconv.Itoa(c.nodeID))
-		}
-	} else {
+	q.Set("machine_id", strconv.Itoa(c.machineID))
+	if c.nodeID > 0 {
 		q.Set("node_id", strconv.Itoa(c.nodeID))
-		if c.nodeType != "" {
-			q.Set("node_type", c.nodeType)
-		}
 	}
 	return q
 }

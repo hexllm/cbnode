@@ -286,11 +286,12 @@ func classifyDNSMatch(items []string, asSuffix bool, c *dnsUnlockCollector) dnsM
 // compileDNSUnlockMatch emits the route rules (resolve via dns.rules, then
 // direct) and registers the dns.rules / unlock server for one dns rule.
 //
-// Mechanism (sing-box v1.14): a route rule with action "resolve" and no server
-// resolves the domain through dns.rules (which select the unlock UDP/DoH
-// server), then the following "direct" rule dials the resolved address. This
-// keeps the unlock DNS selection in dns.rules while route.default_domain_resolver
-// points at the system resolver for everything else.
+// Mechanism (sing-box v1.14): a route rule with action "resolve" and an
+// explicit server tag resolves the domain through that unlock DNS server
+// (mirroring the dns.rules selection), then the following "direct" rule dials
+// the resolved address. This keeps the unlock DNS selection in dns.rules while
+// route.default_domain_resolver points at the system resolver for everything
+// else.
 func compileDNSUnlockMatch(m dnsMatch, target dnsUnlockTarget, c *dnsUnlockCollector) []M {
 	// IP-only matches need no DNS server; route them direct directly.
 	if len(m.domains) == 0 && len(m.suffixes) == 0 && len(m.ruleSets) == 0 {
@@ -313,7 +314,7 @@ func compileDNSUnlockMatch(m dnsMatch, target dnsUnlockTarget, c *dnsUnlockColle
 		// a malicious/hijacked unlock DNS answering with a private IP would
 		// bypass SSRF protection and egress direct (DNS rebinding).
 		compiled = append(compiled,
-			M{key: copyStrings(values), "action": "resolve"},
+			M{key: copyStrings(values), "action": "resolve", "server": tag},
 			M{"outbound": "block", "ip_cidr": copyStrings(ssrfPrivateIPv4CIDRs)},
 			M{"outbound": "block", "ip_cidr": copyStrings(ssrfPrivateIPv6CIDRs)},
 			M{key: copyStrings(values), "outbound": "direct"},

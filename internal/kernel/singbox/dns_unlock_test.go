@@ -147,6 +147,9 @@ func TestBuildConfig_DNSUnlockMixed(t *testing.T) {
 	// Every resolve must be followed by private IPv4/IPv6 SSRF blocks before
 	// direct (DNS rebinding protection for panel unlock routes).
 	assertSSRFBlocksBetweenResolveAndDirect(t, route["rules"].([]M))
+	// The resolve action must name the same unlock server dns.rules selects
+	// instead of relying on implicit selection through dns.rules.
+	assertResolveServerBindings(t, dnsRules, route["rules"].([]M))
 
 	var ruleSets []M
 	for _, rs := range route["rule_set"].([]M) {
@@ -449,6 +452,35 @@ func TestBuildConfig_DNSUnlockInvalidDoHSkipped(t *testing.T) {
 			t.Errorf("invalid DoH target %q must skip the dns rule entirely, got dns section: %v", bad, cfg["dns"])
 		}
 		unmarshalOptions(t, cfg)
+	}
+}
+
+// assertResolveServerBindings verifies every route action=="resolve" rule
+// explicitly names one of the unlock DNS servers selected by dns.rules.
+func assertResolveServerBindings(t *testing.T, dnsRules, routeRules []M) {
+	t.Helper()
+	unlockServers := make(map[string]bool, len(dnsRules))
+	for _, rule := range dnsRules {
+		if tag, ok := rule["server"].(string); ok && tag != "" {
+			unlockServers[tag] = true
+		}
+	}
+	resolved := 0
+	for i, rule := range routeRules {
+		if rule["action"] != "resolve" {
+			continue
+		}
+		tag, _ := rule["server"].(string)
+		if tag == "" {
+			t.Fatalf("resolve rule at %d missing explicit server tag: %#v", i, rule)
+		}
+		if !unlockServers[tag] {
+			t.Fatalf("resolve rule at %d server %q is not an unlock dns.rules server", i, tag)
+		}
+		resolved++
+	}
+	if resolved == 0 {
+		t.Fatal("expected at least one resolve rule")
 	}
 }
 

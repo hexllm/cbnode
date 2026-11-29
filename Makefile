@@ -5,7 +5,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME)
 # sing-box build tags. with_acme is intentionally NOT enabled: cbnode manages
 # ACME certificates itself via certmagic (internal/cert) and feeds PEM to the
 # kernels, so sing-box's built-in ACME stack is unused.
-BUILD_TAGS := with_quic with_utls with_wireguard with_clash_api
+BUILD_TAGS := with_quic with_utls with_wireguard
 
 .PHONY: build clean test install build-linux build-linux-arm64 build-all
 

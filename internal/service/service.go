@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -25,7 +24,6 @@ import (
 	"github.com/hexllm/cbnode/internal/model"
 	"github.com/hexllm/cbnode/internal/monitor"
 	"github.com/hexllm/cbnode/internal/nlog"
-	"github.com/hexllm/cbnode/internal/panel"
 	"github.com/hexllm/cbnode/internal/tracker"
 )
 
@@ -119,21 +117,6 @@ func (b *apiBackoff) onFailure() {
 	}
 }
 
-func New(cfg *config.Config) *Service {
-	machineToken := ""
-	machineID := 0
-	if cfg.Machine != nil {
-		machineToken = cfg.Machine.Token
-		machineID = cfg.Machine.MachineID
-	}
-	cp := controlplane.NewPanelControlPlane(panel.ClientConfig{
-		URL:       cfg.Panel.URL,
-		Token:     machineToken,
-		MachineID: machineID,
-	}, cfg.Kernel)
-	return newService(cfg, cp)
-}
-
 // NewWithControlPlane creates a Service with an externally-provided
 // ControlPlane. Used by the machine orchestrator to inject a
 // MachinePanelControlPlane with WS mux routing.
@@ -179,18 +162,19 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	defer s.kernel.Stop()
 
-	// Set up tickers
-	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
-	pushInterval := time.Duration(math.Max(float64(s.pushInterval), 5)) * time.Second
-	pullInterval := time.Duration(s.pullInterval) * time.Second
+	// Set up tickers. Local/bootstrapped intervals are clamped so a zero or
+	// negative value can never panic time.NewTicker.
+	trackTicker := time.NewTicker(tickerInterval(s.cfg.Node.TrackInterval, 1))
+	pushInterval := tickerInterval(s.pushInterval, 5)
+	pullInterval := tickerInterval(s.pullInterval, 1)
 	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
-	deviceReportTicker := time.NewTicker(time.Duration(s.cfg.Node.DeviceReportInterval) * time.Second)
+	deviceReportTicker := time.NewTicker(tickerInterval(s.cfg.Node.DeviceReportInterval, 1))
 
 	// WS discovery: when in REST-only mode, periodically re-handshake to check
 	// if WS has been enabled. When WS is disconnected for too long, re-check
 	// if it's still available.
-	wsDiscoveryTicker := time.NewTicker(time.Duration(s.cfg.WS.DiscoveryInterval) * time.Second)
+	wsDiscoveryTicker := time.NewTicker(tickerInterval(s.cfg.WS.DiscoveryInterval, 1))
 
 	defer trackTicker.Stop()
 	defer reportTicker.Stop()
@@ -262,6 +246,15 @@ func resolveReportInterval(local, bootstrap, base int) int {
 		}
 	}
 	return 60
+}
+
+// tickerInterval converts seconds to a Duration and clamps it to minimum so
+// time.NewTicker never panics on a zero or negative configured interval.
+func tickerInterval(seconds, minimum int) time.Duration {
+	if seconds < minimum {
+		seconds = minimum
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func (s *Service) initialSetup(ctx context.Context) error {
@@ -1157,7 +1150,6 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 
 	// Active connections (last measured during tracker.Process()).
 	m["active_connections"] = s.tracker.ActiveConnections()
-	m["total_connections"] = s.tracker.TotalConnections()
 	m["active_users"] = len(online)
 	m["total_users"] = len(lastUsers)
 
@@ -1203,10 +1195,9 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"connected": wsConnected,
 	}
 
-	// Limiter metrics.
-	lm := s.limiter.SnapshotMetrics()
+	// Speed limiter metrics. Device-limit rejections are counted inside the
+	// kernel gate, not here, so no synthetic zero-valued counter is reported.
 	m["limits"] = map[string]interface{}{
-		"device_limit_events": lm.DeviceLimitEvents,
 		"speed_limited_users": s.speedTracker.LimitedUserCount(),
 	}
 

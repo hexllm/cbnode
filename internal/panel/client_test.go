@@ -13,20 +13,24 @@ import (
 func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
 	ts := httptest.NewServer(handler)
 	client := NewClient(ClientConfig{
-		URL:    ts.URL,
-		Token:  "test-token",
-		NodeID: 1,
+		URL:       ts.URL,
+		Token:     "test-token",
+		NodeID:    1,
+		MachineID: 7,
 	})
 	return ts, client
 }
 
 func TestGetConfig_Success(t *testing.T) {
 	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/server/UniProxy/config" {
+		if r.URL.Path != "/api/v2/server/config" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		if r.URL.Query().Get("token") != "test-token" {
 			t.Errorf("missing token in query")
+		}
+		if r.URL.Query().Get("machine_id") != "7" {
+			t.Errorf("missing machine_id in query")
 		}
 		if r.URL.Query().Get("node_id") != "1" {
 			t.Errorf("missing node_id in query")
@@ -102,7 +106,7 @@ func TestGetConfig_ServerError(t *testing.T) {
 
 func TestGetUsers_Success(t *testing.T) {
 	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/server/UniProxy/user" {
+		if r.URL.Path != "/api/v2/server/user" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.Header().Set("ETag", `"users-etag-1"`)
@@ -151,24 +155,6 @@ func TestGetUsers_NotModified(t *testing.T) {
 	if users != nil {
 		t.Error("expected nil for 304")
 	}
-}
-
-func TestClient_NodeTypeInQuery(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("node_type") != "vmess" {
-			t.Errorf("node_type: got %q, want vmess", r.URL.Query().Get("node_type"))
-		}
-		json.NewEncoder(w).Encode(NodeConfig{Protocol: "vmess"})
-	}))
-	defer ts.Close()
-
-	client := NewClient(ClientConfig{
-		URL:      ts.URL,
-		Token:    "tok",
-		NodeID:   1,
-		NodeType: "vmess",
-	})
-	client.GetConfig()
 }
 
 func TestStringOrArrayDecodeHook(t *testing.T) {

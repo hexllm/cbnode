@@ -294,6 +294,20 @@ func (w *WSClient) connect(ctx context.Context) error {
 	// silent/half-open peer cannot block the connection forever.
 	conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
 
+	// Control-frame heartbeats are consumed inside ReadJSON and never reach
+	// the message loop, so refresh the watchdog from the handlers as well.
+	// Reply to pings explicitly to keep compatibility with peers that expect
+	// an immediate control-frame pong.
+	conn.SetPingHandler(func(appData string) error {
+		if err := conn.SetReadDeadline(time.Now().Add(wsReadTimeout)); err != nil {
+			return err
+		}
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second))
+	})
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+	})
+
 	// Read first message — expect auth.success or error
 	var firstMsg wsMessage
 	if err := conn.ReadJSON(&firstMsg); err != nil {
@@ -354,7 +368,8 @@ func (w *WSClient) connect(ctx context.Context) error {
 				}
 				return
 			}
-			// Any successful read (including ping) proves the peer is alive.
+			// Any successful data read keeps the peer alive; ping/pong
+			// control frames refresh the deadline in the handlers above.
 			conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
 			nlog.Core().Debug("ws recv", "event", msg.Event, "data", wsRecvLogData(msg.Event, msg.Data))
 			w.handleMessage(msg)

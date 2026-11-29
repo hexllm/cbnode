@@ -2,7 +2,6 @@ package limiter
 
 import (
 	"sync"
-	"sync/atomic"
 
 	"github.com/hexllm/cbnode/internal/model"
 )
@@ -15,8 +14,6 @@ type Limiter struct {
 	// uuidDeviceLimit provides O(1) UUID→device-limit lookup for the
 	// kernel gate-keeping hot path (called per new connection).
 	uuidDeviceLimit map[string]int
-
-	deviceLimitEvents atomic.Uint64
 }
 
 func New() *Limiter {
@@ -57,20 +54,6 @@ func (l *Limiter) UpdateUsers(users []model.UserSpec) []int {
 	l.uuidDeviceLimit = idx
 
 	return removed
-}
-
-// LimiterMetrics holds aggregated limiter statistics.
-type LimiterMetrics struct {
-	// DeviceLimitEvents is the total number of times a user exceeded
-	// the configured device limit (since process start).
-	DeviceLimitEvents uint64
-}
-
-// SnapshotMetrics returns a snapshot of limiter metrics.
-func (l *Limiter) SnapshotMetrics() LimiterMetrics {
-	return LimiterMetrics{
-		DeviceLimitEvents: l.deviceLimitEvents.Load(),
-	}
 }
 
 // GetDeviceLimitByUUID returns the device limit for a user identified by UUID.
