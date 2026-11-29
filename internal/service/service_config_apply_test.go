@@ -306,8 +306,8 @@ func TestApplyNodeCertEmptyConfigKeepsLoadedCert(t *testing.T) {
 		t.Fatal("self-signed cert must be loaded before the empty override")
 	}
 
-	if changed := s.applyNodeCert(context.Background(), &config.CertConfig{}); changed {
-		t.Fatal("empty cert_config must not report a cert change")
+	if changed, err := s.applyNodeCert(context.Background(), &config.CertConfig{}); err != nil || changed {
+		t.Fatalf("empty cert_config must not report a cert change: changed=%v err=%v", changed, err)
 	}
 	if !s.cert.HasCert() {
 		t.Fatal("empty cert_config must not clear the loaded certificate")
@@ -317,10 +317,102 @@ func TestApplyNodeCertEmptyConfigKeepsLoadedCert(t *testing.T) {
 	}
 
 	// Explicit none is still honored.
-	if !s.applyNodeCert(context.Background(), &config.CertConfig{CertMode: "none"}) {
-		t.Fatal("explicit cert_mode none must report the cert change")
+	if changed, err := s.applyNodeCert(context.Background(), &config.CertConfig{CertMode: "none"}); err != nil || !changed {
+		t.Fatalf("explicit cert_mode none must report the cert change: changed=%v err=%v", changed, err)
 	}
 	if s.cert.HasCert() {
 		t.Fatal("explicit cert_mode none must clear the certificate")
+	}
+}
+
+// P1-2: a failed cert reconfigure is propagated instead of being swallowed,
+// and the previous service cert config is kept.
+func TestApplyNodeCertReturnsErrorAndKeepsOldConfig(t *testing.T) {
+	k := &fakeKernel{}
+	s := newTestService(k)
+	s.cfg = &config.Config{Cert: config.CertConfig{CertMode: "self"}}
+	if _, err := s.cert.Reconfigure(context.Background(), s.cfg.Cert); err != nil {
+		t.Fatalf("Reconfigure(self): %v", err)
+	}
+	oldTLS := s.cert.TLSCert()
+
+	changed, err := s.applyNodeCert(context.Background(), &config.CertConfig{
+		CertMode: "file",
+		CertFile: "/definitely/not/a/cert.pem",
+		KeyFile:  "/definitely/not/a/key.pem",
+	})
+	if err == nil {
+		t.Fatal("a failed cert reconfigure must return an error")
+	}
+	if changed {
+		t.Fatal("failed cert reconfigure must not report a change")
+	}
+	if s.cfg.Cert.CertMode != "self" {
+		t.Fatalf("service cert config must stay self, got %q", s.cfg.Cert.CertMode)
+	}
+	if !s.cert.HasCert() || string(s.cert.TLSCert().CertPEM) != string(oldTLS.CertPEM) {
+		t.Fatal("previously loaded certificate must survive a failed reconfigure")
+	}
+}
+
+// P1-2: applyRemoteOverrides must surface cert errors so the caller aborts the
+// whole config apply.
+func TestApplyRemoteOverridesPropagatesCertError(t *testing.T) {
+	s := newTestService(&fakeKernel{})
+	s.cfg = &config.Config{}
+	_, err := s.applyRemoteOverrides(context.Background(), &model.NodeSpec{
+		Protocol: "anytls",
+		CertConfig: &config.CertConfig{
+			CertMode: "file",
+			CertFile: "/nope/cert.pem",
+			KeyFile:  "/nope/key.pem",
+		},
+	})
+	if err == nil {
+		t.Fatal("applyRemoteOverrides must propagate cert reconfigure errors")
+	}
+}
+
+// P1-2: startKernel is fail-closed for locally-terminated TLS protocols.
+func TestStartKernelRejectsMissingTLSCert(t *testing.T) {
+	k := &fakeKernel{}
+	s := newTestService(k)
+	users := []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
+
+	if s.startKernel(&model.NodeSpec{Protocol: "anytls"}, users) {
+		t.Fatal("anytls must not start without a TLS certificate")
+	}
+	if s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 1}, users) {
+		t.Fatal("non-Reality trojan must not start without a TLS certificate")
+	}
+	if k.startCalls != 0 {
+		t.Fatalf("kernel.Start must not be called, startCalls=%d", k.startCalls)
+	}
+
+	// Explicit cert_mode none is the documented plaintext/CDN opt-out.
+	if !s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "none"}}, users) {
+		t.Fatal("trojan with explicit cert_mode none must be allowed to start")
+	}
+	// Reality does not use the local cert material.
+	if !s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 2}, users) {
+		t.Fatal("trojan Reality must not require a local certificate")
+	}
+}
+
+func TestRequiresLocalTLS(t *testing.T) {
+	cases := []struct {
+		spec *model.NodeSpec
+		want bool
+	}{
+		{&model.NodeSpec{Protocol: "shadowsocks"}, false},
+		{&model.NodeSpec{Protocol: "anytls"}, true},
+		{&model.NodeSpec{Protocol: "trojan"}, true},
+		{&model.NodeSpec{Protocol: "trojan", CertConfig: &config.CertConfig{CertMode: "none"}}, false},
+		{&model.NodeSpec{Protocol: "trojan", TLS: 2}, false},
+	}
+	for _, tc := range cases {
+		if got := requiresLocalTLS(tc.spec); got != tc.want {
+			t.Errorf("requiresLocalTLS(%+v) = %v, want %v", tc.spec, got, tc.want)
+		}
 	}
 }

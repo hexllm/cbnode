@@ -19,6 +19,9 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 	if err := validateSnellSpec(n); err != nil {
 		return err
 	}
+	if err := validateShadowsocksSpec(n); err != nil {
+		return err
+	}
 
 	additionalOutboundSources, err := collectAdditionalOutboundTagSources(kcfg.CustomConfig, kcfg.CustomOutbound)
 	if err != nil {
@@ -75,6 +78,19 @@ func validateSnellSpec(n *NodeSpec) error {
 	default:
 		return fmt.Errorf("snell: unknown mode %q (want default, unshaped or unsafe-raw)", n.SnellMode)
 	}
+}
+
+// validateShadowsocksSpec rejects SS2022 ciphers that sing-box v1.14.4 cannot
+// serve in a multi-user inbound. chacha20-poly1305 is only available for
+// single-user upstream services, so accepting it would break every panel user.
+func validateShadowsocksSpec(n *NodeSpec) error {
+	if !strings.EqualFold(strings.TrimSpace(n.Protocol), "shadowsocks") {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(n.Cipher), "2022-blake3-chacha20-poly1305") {
+		return fmt.Errorf("shadowsocks: cipher %q is not supported by sing-box v1.14.4 multi-user inbounds (use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm)", n.Cipher)
+	}
+	return nil
 }
 
 func buildAvailableOutboundTags(structured []OutboundConfig, rawTags []string) map[string]struct{} {

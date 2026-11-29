@@ -57,6 +57,21 @@ type WSConfig struct {
 	WSURL   string `json:"ws_url,omitempty"`
 }
 
+// UnmarshalJSON tolerates PHP's empty-array encoding ([]) for an unset object.
+func (w *WSConfig) UnmarshalJSON(data []byte) error {
+	if isJSONEmptyArray(data) {
+		*w = WSConfig{}
+		return nil
+	}
+	type alias WSConfig
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*w = WSConfig(aux)
+	return nil
+}
+
 // Settings holds panel-defined intervals
 type Settings struct {
 	PushInterval int `json:"push_interval"`
@@ -100,6 +115,48 @@ func (b *MachineBaseConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*b = MachineBaseConfig(aux)
+	return nil
+}
+
+// isJSONEmptyArray reports whether data is PHP's empty-array encoding ([]).
+func isJSONEmptyArray(data []byte) bool {
+	return bytes.Equal(bytes.TrimSpace(data), []byte("[]"))
+}
+
+// UnmarshalJSON normalizes PHP's [] for object-typed fields. networkSettings,
+// tls_settings, cert_config and multiplex are objects in the panel contract;
+// an empty array means "unset" and must not fail the whole config decode.
+func (n *NodeConfig) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*n = NodeConfig{}
+		return nil
+	}
+	if trimmed[0] != '{' {
+		return fmt.Errorf("NodeConfig: expected object or null, got %s", string(trimmed))
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return err
+	}
+	for _, key := range []string{
+		"networkSettings", "network_settings", "tls_settings", "TLSSettings",
+		"cert_config", "multiplex", "base_config",
+	} {
+		if v, ok := raw[key]; ok && isJSONEmptyArray(v) {
+			delete(raw, key)
+		}
+	}
+	normalized, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	type alias NodeConfig
+	var aux alias
+	if err := json.Unmarshal(normalized, &aux); err != nil {
+		return err
+	}
+	*n = NodeConfig(aux)
 	return nil
 }
 
@@ -167,6 +224,21 @@ type MultiplexConfig struct {
 	Brutal         *BrutalConfig `json:"brutal,omitempty"`
 }
 
+// UnmarshalJSON tolerates PHP's empty-array encoding ([]) for an unset object.
+func (m *MultiplexConfig) UnmarshalJSON(data []byte) error {
+	if isJSONEmptyArray(data) {
+		*m = MultiplexConfig{}
+		return nil
+	}
+	type alias MultiplexConfig
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*m = MultiplexConfig(aux)
+	return nil
+}
+
 type BrutalConfig struct {
 	Enabled  bool `json:"enabled"`
 	UpMbps   int  `json:"up_mbps"`
@@ -191,6 +263,10 @@ type CertConfig struct {
 }
 
 func (c *CertConfig) UnmarshalJSON(data []byte) error {
+	if isJSONEmptyArray(data) {
+		*c = CertConfig{}
+		return nil
+	}
 	type plain CertConfig
 	var raw struct {
 		plain
@@ -221,6 +297,21 @@ type OutboundConfig struct {
 type BaseConfig struct {
 	PushInterval int `json:"push_interval"`
 	PullInterval int `json:"pull_interval"`
+}
+
+// UnmarshalJSON tolerates PHP's empty-array encoding ([]) for an unset object.
+func (b *BaseConfig) UnmarshalJSON(data []byte) error {
+	if isJSONEmptyArray(data) {
+		*b = BaseConfig{}
+		return nil
+	}
+	type alias BaseConfig
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*b = BaseConfig(aux)
+	return nil
 }
 
 type RouteRule struct {

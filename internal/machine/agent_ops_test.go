@@ -1100,15 +1100,27 @@ func TestMaskSecretsYAMLAndBearer(t *testing.T) {
 	input := "token: yaml-secret\n" +
 		"password: hunter2\n" +
 		"  api_key: abc123\n" +
+		"user=alice uuid=11111111-2222-3333-4444-555555555555\n" +
+		`{"user":"bob","uuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}` + "\n" +
 		"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature\n" +
+		"Authorization: Basic dXNlcjpwYXNzd29yZA==\n" +
 		"level: info\n"
 	out := maskSecrets(input)
-	for _, leaked := range []string{"yaml-secret", "hunter2", "abc123", "eyJhbGciOiJIUzI1NiJ9"} {
+	for _, leaked := range []string{
+		"yaml-secret", "hunter2", "abc123",
+		"alice", "11111111-2222-3333-4444-555555555555",
+		"bob", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		"eyJhbGciOiJIUzI1NiJ9", "dXNlcjpwYXNzd29yZA==",
+	} {
 		if strings.Contains(out, leaked) {
 			t.Errorf("masked output leaked %q:\n%s", leaked, out)
 		}
 	}
-	for _, want := range []string{"token: ***", "password: ***", "api_key: ***", "Authorization: Bearer ***"} {
+	for _, want := range []string{
+		"token: ***", "password: ***", "api_key: ***",
+		"user=***", "uuid=***", `"user":"***"`, `"uuid":"***"`,
+		"Authorization: Bearer ***", "Authorization: Basic ***",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("masked output missing %q:\n%s", want, out)
 		}

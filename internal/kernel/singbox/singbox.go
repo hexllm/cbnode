@@ -116,6 +116,13 @@ func (s *SingBox) SetLogLevel(level string) {
 
 // startLocked performs a full (re)start. Caller must hold s.mu.
 func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	// Never start a user-less inbound. For SS2022 this would make sing-box
+	// accept the server_key as a single implicit user (traffic attributed to
+	// nobody); for other protocols it fails deep inside the config build.
+	// The service stops the kernel when the user set reaches zero instead.
+	if len(users) == 0 {
+		return fmt.Errorf("sing-box: refusing to start with an empty user set")
+	}
 	cfgMap, unlock := buildConfigPlan(s.cfg, nodeConfig, users, tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {

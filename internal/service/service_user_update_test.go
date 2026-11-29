@@ -46,7 +46,7 @@ func newStoppedService(k *fakeKernel, config *model.NodeSpec) *Service {
 
 func TestApplyUserDeltaAddStartsKernelOnFirstUsers(t *testing.T) {
 	k := &fakeKernel{running: false}
-	cfg := &model.NodeSpec{Protocol: "trojan"}
+	cfg := &model.NodeSpec{Protocol: "shadowsocks"}
 	s := newStoppedService(k, cfg)
 
 	delta := []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 4}}
@@ -80,7 +80,7 @@ func TestApplyUserDeltaAddStartsKernelOnFirstUsers(t *testing.T) {
 
 func TestApplyUserUpdateStartsKernelOnFirstUsers(t *testing.T) {
 	k := &fakeKernel{running: false}
-	cfg := &model.NodeSpec{Protocol: "trojan"}
+	cfg := &model.NodeSpec{Protocol: "shadowsocks"}
 	s := newStoppedService(k, cfg)
 
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 4}}
@@ -115,7 +115,7 @@ func TestApplyUserUpdateStartsKernelOnFirstUsers(t *testing.T) {
 
 func TestApplyUserUpdateFirstUsersEmptyHashFallsBackToComputed(t *testing.T) {
 	k := &fakeKernel{running: false}
-	s := newStoppedService(k, &model.NodeSpec{Protocol: "trojan"})
+	s := newStoppedService(k, &model.NodeSpec{Protocol: "shadowsocks"})
 
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
 	s.applyUserUpdate(context.Background(), users, "")
@@ -130,7 +130,7 @@ func TestApplyUserUpdateFirstUsersEmptyHashFallsBackToComputed(t *testing.T) {
 
 func TestApplyUserDeltaAddStartFailureRollsBackState(t *testing.T) {
 	k := &fakeKernel{running: false, startErr: errors.New("start failed")}
-	s := newStoppedService(k, &model.NodeSpec{Protocol: "trojan"})
+	s := newStoppedService(k, &model.NodeSpec{Protocol: "shadowsocks"})
 	prevHash := s.lastUserHash
 
 	delta := []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 4}}
@@ -155,7 +155,7 @@ func TestApplyUserDeltaAddStartFailureRollsBackState(t *testing.T) {
 
 func TestApplyUserUpdateStartFailureRollsBackState(t *testing.T) {
 	k := &fakeKernel{running: false, startErr: errors.New("start failed")}
-	s := newStoppedService(k, &model.NodeSpec{Protocol: "trojan"})
+	s := newStoppedService(k, &model.NodeSpec{Protocol: "shadowsocks"})
 	prevHash := s.lastUserHash
 
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 4}}
@@ -197,7 +197,7 @@ func TestApplyUserUpdateWithoutConfigSavesUsersUntilConfigArrives(t *testing.T) 
 	}
 
 	// Config arrives later: applyChanges must start with the persisted users.
-	cfg := &model.NodeSpec{Protocol: "trojan"}
+	cfg := &model.NodeSpec{Protocol: "shadowsocks"}
 	s.lastConfig = cfg
 	s.applyChanges(context.Background(), true)
 
@@ -229,7 +229,7 @@ func TestApplyUserDeltaAddWithoutConfigSavesMergedUsers(t *testing.T) {
 		t.Fatalf("lastUserHash = %q, want %q", s.lastUserHash, h)
 	}
 
-	s.lastConfig = &model.NodeSpec{Protocol: "trojan"}
+	s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks"}
 	s.applyChanges(context.Background(), true)
 
 	if !k.IsRunning() || k.startCalls != 1 {
@@ -242,7 +242,7 @@ func TestApplyUserDeltaAddWithoutConfigSavesMergedUsers(t *testing.T) {
 
 func TestApplyUserDeltaRemoveWhileStoppedKeepsStateConsistent(t *testing.T) {
 	k := &fakeKernel{running: false}
-	s := newStoppedService(k, &model.NodeSpec{Protocol: "trojan"})
+	s := newStoppedService(k, &model.NodeSpec{Protocol: "shadowsocks"})
 	base := []model.UserSpec{{ID: 1, UUID: "uuid-1"}, {ID: 2, UUID: "uuid-2"}}
 	s.updateUserState(base)
 
@@ -265,7 +265,7 @@ func TestApplyUserDeltaRemoveWhileStoppedKeepsStateConsistent(t *testing.T) {
 
 func TestApplyUserUpdateEmptyUsersWhileStoppedPersistsEmptyState(t *testing.T) {
 	k := &fakeKernel{running: false}
-	s := newStoppedService(k, &model.NodeSpec{Protocol: "trojan"})
+	s := newStoppedService(k, &model.NodeSpec{Protocol: "shadowsocks"})
 	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "uuid-1"}})
 
 	empty := []model.UserSpec{}
@@ -281,3 +281,60 @@ func TestApplyUserUpdateEmptyUsersWhileStoppedPersistsEmptyState(t *testing.T) {
 		t.Fatalf("lastUserHash = %q, want %q", s.lastUserHash, h)
 	}
 }
+
+// P1-1: a full user push that removes the last user must stop the running
+// kernel instead of calling UpdateUsers(empty), which would restart the
+// inbound with no users (SS2022 would silently fall back to server_key).
+func TestApplyUserUpdateZeroUsersStopsRunningKernel(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks"}
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "uuid-1"}})
+
+	empty := []model.UserSpec{}
+	s.applyUserUpdate(context.Background(), empty, computeUserHash(empty))
+
+	if k.IsRunning() {
+		t.Fatal("kernel must be stopped when the user set reaches zero")
+	}
+	if k.updateCalls != 0 || k.removeCalls != 0 || k.startCalls != 0 {
+		t.Fatalf("zero users must not touch UpdateUsers/RemoveUsers/Start (update=%d remove=%d start=%d)",
+			k.updateCalls, k.removeCalls, k.startCalls)
+	}
+	if len(s.lastUsers) != 0 {
+		t.Fatalf("lastUsers = %#v, want empty", s.lastUsers)
+	}
+	if s.lastUserHash != computeUserHash(empty) {
+		t.Fatalf("lastUserHash = %q, want empty hash", s.lastUserHash)
+	}
+	if s.speedTracker.GetLimiter("uuid-1") != nil {
+		t.Fatal("removed user's limiter must be cleared")
+	}
+}
+
+// P1-1: removing the last user via a delta must stop the kernel without a
+// RemoveUsers/UpdateUsers restart.
+func TestApplyUserDeltaRemoveLastUserStopsKernel(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks"}
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "uuid-1"}})
+
+	s.applyUserDelta(context.Background(), "remove", []model.UserSpec{{ID: 1, UUID: "uuid-1"}})
+
+	if k.IsRunning() {
+		t.Fatal("kernel must be stopped when the last user is removed")
+	}
+	if k.removeCalls != 0 || k.updateCalls != 0 || k.startCalls != 0 {
+		t.Fatalf("last-user removal must not restart the kernel (remove=%d update=%d start=%d)",
+			k.removeCalls, k.updateCalls, k.startCalls)
+	}
+	if len(s.lastUsers) != 0 {
+		t.Fatalf("lastUsers = %#v, want empty", s.lastUsers)
+	}
+	if s.lastUserHash != computeUserHash(emptyUsers()) {
+		t.Fatalf("lastUserHash = %q, want empty hash", s.lastUserHash)
+	}
+}
+
+func emptyUsers() []model.UserSpec { return []model.UserSpec{} }

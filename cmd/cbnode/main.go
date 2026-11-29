@@ -55,12 +55,15 @@ func runWithReload(initial *config.Config, configPath string) {
 	var healthSrv *http.Server
 	var healthPort int
 	var stopping atomic.Bool
-	// stopSigCh stays armed for the whole process so a SIGINT/SIGTERM that
-	// arrives while the reload path is waiting for the old agent to exit is
-	// still observed and aborts the restart.
+
+	// stopSigCh lives for the whole process and is read by the main reload
+	// loop itself (never a per-iteration goroutine). A SIGINT/SIGTERM can
+	// therefore never slip through the window where a new agent is about to
+	// be started after a config reload.
 	stopSigCh := make(chan os.Signal, 1)
 	signal.Notify(stopSigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(stopSigCh)
+
 	startHealth := func(port int) {
 		if port <= 0 {
 			// Reset the remembered port so disabling and later re-enabling
@@ -102,11 +105,11 @@ func runWithReload(initial *config.Config, configPath string) {
 	for cfg := initial; ; {
 		ctx, cancel := context.WithCancel(context.Background())
 
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		// SIGHUP only reloads config; it is scoped to the current iteration.
+		hupCh := make(chan os.Signal, 1)
+		signal.Notify(hupCh, syscall.SIGHUP)
 
 		reloadCh := make(chan *config.Config, 1)
-		reloadNotify := make(chan struct{}, 1)
 
 		watcher, err := config.WatchConfig(ctx, configPath, func(newCfg *config.Config) {
 			select {
@@ -117,55 +120,6 @@ func runWithReload(initial *config.Config, configPath string) {
 		if err != nil {
 			nlog.Core().Warn("config watcher unavailable, hot-reload disabled", "error", err)
 		}
-
-		go func() {
-			for {
-				select {
-				case sig := <-sigCh:
-					if sig == syscall.SIGHUP {
-						// SIGHUP only reloads config; the process keeps running.
-						nlog.Core().Info("received SIGHUP, reloading config from disk")
-						newCfg, err := config.Load(configPath)
-						if err != nil {
-							nlog.Core().Error("SIGHUP config reload failed", "error", err)
-							continue
-						}
-						select {
-						case reloadCh <- newCfg:
-						default:
-							nlog.Core().Warn("config reload already pending, ignoring SIGHUP")
-						}
-						continue
-					}
-					nlog.Core().Info(fmt.Sprintf("received %v, shutting down...", sig))
-					stopping.Store(true)
-					cancel()
-
-					// A real SIGINT/SIGTERM shutdown keeps the second-signal and
-					// 15s force-exit path. reloadNotify releases this goroutine
-					// if a hot reload is also in flight.
-					for {
-						select {
-						case sig = <-sigCh:
-							if sig == syscall.SIGHUP {
-								// Config reload is pointless while shutting down.
-								nlog.Core().Info("ignoring SIGHUP during shutdown")
-								continue
-							}
-							nlog.Core().Warn("received second signal, forcing exit", "signal", sig)
-							os.Exit(1)
-						case <-time.After(15 * time.Second):
-							nlog.Core().Error("shutdown timed out after 15s, forcing exit")
-							os.Exit(2)
-						case <-reloadNotify:
-							return
-						}
-					}
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
 
 		if cfg.HealthPort != healthPort {
 			if healthSrv != nil {
@@ -195,32 +149,55 @@ func runWithReload(initial *config.Config, configPath string) {
 		}()
 
 		var newCfg *config.Config
-		select {
-		case newCfg = <-reloadCh:
-			nlog.Core().Info("config changed, restarting machine agent...")
-			cancel()
+	waitLoop:
+		for {
 			select {
-			case reloadNotify <- struct{}{}:
-			default:
+			case newCfg = <-reloadCh:
+				nlog.Core().Info("config changed, restarting machine agent...")
+				cancel()
+				// A termination signal during this wait marks stopping
+				// (and a second one force-exits) before the loop can restart
+				// the agent.
+				waitAgentShutdown(doneCh, stopSigCh, &stopping, os.Exit, 15*time.Second, 1)
+				break waitLoop
+			case <-doneCh:
+				break waitLoop
+			case sig := <-stopSigCh:
+				stopping.Store(true)
+				nlog.Core().Info(fmt.Sprintf("received %v, shutting down...", sig))
+				cancel()
+				waitAgentShutdown(doneCh, stopSigCh, &stopping, os.Exit, 15*time.Second, 0)
+				break waitLoop
+			case <-hupCh:
+				nlog.Core().Info("received SIGHUP, reloading config from disk")
+				cfg, err := config.Load(configPath)
+				if err != nil {
+					nlog.Core().Error("SIGHUP config reload failed", "error", err)
+					continue
+				}
+				select {
+				case reloadCh <- cfg:
+				default:
+					nlog.Core().Warn("config reload already pending, ignoring SIGHUP")
+				}
 			}
-			<-doneCh
-		case <-doneCh:
 		}
 
-		// A SIGINT/SIGTERM that arrived while reloading was waiting for the
-		// old agent to exit must not be followed by a restart.
-		select {
-		case <-stopSigCh:
-			if newCfg != nil {
-				nlog.Core().Info("received termination signal during config reload, stopping")
-			}
-			stopping.Store(true)
-		default:
-		}
-
-		signal.Stop(sigCh)
+		signal.Stop(hupCh)
 		if watcher != nil {
 			watcher.Stop()
+		}
+
+		// Consume a termination signal that was delivered between the select
+		// above and this decision point: it must never be followed by a new
+		// agent start.
+		if newCfg != nil && !stopping.Load() {
+			select {
+			case sig := <-stopSigCh:
+				stopping.Store(true)
+				nlog.Core().Info(fmt.Sprintf("received %v before restart, stopping", sig))
+			default:
+			}
 		}
 
 		if newCfg == nil || stopping.Load() {
@@ -236,6 +213,41 @@ func runWithReload(initial *config.Config, configPath string) {
 		applyRuntimeConfig(newCfg.Runtime)
 		cfg = newCfg
 		nlog.Core().Info("reload complete, machine agent restarting with new config")
+	}
+}
+
+// waitAgentShutdown waits for the current agent goroutine to exit while also
+// watching the process-lifetime signal channel. signalsBeforeForce is the
+// number of signals still handled gracefully; 0 means the next signal forces
+// an immediate exit. This keeps a SIGTERM received during a reload from
+// allowing a second agent to start, without relying on goroutine scheduling.
+func waitAgentShutdown(done <-chan struct{}, stopCh <-chan os.Signal, stopping *atomic.Bool, forceExit func(int), timeout time.Duration, signalsBeforeForce int) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case sig := <-stopCh:
+			if stopping != nil {
+				stopping.Store(true)
+			}
+			if signalsBeforeForce <= 0 {
+				nlog.Core().Warn("received second signal, forcing exit", "signal", sig)
+				if forceExit != nil {
+					forceExit(1)
+				}
+				return
+			}
+			signalsBeforeForce--
+			nlog.Core().Info(fmt.Sprintf("received %v during shutdown, waiting for agent to exit...", sig))
+		case <-timer.C:
+			nlog.Core().Error("shutdown timed out, forcing exit", "timeout", timeout)
+			if forceExit != nil {
+				forceExit(2)
+			}
+			return
+		}
 	}
 }
 

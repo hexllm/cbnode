@@ -487,18 +487,26 @@ func (a *AgentOps) runLogs(ctx context.Context, req AgentOpRequest) {
 
 // Secret-masking patterns: key=value (env / slog / URL query), JSON
 // "key": "value", YAML `key: value`, and HTTP Authorization headers. Keys
-// containing token/secret/password/apikey/psk are masked.
+// containing token/secret/password/apikey/psk plus user/uuid identities are
+// masked, as are all Authorization schemes (Bearer, Basic, Digest, ...).
 var (
-	secretKVRE   = regexp.MustCompile(`(?i)([a-z0-9_]*(?:token|secret|password|api_?key|psk)[a-z0-9_]*=)[^\s&"']+`)
-	secretJSONRE = regexp.MustCompile(`(?i)("[a-z0-9_]*(?:token|secret|password|api_?key|psk)[a-z0-9_]*"\s*:\s*")[^"]*(")`)
-	secretYAMLRE = regexp.MustCompile(`(?im)^(\s*[a-z0-9_.-]*(?:token|secret|password|api_?key|psk)[a-z0-9_.-]*\s*:\s*)(.+)$`)
-	secretAuthRE = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)\S+`)
+	secretKVRE       = regexp.MustCompile(`(?i)([a-z0-9_]*(?:token|secret|password|api_?key|psk)[a-z0-9_]*=)[^\s&"']+`)
+	secretIdentityKV = regexp.MustCompile(`(?i)\b(user|uuid)=[^\s&"']+`)
+	secretJSONRE     = regexp.MustCompile(`(?i)("[a-z0-9_]*(?:token|secret|password|api_?key|psk)[a-z0-9_]*"\s*:\s*")[^"]*(")`)
+	secretJSONIDRE   = regexp.MustCompile(`(?i)("(?:user|uuid)"\s*:\s*")[^"]*(")`)
+	secretYAMLRE     = regexp.MustCompile(`(?im)^(\s*[a-z0-9_.-]*(?:token|secret|password|api_?key|psk)[a-z0-9_.-]*\s*:\s*)(.+)$`)
+	secretYAMLIDRE   = regexp.MustCompile(`(?im)^(\s*(?:user|uuid)\s*:\s*)(.+)$`)
+	// Any Authorization scheme (Bearer, Basic, Digest, ...), not just Bearer.
+	secretAuthRE = regexp.MustCompile(`(?i)(authorization\s*:\s*[a-z][a-z0-9._-]*\s+)\S+`)
 )
 
 func maskSecrets(s string) string {
 	s = secretKVRE.ReplaceAllString(s, "${1}***")
+	s = secretIdentityKV.ReplaceAllString(s, "${1}=***")
 	s = secretJSONRE.ReplaceAllString(s, "${1}***${2}")
+	s = secretJSONIDRE.ReplaceAllString(s, "${1}***${2}")
 	s = secretYAMLRE.ReplaceAllString(s, "${1}***")
+	s = secretYAMLIDRE.ReplaceAllString(s, "${1}***")
 	s = secretAuthRE.ReplaceAllString(s, "${1}***")
 	return s
 }

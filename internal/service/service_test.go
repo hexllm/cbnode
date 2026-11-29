@@ -9,6 +9,7 @@ import (
 
 	"github.com/hexllm/cbnode/internal/cert"
 	"github.com/hexllm/cbnode/internal/config"
+	"github.com/hexllm/cbnode/internal/controlplane"
 	"github.com/hexllm/cbnode/internal/kernel"
 	"github.com/hexllm/cbnode/internal/limiter"
 	"github.com/hexllm/cbnode/internal/model"
@@ -163,7 +164,7 @@ func TestApplyUserUpdateRestoresStateWhenKernelAndRestartFail(t *testing.T) {
 		startErr:  errors.New("restart failed"),
 	}
 	s := newTestService(k)
-	s.lastConfig = &model.NodeSpec{Protocol: "trojan"}
+	s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks"}
 	oldUsers := []model.UserSpec{{ID: 1, UUID: "uuid-old", SpeedLimit: 4}}
 	s.updateUserState(oldUsers)
 	oldHash := s.lastUserHash
@@ -340,8 +341,8 @@ func TestValidateTLSRequirementsTrojanUpstreamTLS(t *testing.T) {
 		spec    *model.NodeSpec
 		wantErr bool
 	}{
-		{"no cert config", &model.NodeSpec{Protocol: "trojan", TLS: 1}, false},
-		{"empty cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{}}, false},
+		{"no cert config", &model.NodeSpec{Protocol: "trojan", TLS: 1}, true},
+		{"empty cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{}}, true},
 		{"none cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "none"}}, false},
 		{"self cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "self"}}, false},
 		{"file mode without paths", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "file"}}, true},
@@ -427,5 +428,103 @@ func TestSendDeviceBatchResetsHashOnFailure(t *testing.T) {
 	}
 	if resent := tr.FlushAliveIPsFor(tracker.ConsumerWS); resent == nil {
 		t.Fatal("failed device report must reset the WS dedup hash for retransmission")
+	}
+}
+
+// P1-4: an older REST config snapshot must not overwrite a newer WS config.
+func TestApplyPullResultDropsStaleConfig(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.cfg = &config.Config{}
+	oldCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 443}
+	s.lastConfig = oldCfg
+	s.lastConfigHash = computeConfigHash(oldCfg)
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+	startVersion := s.configVersion
+
+	// A newer WS config lands while the REST poll is in flight.
+	wsCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8443}
+	s.handleWSEvent(context.Background(), controlplane.Event{Type: controlplane.EventSyncConfig, Config: wsCfg})
+	if s.configVersion == startVersion {
+		t.Fatal("WS config update must bump configVersion")
+	}
+
+	staleCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 9443}
+	s.applyPullResult(context.Background(), pullResult{
+		config:         staleCfg,
+		configHash:     computeConfigHash(staleCfg),
+		startConfigVer: startVersion,
+	})
+	if s.lastConfig != wsCfg {
+		t.Fatalf("stale REST config overwrote newer WS config: got %+v, want %+v", s.lastConfig, wsCfg)
+	}
+
+	// A fresh pull (captured after the WS update) is still applied.
+	freshCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 10443}
+	s.applyPullResult(context.Background(), pullResult{
+		config:         freshCfg,
+		configHash:     computeConfigHash(freshCfg),
+		startConfigVer: s.configVersion,
+	})
+	if s.lastConfig != freshCfg {
+		t.Fatalf("fresh REST config was not applied: got %+v", s.lastConfig)
+	}
+}
+
+// P2-7: empty and nil slices describe the same config and must hash the same.
+func TestComputeConfigHashNormalizesEmptySlices(t *testing.T) {
+	nilSlices := &model.NodeSpec{Protocol: "trojan", Routes: nil}
+	emptySlices := &model.NodeSpec{
+		Protocol:         "trojan",
+		Routes:           []model.RouteRule{},
+		CustomOutbounds:  []model.OutboundConfig{},
+		CustomRoutes:     []map[string]any{},
+		CustomRouteRules: []model.CustomRouteRule{},
+	}
+	if got, want := computeConfigHash(emptySlices), computeConfigHash(nilSlices); got != want {
+		t.Fatalf("empty vs nil hash mismatch: %q != %q", got, want)
+	}
+}
+
+type recordingSink struct {
+	*fakeSource
+	payload     controlplane.ReportPayload
+	contextSeen bool
+}
+
+func (r *recordingSink) ReportWithContext(ctx context.Context, payload controlplane.ReportPayload) error {
+	_, r.contextSeen = ctx.Deadline()
+	r.payload = payload
+	return nil
+}
+func (r *recordingSink) SupportsReporting() bool { return true }
+
+// P1-6/P1-9: shutdown reporting uses a bounded context and carries the
+// tracker's stable report_id for the batch.
+func TestPushReportSyncUsesTimeoutAndReportID(t *testing.T) {
+	sink := &recordingSink{fakeSource: &fakeSource{}}
+	tr := tracker.New()
+	tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+	s := &Service{
+		kernel:       &fakeKernel{},
+		tracker:      tr,
+		speedTracker: limiter.NewSpeedTracker(limiter.New()),
+		source:       sink.fakeSource,
+		sink:         sink,
+	}
+
+	s.pushReportSync()
+
+	if !sink.contextSeen {
+		t.Fatal("pushReportSync must pass a deadline-bound context")
+	}
+	if sink.payload.ReportID == "" {
+		t.Fatal("shutdown report must carry the batch report_id")
+	}
+	if sink.payload.Traffic[1] != [2]int64{10, 20} {
+		t.Fatalf("traffic = %v, want the flushed batch", sink.payload.Traffic)
+	}
+	if got := tr.PendingReportID(); got != "" {
+		t.Fatalf("successful report must clear the pending report_id, got %q", got)
 	}
 }

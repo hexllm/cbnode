@@ -24,6 +24,9 @@ type nodeHandle struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	mailbox *controlplane.NodeMailbox
+	// status is the channel registered by the service via registerFn. It is
+	// kept on the handle so unregisterNode can verify it still owns the slot.
+	status chan<- controlplane.StatusChange
 }
 
 // Orchestrator manages all nodes bound to a panel machine. It:
@@ -52,6 +55,7 @@ type Orchestrator struct {
 	// Shared WS client (nil when WS is disabled).
 	ws       *panel.WSClient
 	wsCancel context.CancelFunc
+	wsDone   chan struct{}
 
 	// runCtx is stored from Run() so that onWSEvent can trigger rediscover
 	// for sync.nodes events without blocking the main loop.
@@ -191,6 +195,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	// the node mailbox + status channel to the Service.
 	nodeID := mn.ID
 	registerFn := func(st chan<- controlplane.StatusChange) *controlplane.NodeMailbox {
+		h.status = st
 		o.registerNode(nodeID, st)
 		return mb
 	}
@@ -204,7 +209,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	go func() {
 		defer close(done)
 		defer cancel() // release nodeCtx even when the service exits on its own
-		defer o.unregisterNode(mn.ID)
+		defer o.unregisterNode(nodeID, h)
 		defer func() {
 			// If the service exited on its own (e.g. a transient error),
 			// drop the stale handle so the next rediscover restarts the
@@ -288,6 +293,16 @@ func (o *Orchestrator) stopAll() {
 	o.stopNodesOnly()
 	if o.wsCancel != nil {
 		o.wsCancel()
+	}
+	// Wait for the WS run goroutine to actually exit (bounded) so a config
+	// reload cannot briefly run the old and new machine WS connections at the
+	// same time.
+	if o.wsDone != nil {
+		select {
+		case <-o.wsDone:
+		case <-time.After(3 * time.Second):
+			nlog.Core().Warn("machine: ws client did not exit within 3s")
+		}
 	}
 }
 
@@ -400,7 +415,11 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 		return dirs
 	}
 
-	go ws.Run(wsCtx)
+	o.wsDone = make(chan struct{})
+	go func() {
+		defer close(o.wsDone)
+		ws.Run(wsCtx)
+	}()
 
 	nlog.Core().Info("machine: ws mux started")
 }
@@ -471,10 +490,20 @@ func (o *Orchestrator) registerNode(nodeID int, st chan<- controlplane.StatusCha
 	o.eventsMu.Unlock()
 }
 
-func (o *Orchestrator) unregisterNode(nodeID int) {
+// unregisterNode removes the mailbox/status entries only when they still
+// belong to h. A service that timed out during stopNode and exits later must
+// not delete the slots of a freshly restarted node with the same node_id.
+func (o *Orchestrator) unregisterNode(nodeID int, h *nodeHandle) {
+	if h == nil {
+		return
+	}
 	o.eventsMu.Lock()
-	delete(o.mailboxes, nodeID)
-	delete(o.statuses, nodeID)
+	if o.mailboxes[nodeID] == h.mailbox {
+		delete(o.mailboxes, nodeID)
+	}
+	if o.statuses[nodeID] == h.status {
+		delete(o.statuses, nodeID)
+	}
 	o.eventsMu.Unlock()
 }
 

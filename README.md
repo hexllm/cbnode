@@ -10,7 +10,8 @@ always `singbox`.
 
 ## Features
 
-- **Inbound protocols**: Shadowsocks (incl. SS2022 `2022-blake3-*`), Trojan,
+- **Inbound protocols**: Shadowsocks (incl. SS2022 `2022-blake3-aes-128-gcm` /
+  `2022-blake3-aes-256-gcm`), Trojan,
   AnyTLS, **Snell v6 multi-user**
 - **Snell v6 multi-user**: one port, every panel user gets their own PSK (the user
   UUID) via cbnode's `cb-snell-multi` inbound; modes `default` / `unshaped` /

@@ -2,6 +2,7 @@ package panel
 
 import (
 	"bytes"
+	"context"
 	cryptorand "crypto/rand"
 	"encoding/json"
 	"errors"
@@ -109,6 +110,16 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 	cpu float64, mem, swap, disk [2]uint64,
 	metrics map[string]interface{},
 ) error {
+	return c.ReportWithContext(context.Background(), "", traffic, alive, online, cpu, mem, swap, disk, metrics)
+}
+
+// ReportWithContext is Report bound to ctx. A non-empty reportID is reused as
+// the batch idempotency key so retries of the same traffic batch carry the
+// same report_id; an empty id is generated per call when traffic is present.
+func (c *Client) ReportWithContext(ctx context.Context, reportID string, traffic map[int][2]int64, alive map[int][]string, online map[int]int,
+	cpu float64, mem, swap, disk [2]uint64,
+	metrics map[string]interface{},
+) error {
 	payload := make(map[string]interface{})
 
 	if len(traffic) > 0 {
@@ -125,7 +136,10 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 		}()
 	}
 
-	if len(alive) > 0 {
+	// alive != nil means the tracker explicitly wants this snapshot reported,
+	// including the empty map that clears all devices on the panel. Only a nil
+	// map (unchanged/not initialized) omits the field.
+	if alive != nil {
 		a := aliveMapPool.Get().(map[string][]string)
 		for uid, ips := range alive {
 			a[strconv.Itoa(uid)] = ips
@@ -167,12 +181,14 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 
 	headers := map[string]string(nil)
 	if len(traffic) > 0 {
-		reportID := newReportID(c.nodeID)
+		if reportID == "" {
+			reportID = newReportID(c.nodeID)
+		}
 		payload["report_id"] = reportID
 		headers = map[string]string{"X-Report-Id": reportID}
 	}
 
-	return c.postJSONWithHeaders("/api/v2/server/report", payload, headers)
+	return c.postJSONWithHeadersContext(ctx, "/api/v2/server/report", payload, headers)
 }
 
 // newReportID produces a unique idempotency key for a traffic-bearing report.
@@ -261,6 +277,33 @@ func certConfigLegacyKeysHook(f, t reflect.Type, v interface{}) (interface{}, er
 	return copied, nil
 }
 
+// phpEmptyArrayHook treats PHP's empty-array encoding ([]) as the zero value
+// for object-typed config fields (base_config, cert_config, multiplex, the
+// network/tls settings maps). Without it mapstructure would try to decode a
+// slice into a struct/map and reject the whole config.
+func phpEmptyArrayHook(f, t reflect.Type, v interface{}) (interface{}, error) {
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Slice || rv.Len() != 0 {
+		return v, nil
+	}
+	switch t {
+	case reflect.TypeOf(WSConfig{}), reflect.TypeOf(BaseConfig{}),
+		reflect.TypeOf(CertConfig{}), reflect.TypeOf(MultiplexConfig{}):
+		return reflect.Zero(t).Interface(), nil
+	}
+	if t.Kind() == reflect.Ptr {
+		switch t.Elem() {
+		case reflect.TypeOf(WSConfig{}), reflect.TypeOf(BaseConfig{}),
+			reflect.TypeOf(CertConfig{}), reflect.TypeOf(MultiplexConfig{}):
+			return reflect.Zero(t).Interface(), nil
+		}
+	}
+	if t.Kind() == reflect.Map {
+		return reflect.Zero(t).Interface(), nil
+	}
+	return v, nil
+}
+
 // decodeWeakRaw decodes an interface (from JSON map) into a struct using weak type conversion.
 func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 	config := &mapstructure.DecoderConfig{
@@ -269,6 +312,7 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 		WeaklyTypedInput: true,
 		TagName:          "json",
 		DecodeHook: mapstructure.ComposeDecodeHookFunc(
+			phpEmptyArrayHook,
 			certConfigLegacyKeysHook,
 			func(f, t reflect.Type, v interface{}) (interface{}, error) {
 				// Handle []interface{} -> StringOrArray
@@ -423,6 +467,10 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 }
 
 func (c *Client) postJSONWithHeaders(path string, payload map[string]interface{}, headers map[string]string) error {
+	return c.postJSONWithHeadersContext(context.Background(), path, payload, headers)
+}
+
+func (c *Client) postJSONWithHeadersContext(ctx context.Context, path string, payload map[string]interface{}, headers map[string]string) error {
 	c.injectAuth(payload)
 
 	body, err := json.Marshal(payload)
@@ -430,7 +478,7 @@ func (c *Client) postJSONWithHeaders(path string, payload map[string]interface{}
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	resp, err := c.doRequestWithHeaders("POST", path, body, "", headers)
+	resp, err := c.doRequestWithHeadersContext(ctx, "POST", path, body, "", headers)
 	if err != nil {
 		return fmt.Errorf("post %s: %w", path, err)
 	}
@@ -449,6 +497,10 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 }
 
 func (c *Client) doRequestWithHeaders(method, path string, body []byte, ifNoneMatch string, headers map[string]string) (*http.Response, error) {
+	return c.doRequestWithHeadersContext(context.Background(), method, path, body, ifNoneMatch, headers)
+}
+
+func (c *Client) doRequestWithHeadersContext(ctx context.Context, method, path string, body []byte, ifNoneMatch string, headers map[string]string) (*http.Response, error) {
 	fullURL := c.baseURL + path
 
 	var bodyReader io.Reader
@@ -463,7 +515,7 @@ func (c *Client) doRequestWithHeaders(method, path string, body []byte, ifNoneMa
 		bodyReader = bytes.NewReader(merged)
 	}
 
-	req, err := http.NewRequest(method, fullURL, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
 		return nil, err
 	}

@@ -734,10 +734,13 @@ type ss2022Config struct {
 	size int
 }
 
+// ss2022Methods lists the SS2022 ciphers supported by sing-box v1.14.4
+// multi-user shadowsocks inbounds. 2022-blake3-chacha20-poly1305 is rejected:
+// upstream multi-user service support only covers the AES-GCM variants, so
+// accepting it would build an inbound the kernel cannot serve correctly.
 var ss2022Methods = map[string]ss2022Config{
-	"2022-blake3-aes-128-gcm":       {16},
-	"2022-blake3-aes-256-gcm":       {32},
-	"2022-blake3-chacha20-poly1305": {32},
+	"2022-blake3-aes-128-gcm": {16},
+	"2022-blake3-aes-256-gcm": {32},
 }
 
 func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {

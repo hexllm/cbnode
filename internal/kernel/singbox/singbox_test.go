@@ -268,3 +268,16 @@ func TestConnTrackerSetUserMapReclaimsRemovedUsers(t *testing.T) {
 		t.Fatal("removed user with pending traffic must keep stats")
 	}
 }
+
+// P1-1: a user-less start must be rejected before building the inbound. For
+// SS2022 sing-box would otherwise turn server_key into a single implicit user.
+func TestStartLockedRejectsEmptyUsers(t *testing.T) {
+	s := New(config.KernelConfig{})
+	err := s.Start(&model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8388, Cipher: "2022-blake3-aes-128-gcm", ServerKey: "server-key"}, nil, kernel.TLSCert{})
+	if err == nil {
+		t.Fatal("Start with zero users must fail")
+	}
+	if s.IsRunning() {
+		t.Fatal("kernel must not be running after a rejected empty start")
+	}
+}

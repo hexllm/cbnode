@@ -211,3 +211,18 @@ func TestNodeMailboxDeltaFailedApplyNotifies(t *testing.T) {
 		t.Fatal("expected NeedsReconcile for invalid delta action")
 	}
 }
+
+// P2-7: empty slices in a panel config must clone to nil so REST/WS
+// representations hash identically.
+func TestCloneNodeSpecNormalizesEmptySlices(t *testing.T) {
+	spec := &model.NodeSpec{
+		Routes:           []model.RouteRule{},
+		CustomOutbounds:  []model.OutboundConfig{},
+		CustomRoutes:     []map[string]any{},
+		CustomRouteRules: []model.CustomRouteRule{},
+	}
+	clone := cloneNodeSpec(spec)
+	if clone.Routes != nil || clone.CustomOutbounds != nil || clone.CustomRoutes != nil || clone.CustomRouteRules != nil {
+		t.Fatalf("empty slices must clone as nil, got %+v", clone)
+	}
+}

@@ -157,13 +157,19 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
 			clone.TLSSettings[k] = v
 		}
 	}
-	if spec.Routes != nil {
+	// Keep empty and nil slices equivalent: PHP panels serialize an empty
+	// array as [], and a REST vs WS round-trip must not change the config hash.
+	if len(spec.Routes) > 0 {
 		clone.Routes = append([]model.RouteRule(nil), spec.Routes...)
+	} else {
+		clone.Routes = nil
 	}
-	if spec.CustomOutbounds != nil {
+	if len(spec.CustomOutbounds) > 0 {
 		clone.CustomOutbounds = append([]model.OutboundConfig(nil), spec.CustomOutbounds...)
+	} else {
+		clone.CustomOutbounds = nil
 	}
-	if spec.CustomRoutes != nil {
+	if len(spec.CustomRoutes) > 0 {
 		clone.CustomRoutes = make([]map[string]any, len(spec.CustomRoutes))
 		for i, route := range spec.CustomRoutes {
 			if route == nil {
@@ -175,9 +181,13 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
 			}
 			clone.CustomRoutes[i] = copied
 		}
+	} else {
+		clone.CustomRoutes = nil
 	}
-	if spec.CustomRouteRules != nil {
+	if len(spec.CustomRouteRules) > 0 {
 		clone.CustomRouteRules = append([]model.CustomRouteRule(nil), spec.CustomRouteRules...)
+	} else {
+		clone.CustomRouteRules = nil
 	}
 	if spec.CertConfig != nil {
 		certCopy := *spec.CertConfig

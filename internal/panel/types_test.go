@@ -255,3 +255,61 @@ func TestMachineNodesResponseToleratesEmptyBaseConfig(t *testing.T) {
 		t.Fatalf("object base_config lost: %#v", out.BaseConfig)
 	}
 }
+
+// P2-23: PHP serializes an unset object as []; every object-typed config field
+// must decode as its zero value instead of failing the whole payload.
+func TestNodeConfigToleratesPHPEmptyArrays(t *testing.T) {
+	payload := `{
+		"protocol":"trojan","server_port":443,
+		"base_config":[],"networkSettings":[],"tls_settings":[],
+		"cert_config":[],"multiplex":[]
+	}`
+	var nc NodeConfig
+	if err := json.Unmarshal([]byte(payload), &nc); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if nc.BaseConfig.PushInterval != 0 || nc.BaseConfig.PullInterval != 0 {
+		t.Fatalf("base_config = %+v, want zero", nc.BaseConfig)
+	}
+	if nc.NetworkSettings != nil || nc.TLSSettings != nil {
+		t.Fatalf("settings maps must be nil, got network=%v tls=%v", nc.NetworkSettings, nc.TLSSettings)
+	}
+	if nc.CertConfig != nil {
+		t.Fatalf("cert_config = %+v, want nil", nc.CertConfig)
+	}
+	if nc.Multiplex != nil {
+		t.Fatalf("multiplex = %+v, want nil", nc.Multiplex)
+	}
+
+	// The same payload through the weak decoder used by REST and WS.
+	var raw map[string]interface{}
+	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
+		t.Fatalf("unmarshal raw: %v", err)
+	}
+	var nc2 NodeConfig
+	if err := decodeWeakRaw(raw, &nc2); err != nil {
+		t.Fatalf("decodeWeakRaw: %v", err)
+	}
+	if nc2.NetworkSettings != nil || nc2.TLSSettings != nil || nc2.CertConfig != nil || nc2.Multiplex != nil {
+		t.Fatalf("weak decode must zero empty-array objects: %+v", nc2)
+	}
+}
+
+func TestObjectTypesToleratePHPEmptyArray(t *testing.T) {
+	var ws WSConfig
+	if err := json.Unmarshal([]byte(`[]`), &ws); err != nil || ws.Enabled || ws.WSURL != "" {
+		t.Fatalf("WSConfig [] = %+v, err=%v", ws, err)
+	}
+	var bc BaseConfig
+	if err := json.Unmarshal([]byte(`[]`), &bc); err != nil || bc.PushInterval != 0 || bc.PullInterval != 0 {
+		t.Fatalf("BaseConfig [] = %+v, err=%v", bc, err)
+	}
+	var cc CertConfig
+	if err := json.Unmarshal([]byte(`[]`), &cc); err != nil || cc.CertMode != "" {
+		t.Fatalf("CertConfig [] = %+v, err=%v", cc, err)
+	}
+	var mc MultiplexConfig
+	if err := json.Unmarshal([]byte(`[]`), &mc); err != nil || mc.Enabled || mc.Protocol != "" {
+		t.Fatalf("MultiplexConfig [] = %+v, err=%v", mc, err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/hexllm/cbnode/internal/config"
+	"github.com/hexllm/cbnode/internal/controlplane"
 )
 
 // TestOrchestrator_StopNodesOnlyKeepsWS guards the P1 uninstall/reboot ack
@@ -60,5 +61,63 @@ func TestStopNodeTimeoutDoesNotBlock(t *testing.T) {
 	o.mu.Unlock()
 	if exists {
 		t.Fatal("stopNode must remove the handle even after timeout")
+	}
+}
+
+// P1-5: a stale service goroutine that exits after stopNode timed out must not
+// unregister the mailbox/status of a newly restarted node with the same id.
+func TestUnregisterNodeOnlyRemovesMatchingHandle(t *testing.T) {
+	o := New(&config.Config{Machine: &config.MachineConfig{}})
+	oldHandle := &nodeHandle{
+		mailbox: controlplane.NewNodeMailbox(),
+		status:  make(chan controlplane.StatusChange, 1),
+	}
+	newMailbox := controlplane.NewNodeMailbox()
+	var newStatus chan<- controlplane.StatusChange = make(chan controlplane.StatusChange, 1)
+	o.mailboxes[1] = newMailbox
+	o.statuses[1] = newStatus
+
+	o.unregisterNode(1, oldHandle)
+
+	o.eventsMu.RLock()
+	gotMailbox := o.mailboxes[1]
+	gotStatus := o.statuses[1]
+	o.eventsMu.RUnlock()
+	if gotMailbox != newMailbox {
+		t.Fatal("stale handle unregistered the new node's mailbox")
+	}
+	if gotStatus != newStatus {
+		t.Fatal("stale handle unregistered the new node's status channel")
+	}
+
+	// The current owner may still remove its own registration.
+	current := &nodeHandle{mailbox: newMailbox, status: newStatus}
+	o.unregisterNode(1, current)
+	o.eventsMu.RLock()
+	_, mailboxExists := o.mailboxes[1]
+	_, statusExists := o.statuses[1]
+	o.eventsMu.RUnlock()
+	if mailboxExists || statusExists {
+		t.Fatal("current handle must unregister its own slots")
+	}
+}
+
+// P1-6: stopAll must wait for the WS Run goroutine to exit so a reload cannot
+// overlap the old and new WS connections.
+func TestOrchestrator_StopAllWaitsForWSExit(t *testing.T) {
+	done := make(chan struct{})
+	o := New(&config.Config{Machine: &config.MachineConfig{}})
+	o.wsDone = done
+	o.wsCancel = func() {
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			close(done)
+		}()
+	}
+
+	start := time.Now()
+	o.stopAll()
+	if elapsed := time.Since(start); elapsed < 20*time.Millisecond {
+		t.Fatalf("stopAll returned in %s, before the WS goroutine exited", elapsed)
 	}
 }

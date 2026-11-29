@@ -1,8 +1,12 @@
 package main
 
 import (
+	"os"
 	"runtime/debug"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/hexllm/cbnode/internal/config"
 )
@@ -88,4 +92,71 @@ func TestApplyRuntimeConfigEnvPrecedence(t *testing.T) {
 			t.Fatalf("GOMEMLIMIT config not applied: got %d, want %d", got, 64<<20)
 		}
 	})
+}
+
+// P1-3: a signal received while waiting for the old agent to exit during a
+// reload marks stopping and prevents a restart; a second signal force-exits.
+func TestWaitAgentShutdownGracefulThenForce(t *testing.T) {
+	done := make(chan struct{})
+	stopCh := make(chan os.Signal, 2)
+	codes := make(chan int, 1)
+	var stopping atomic.Bool
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		waitAgentShutdown(done, stopCh, &stopping, func(code int) { codes <- code }, time.Second, 1)
+	}()
+
+	stopCh <- syscall.SIGTERM
+	deadline := time.Now().Add(time.Second)
+	for !stopping.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !stopping.Load() {
+		t.Fatal("a signal during reload must mark the service as stopping")
+	}
+	close(done)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("waitAgentShutdown did not return after the agent exited")
+	}
+	select {
+	case code := <-codes:
+		t.Fatalf("unexpected forced exit code %d after a graceful signal", code)
+	default:
+	}
+}
+
+func TestWaitAgentShutdownForcesOnSecondSignal(t *testing.T) {
+	done := make(chan struct{})
+	stopCh := make(chan os.Signal, 1)
+	codes := make(chan int, 1)
+	go waitAgentShutdown(done, stopCh, nil, func(code int) { codes <- code }, time.Second, 0)
+
+	stopCh <- syscall.SIGINT
+	select {
+	case code := <-codes:
+		if code != 1 {
+			t.Fatalf("second signal exit code = %d, want 1", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second signal did not force exit")
+	}
+}
+
+func TestWaitAgentShutdownTimeout(t *testing.T) {
+	done := make(chan struct{})
+	stopCh := make(chan os.Signal, 1)
+	codes := make(chan int, 1)
+	go waitAgentShutdown(done, stopCh, nil, func(code int) { codes <- code }, 20*time.Millisecond, 1)
+
+	select {
+	case code := <-codes:
+		if code != 2 {
+			t.Fatalf("timeout exit code = %d, want 2", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown timeout did not force exit")
+	}
 }

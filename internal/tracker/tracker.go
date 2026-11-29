@@ -1,8 +1,10 @@
 package tracker
 
 import (
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -51,6 +53,11 @@ type Tracker struct {
 	// Protected by mu — written by Process, drained by FlushTraffic.
 	pendingTraffic map[int][2]int64
 
+	// pendingReportID is the idempotency key bound to the current traffic
+	// batch. It is generated on the first non-empty flush and only cleared
+	// after a successful report, so retries after RestoreTraffic reuse it.
+	pendingReportID string
+
 	// live holds the current snapshot, swapped atomically.
 	// Readers load this pointer without any lock.
 	live atomic.Pointer[snapshot]
@@ -59,6 +66,10 @@ type Tracker struct {
 	// by consumer so independent consumers (REST report, WS device batch)
 	// never steal each other's updates. Protected by mu.
 	lastAliveIPsHash map[string]string
+	// aliveIPsSeen distinguishes "consumer never initialized" (skip the
+	// initial empty snapshot) from "last report was non-empty and devices
+	// just went offline" (must send an explicit empty map to clear them).
+	aliveIPsSeen map[string]bool
 }
 
 // Alive-IP report consumers with independent dedup state.
@@ -77,6 +88,7 @@ func New() *Tracker {
 		lastSeen:         make(map[int][2]int64),
 		pendingTraffic:   make(map[int][2]int64),
 		lastAliveIPsHash: make(map[string]string),
+		aliveIPsSeen:     make(map[string]bool),
 	}
 	// Publish initial empty snapshot.
 	t.live.Store(&snapshot{
@@ -169,14 +181,67 @@ func (t *Tracker) Process(
 	})
 }
 
+// ReportBatch is one flushed traffic batch plus its idempotency key. ReportID
+// is empty when there was no traffic to report.
+type ReportBatch struct {
+	Traffic  map[int][2]int64
+	ReportID string
+}
+
 // FlushTraffic returns accumulated per-user traffic and resets the pending buffer.
-// Lock-free: reads from live snapshot, then acquires mu only to drain.
+// It also binds a stable report_id (see FlushTrafficBatch/PendingReportID).
 func (t *Tracker) FlushTraffic() map[int][2]int64 {
+	return t.flushTraffic(true).Traffic
+}
+
+// FlushTrafficBatch drains pending traffic and binds it to a stable report_id.
+// A retry after a failed Report (RestoreTraffic) keeps the same id until
+// CompleteTrafficReport is called for the successful attempt.
+func (t *Tracker) FlushTrafficBatch() ReportBatch {
+	return t.flushTraffic(true)
+}
+
+func (t *Tracker) flushTraffic(withReportID bool) ReportBatch {
 	t.mu.Lock()
 	data := t.pendingTraffic
 	t.pendingTraffic = make(map[int][2]int64, len(data))
+	reportID := ""
+	if withReportID && len(data) > 0 {
+		if t.pendingReportID == "" {
+			t.pendingReportID = newTrafficReportID()
+		}
+		reportID = t.pendingReportID
+	}
 	t.mu.Unlock()
-	return data
+	return ReportBatch{Traffic: data, ReportID: reportID}
+}
+
+// CompleteTrafficReport clears the idempotency key after a successful report.
+func (t *Tracker) CompleteTrafficReport(reportID string) {
+	t.mu.Lock()
+	if t.pendingReportID == reportID {
+		t.pendingReportID = ""
+	}
+	t.mu.Unlock()
+}
+
+// PendingReportID returns the idempotency key bound to the pending batch.
+func (t *Tracker) PendingReportID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.pendingReportID
+}
+
+// newTrafficReportID produces a unique batch key. crypto/rand keeps concurrent
+// nodes/processes distinct; the timestamp keeps ids sortable for debugging.
+func newTrafficReportID() string {
+	var suffix [8]byte
+	if _, err := cryptorand.Read(suffix[:]); err != nil {
+		for i := range suffix {
+			suffix[i] = 0
+		}
+	}
+	return fmt.Sprintf("%d-%x", time.Now().UnixNano(), suffix)
 }
 
 // RestoreTraffic adds traffic back (used when push to panel fails).
@@ -211,12 +276,19 @@ func (t *Tracker) FlushAliveIPsFor(consumer string) map[int][]string {
 	// Calculate hash of current aliveIPs
 	currentHash := calcAliveIPsHash(s.aliveIPs)
 
-	// If no changes for this consumer, return nil to avoid duplicate reporting
-	if currentHash == t.lastAliveIPsHash[consumer] {
+	// If no changes for this consumer, return nil to avoid duplicate reporting.
+	// A consumer that has never reported skips the initial empty snapshot, but
+	// a previously non-empty consumer must receive an explicit empty map when
+	// every device goes offline (so the panel can clear its state).
+	if t.aliveIPsSeen[consumer] && currentHash == t.lastAliveIPsHash[consumer] {
+		return nil
+	}
+	if !t.aliveIPsSeen[consumer] && len(s.aliveIPs) == 0 {
 		return nil
 	}
 
 	t.lastAliveIPsHash[consumer] = currentHash
+	t.aliveIPsSeen[consumer] = true
 
 	out := make(map[int][]string, len(s.aliveIPs))
 	for uid, ips := range s.aliveIPs {
@@ -286,6 +358,7 @@ func (t *Tracker) RestoreAliveIPs(consumer string, data map[int][]string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.lastAliveIPsHash[consumer] = aliveIPsHashDirty
+	t.aliveIPsSeen[consumer] = true
 }
 
 // ResetAliveIPsConsumer clears a consumer's dedup hash so the next flush
@@ -293,7 +366,10 @@ func (t *Tracker) RestoreAliveIPs(consumer string, data map[int][]string) {
 // failed WS send or a reconnect, when the previous frame may have been lost.
 func (t *Tracker) ResetAliveIPsConsumer(consumer string) {
 	t.mu.Lock()
-	delete(t.lastAliveIPsHash, consumer)
+	// Keep the consumer marked as initialized and force a mismatch so the
+	// next flush retransmits the current snapshot, including an empty one.
+	t.lastAliveIPsHash[consumer] = aliveIPsHashDirty
+	t.aliveIPsSeen[consumer] = true
 	t.mu.Unlock()
 }
 

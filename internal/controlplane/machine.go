@@ -128,7 +128,14 @@ func (p *MachinePanelControlPlane) Discover(
 }
 
 func (p *MachinePanelControlPlane) Report(payload ReportPayload) error {
-	return p.client.Report(
+	return p.ReportWithContext(context.Background(), payload)
+}
+
+// ReportWithContext sends a report bounded by ctx so shutdown can guarantee a
+// short, deterministic final flush instead of waiting for the HTTP timeout.
+func (p *MachinePanelControlPlane) ReportWithContext(ctx context.Context, payload ReportPayload) error {
+	return p.client.ReportWithContext(
+		ctx, payload.ReportID,
 		payload.Traffic, payload.Alive, payload.Online,
 		payload.CPU, payload.Mem, payload.Swap, payload.Disk,
 		payload.Metrics,

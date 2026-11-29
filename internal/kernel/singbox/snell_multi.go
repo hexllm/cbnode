@@ -123,7 +123,7 @@ func NewSnellMultiInbound(ctx context.Context, router adapter.Router, logger log
 		// UUID always qualifies. Skip (not fail) invalid users.
 		if len(user.PSK) < 12 || len(user.PSK) > 255 {
 			nlog.Core().Warn("snell multi: skipping user with invalid PSK length (want 12..255 bytes)",
-				"user", user.Name, "psk_len", len(user.PSK))
+				"user", redactSnellUserID(user.Name), "psk_len", len(user.PSK))
 			continue
 		}
 		service, err := snellv6.NewService(snellv6.ServerOptions{
@@ -132,7 +132,7 @@ func NewSnellMultiInbound(ctx context.Context, router adapter.Router, logger log
 			Handler: &snellMultiUserHandler{inbound: h, user: user.Name},
 		})
 		if err != nil {
-			return nil, E.Cause(err, "initialize snell user ", user.Name)
+			return nil, E.Cause(err, "initialize snell user ", redactSnellUserID(user.Name))
 		}
 		h.users = append(h.users, snellMultiUser{name: user.Name, service: service})
 	}

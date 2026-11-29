@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
@@ -281,5 +283,91 @@ func TestGetUsers_WeakNumericStrings(t *testing.T) {
 	}
 	if users[0].ID != 7 || users[0].SpeedLimit != 12 || users[0].DeviceLimit != 3 {
 		t.Fatalf("weak decode failed: %#v", users[0])
+	}
+}
+
+// P1-9: the caller-provided report_id must be used verbatim so retries of the
+// same traffic batch are idempotent on the panel.
+func TestReportWithContextReusesProvidedReportID(t *testing.T) {
+	var headers []string
+	var bodyIDs []string
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		headers = append(headers, r.Header.Get("X-Report-Id"))
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode report body: %v", err)
+		}
+		id, _ := body["report_id"].(string)
+		bodyIDs = append(bodyIDs, id)
+		w.WriteHeader(http.StatusOK)
+	})
+	defer ts.Close()
+
+	traffic := map[int][2]int64{1: {10, 20}}
+	for i := 0; i < 2; i++ {
+		if err := client.ReportWithContext(context.Background(), "batch-id-1", traffic, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+			t.Fatalf("ReportWithContext: %v", err)
+		}
+	}
+	if len(headers) != 2 || headers[0] != "batch-id-1" || headers[1] != "batch-id-1" {
+		t.Fatalf("provided report_id not reused: headers=%v", headers)
+	}
+	if bodyIDs[0] != "batch-id-1" || bodyIDs[1] != "batch-id-1" {
+		t.Fatalf("body report_id mismatch: %v", bodyIDs)
+	}
+}
+
+// P1-6: ReportWithContext must honor caller cancellation instead of waiting
+// for the client's 30s HTTP timeout.
+func TestReportWithContextHonorsCancel(t *testing.T) {
+	block := make(chan struct{})
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		<-block
+	})
+	defer ts.Close()
+	defer close(block)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := client.ReportWithContext(ctx, "", map[int][2]int64{1: {1, 1}}, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil)
+	if err == nil {
+		t.Fatal("expected context cancellation error")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("ReportWithContext ignored cancellation for %s", elapsed)
+	}
+}
+
+// P2-9: a non-nil empty alive map must be serialized as {} (clear signal),
+// while a nil map omits the field entirely.
+func TestReportAliveEmptyVsNil(t *testing.T) {
+	var bodies []map[string]json.RawMessage
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode report body: %v", err)
+		}
+		bodies = append(bodies, body)
+		w.WriteHeader(http.StatusOK)
+	})
+	defer ts.Close()
+
+	if err := client.Report(nil, map[int][]string{}, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+		t.Fatalf("Report with empty alive: %v", err)
+	}
+	raw, ok := bodies[0]["alive"]
+	if !ok {
+		t.Fatal("non-nil empty alive map must be present in the payload")
+	}
+	if string(raw) != "{}" {
+		t.Fatalf("alive = %s, want {}", raw)
+	}
+
+	if err := client.Report(nil, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+		t.Fatalf("Report with nil alive: %v", err)
+	}
+	if _, ok := bodies[1]["alive"]; ok {
+		t.Fatal("nil alive map must omit the alive field")
 	}
 }

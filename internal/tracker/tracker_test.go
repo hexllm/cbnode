@@ -406,3 +406,80 @@ func TestResetAliveIPsConsumer(t *testing.T) {
 		t.Fatalf("unexpected retransmitted snapshot: %+v", resent)
 	}
 }
+
+// P1-9: a traffic batch keeps the same report_id across a failed attempt and
+// the retry, and only clears it after a successful report.
+func TestFlushTrafficBatchReusesReportIDAfterRestore(t *testing.T) {
+	tr := New()
+	tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+
+	first := tr.FlushTrafficBatch()
+	if first.ReportID == "" {
+		t.Fatal("non-empty traffic batch must get a report_id")
+	}
+	if len(first.Traffic) == 0 {
+		t.Fatal("expected traffic in first batch")
+	}
+
+	// Simulate a failed report: restore and flush again.
+	tr.RestoreTraffic(first.Traffic)
+	second := tr.FlushTrafficBatch()
+	if second.ReportID != first.ReportID {
+		t.Fatalf("retry report_id = %q, want the original %q", second.ReportID, first.ReportID)
+	}
+	if second.Traffic[1] != first.Traffic[1] {
+		t.Fatalf("retry traffic = %v, want %v", second.Traffic, first.Traffic)
+	}
+
+	// Success clears the key; a new batch gets a fresh id.
+	tr.CompleteTrafficReport(second.ReportID)
+	if got := tr.PendingReportID(); got != "" {
+		t.Fatalf("pending report_id after success = %q, want empty", got)
+	}
+	tr.Process(map[int][2]int64{1: {15, 25}}, nil, 1)
+	third := tr.FlushTrafficBatch()
+	if third.ReportID == "" || third.ReportID == first.ReportID {
+		t.Fatalf("new batch report_id = %q, want a fresh non-empty id", third.ReportID)
+	}
+}
+
+// An empty flush must not mint a report_id.
+func TestFlushTrafficBatchEmptyHasNoReportID(t *testing.T) {
+	tr := New()
+	batch := tr.FlushTrafficBatch()
+	if batch.ReportID != "" {
+		t.Fatalf("empty batch report_id = %q, want empty", batch.ReportID)
+	}
+}
+
+// P2-9: once devices have been reported, all-offline must flush an explicit
+// empty (non-nil) map so the panel can clear them; a never-initialized
+// consumer skips the initial empty snapshot.
+func TestFlushAliveIPsClearsWhenAllDevicesGoOffline(t *testing.T) {
+	tr := New()
+	if initial := tr.FlushAliveIPs(); initial != nil {
+		t.Fatalf("uninitialized consumer must not emit an empty snapshot, got %v", initial)
+	}
+
+	tr.Process(map[int][2]int64{1: {10, 20}}, map[int]map[string]bool{
+		1: {"1.1.1.1": true},
+	}, 1)
+	if first := tr.FlushAliveIPs(); len(first) != 1 {
+		t.Fatalf("first flush = %v, want one online user", first)
+	}
+
+	// All devices offline.
+	tr.Process(map[int][2]int64{}, map[int]map[string]bool{}, 0)
+	cleared := tr.FlushAliveIPs()
+	if cleared == nil {
+		t.Fatal("all-offline must emit a non-nil empty map to clear panel state")
+	}
+	if len(cleared) != 0 {
+		t.Fatalf("all-offline flush = %v, want empty map", cleared)
+	}
+
+	// Repeating the empty snapshot is deduplicated.
+	if again := tr.FlushAliveIPs(); again != nil {
+		t.Fatalf("unchanged empty snapshot must be deduplicated, got %v", again)
+	}
+}

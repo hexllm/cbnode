@@ -197,7 +197,7 @@ func (t *ConnTracker) RoutedConnection(
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
-					"user", uuid, "ip", sourceIP, "limit", limit)
+					"user_id", uid, "ip", sourceIP, "limit", limit)
 				conn.Close()
 				return conn
 			}
@@ -242,7 +242,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
-					"user", uuid, "ip", sourceIP, "limit", limit)
+					"user_id", uid, "ip", sourceIP, "limit", limit)
 				conn.Close()
 				return conn
 			}
