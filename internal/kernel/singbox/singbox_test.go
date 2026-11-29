@@ -3,8 +3,10 @@ package singbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,6 +164,45 @@ func TestConnTrackerRoutedConnectionRejectsWhenDeviceLimitExceeded(t *testing.T)
 	}
 }
 
+// P2-11: the device gate and connection increment happen under one us.mu
+// critical section, so a burst of concurrent connections cannot exceed limit.
+func TestConnTrackerDeviceGateIsAtomic(t *testing.T) {
+	tracker := NewConnTracker()
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetDeviceLimitFunc(func(uuid string) (int, bool) {
+		if uuid == "uuid-1" {
+			return 2, true
+		}
+		return 0, false
+	})
+
+	const attempts = 32
+	accepted := make(chan net.Conn, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			base := &testConn{}
+			source := fmt.Sprintf("10.0.0.%d", i)
+			wrapped := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", source), nil, nil)
+			if wrapped != net.Conn(base) {
+				accepted <- wrapped
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(accepted)
+	count := 0
+	for conn := range accepted {
+		count++
+		_ = conn.Close()
+	}
+	if count != 2 {
+		t.Fatalf("accepted %d concurrent connections, want exactly the device limit 2", count)
+	}
+}
+
 func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
 	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
@@ -258,14 +299,34 @@ func TestConnTrackerSetUserMapReclaimsRemovedUsers(t *testing.T) {
 		t.Fatal("removed user stats must be reclaimed after the last connection drains")
 	}
 
-	// Pending traffic for a removed user must not be dropped before reporting.
+	// P2-10: traffic counters alone must not pin a removed, idle user in the
+	// map forever; only an active connection keeps the entry alive.
 	tracker.usersMu.Lock()
 	tracker.users[3] = &userStats{ips: make(map[string]int)}
 	tracker.users[3].upload.Store(42)
 	tracker.usersMu.Unlock()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
-	if _, ok := tracker.users[3]; !ok {
-		t.Fatal("removed user with pending traffic must keep stats")
+	if _, ok := tracker.users[3]; ok {
+		t.Fatal("removed idle user must be reclaimed even with non-zero traffic counters")
+	}
+}
+
+// P2-12: an oversized packet must be clamped to the limiter burst instead of
+// producing an InfDuration reservation that blocks forever.
+func TestWaitRateClampsOversizedToBurst(t *testing.T) {
+	lim := rate.NewLimiter(rate.Limit(1), 1)
+	if !lim.AllowN(time.Now(), 1) {
+		t.Fatal("test setup: first token should be available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := waitRate(ctx, lim, 1<<20)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waitRate error = %v, want context deadline exceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("waitRate blocked for %s on an oversized n", elapsed)
 	}
 }
 

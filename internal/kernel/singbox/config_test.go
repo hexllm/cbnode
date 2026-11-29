@@ -36,12 +36,18 @@ func testRouteRules(r []panel.RouteRule) []model.RouteRule {
 // The SSRF block list must cover the unspecified address and broadcast/
 // reserved ranges (0.0.0.0, 240/4, 255.255.255.255, ::, IPv4-mapped IPv6).
 func TestSSRFPrivateCIDRsCoverUnspecified(t *testing.T) {
-	for _, want := range []string{"0.0.0.0/8", "240.0.0.0/4", "255.255.255.255/32"} {
+	for _, want := range []string{
+		"0.0.0.0/8", "240.0.0.0/4", "255.255.255.255/32",
+		"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4",
+	} {
 		if !slices.Contains(ssrfPrivateIPv4CIDRs, want) {
 			t.Errorf("ssrfPrivateIPv4CIDRs missing %q", want)
 		}
 	}
-	for _, want := range []string{"::/128", "::ffff:0:0/96"} {
+	for _, want := range []string{
+		"::/128", "::ffff:0:0/96",
+		"64:ff9b::/96", "2002::/16", "fec0::/10", "ff00::/8",
+	} {
 		if !slices.Contains(ssrfPrivateIPv6CIDRs, want) {
 			t.Errorf("ssrfPrivateIPv6CIDRs missing %q", want)
 		}
@@ -1218,5 +1224,45 @@ func TestBuildInbound_RemovedProtocols(t *testing.T) {
 		if inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{}); inbound != nil {
 			t.Errorf("%s is no longer supported, want nil inbound, got %v", proto, inbound)
 		}
+	}
+}
+
+// P2-6: action.type comparisons must be case/whitespace insensitive so
+// "Route"/"Direct" do not silently compile to block.
+func TestSingboxOutboundForActionCaseInsensitive(t *testing.T) {
+	cases := []struct {
+		action model.RouteAction
+		want   string
+	}{
+		{model.RouteAction{Type: "Route", Target: "proxy"}, "proxy"},
+		{model.RouteAction{Type: " Route ", Target: " proxy "}, "proxy"},
+		{model.RouteAction{Type: "Direct"}, "direct"},
+		{model.RouteAction{Type: "route"}, "block"},
+		{model.RouteAction{Type: "unknown"}, "block"},
+	}
+	for _, tc := range cases {
+		if got := singboxOutboundForAction(tc.action); got != tc.want {
+			t.Errorf("singboxOutboundForAction(%+v) = %q, want %q", tc.action, got, tc.want)
+		}
+	}
+}
+
+// P2-6: structured match.networks is normalised to lowercase in the compiled
+// sing-box rule.
+func TestBuildRoutes_CustomRuleNetworksLowercased(t *testing.T) {
+	rules := buildRoutes(nil, []model.CustomRouteRule{{
+		Match:  model.RouteMatch{Networks: []string{"TCP", " udp "}},
+		Action: model.RouteAction{Type: "direct"},
+	}}, nil)
+	compiled, ok := rules["rules"].([]M)
+	if !ok || len(compiled) < 1 {
+		t.Fatalf("compiled rules = %#v, want at least one rule", rules["rules"])
+	}
+	networks, ok := compiled[0]["network"].([]string)
+	if !ok {
+		t.Fatalf("network = %#v, want []string", compiled[0]["network"])
+	}
+	if len(networks) != 2 || networks[0] != "tcp" || networks[1] != "udp" {
+		t.Fatalf("network = %v, want [tcp udp]", networks)
 	}
 }

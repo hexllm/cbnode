@@ -52,7 +52,9 @@ type Orchestrator struct {
 	mailboxes map[int]*controlplane.NodeMailbox
 	statuses  map[int]chan<- controlplane.StatusChange
 
-	// Shared WS client (nil when WS is disabled).
+	// Shared WS client (nil when WS is disabled). Guarded by wsMu because the
+	// WS connection may be established after nodes have already started.
+	wsMu     sync.RWMutex
 	ws       *panel.WSClient
 	wsCancel context.CancelFunc
 	wsDone   chan struct{}
@@ -148,7 +150,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		case <-discoveryTicker.C:
 			// A transient handshake failure at startup must not pin the
 			// machine to REST-only forever: retry WS setup periodically.
-			if o.ws == nil {
+			if o.getWS() == nil {
 				o.tryStartWS(ctx)
 			}
 			o.rediscover(ctx)
@@ -183,12 +185,12 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 
 	perNodeClient := o.client.ForNode(mn.ID)
 
-	var push controlplane.PushClient
-	if o.ws != nil {
-		push = &machineNodePush{
-			nodeID: mn.ID,
-			ws:     o.ws,
-		}
+	// Always attach a push adapter, even when WS is not connected yet. The
+	// adapter resolves the shared client dynamically so nodes started before
+	// tryStartWS succeeds begin receiving WS events as soon as it connects.
+	push := &machineNodePush{
+		nodeID: mn.ID,
+		getWS:  o.getWS,
 	}
 
 	// The registerFn is called by MachinePanelControlPlane.Initial() to expose
@@ -360,6 +362,20 @@ func (o *Orchestrator) reportMachineStatus() {
 
 // ─── WS mux ─────────────────────────────────────────────────────────────
 
+// getWS returns the current shared WS client under the orchestrator lock.
+func (o *Orchestrator) getWS() *panel.WSClient {
+	o.wsMu.RLock()
+	defer o.wsMu.RUnlock()
+	return o.ws
+}
+
+// setWS publishes a new shared WS client to already-running node adapters.
+func (o *Orchestrator) setWS(ws *panel.WSClient) {
+	o.wsMu.Lock()
+	o.ws = ws
+	o.wsMu.Unlock()
+}
+
 func (o *Orchestrator) tryStartWS(ctx context.Context) {
 	hs, err := o.client.Handshake()
 	if err != nil {
@@ -388,7 +404,7 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 		o.onWSStatus,
 		nil, // per-node status is sent via machineNodePush
 	)
-	o.ws = ws
+	o.setWS(ws)
 
 	wsCtx, wsCancel := context.WithCancel(ctx)
 	o.wsCancel = wsCancel
@@ -526,7 +542,17 @@ func (o *Orchestrator) applyIntervals(bc panel.MachineBaseConfig) {
 // connectivity status and send capabilities.
 type machineNodePush struct {
 	nodeID int
-	ws     *panel.WSClient
+	// getWS resolves the shared WS client on every call so a node that was
+	// started before the WS connection came up starts reporting immediately
+	// once tryStartWS succeeds.
+	getWS func() *panel.WSClient
+}
+
+func (p *machineNodePush) client() *panel.WSClient {
+	if p.getWS == nil {
+		return nil
+	}
+	return p.getWS()
 }
 
 func (p *machineNodePush) Run(ctx context.Context) {
@@ -535,11 +561,13 @@ func (p *machineNodePush) Run(ctx context.Context) {
 }
 
 func (p *machineNodePush) IsConnected() bool {
-	return p.ws != nil && p.ws.IsConnected()
+	ws := p.client()
+	return ws != nil && ws.IsConnected()
 }
 
 func (p *machineNodePush) SendDeviceReport(devices map[int][]string) bool {
-	if p.ws == nil {
+	ws := p.client()
+	if ws == nil {
 		return false
 	}
 	payload := map[string]interface{}{
@@ -555,5 +583,5 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) bool {
 	if err != nil {
 		return false
 	}
-	return p.ws.SendRaw(panel.WSEventReportDevices, data)
+	return ws.SendRaw(panel.WSEventReportDevices, data)
 }

@@ -159,12 +159,14 @@ func (s *Service) Run(ctx context.Context) error {
 		return fmt.Errorf("cert manager: %w", err)
 	}
 	defer s.cert.Stop()
+	// Register kernel cleanup before initial setup: a failed initial start may
+	// already have created a RemoteListManager that must not outlive Run.
+	defer s.kernel.Stop()
 
 	// Handshake: get WS config + initial data in one call
 	if err := s.initialSetup(ctx); err != nil {
 		return fmt.Errorf("initial setup: %w", err)
 	}
-	defer s.kernel.Stop()
 
 	// Set up tickers. Local/bootstrapped intervals are clamped so a zero or
 	// negative value can never panic time.NewTicker.
@@ -175,16 +177,10 @@ func (s *Service) Run(ctx context.Context) error {
 	pullTicker := time.NewTicker(pullInterval)
 	deviceReportTicker := time.NewTicker(tickerInterval(s.cfg.Node.DeviceReportInterval, 1))
 
-	// WS discovery: when in REST-only mode, periodically re-handshake to check
-	// if WS has been enabled. When WS is disconnected for too long, re-check
-	// if it's still available.
-	wsDiscoveryTicker := time.NewTicker(tickerInterval(s.cfg.WS.DiscoveryInterval, 1))
-
 	defer trackTicker.Stop()
 	defer reportTicker.Stop()
 	defer pullTicker.Stop()
 	defer deviceReportTicker.Stop()
-	defer wsDiscoveryTicker.Stop()
 
 	s.startWSClient(ctx)
 
@@ -225,9 +221,6 @@ func (s *Service) Run(ctx context.Context) error {
 		case result := <-s.pullResults:
 			s.applyPullResult(ctx, result)
 
-		case <-wsDiscoveryTicker.C:
-			s.wsDiscovery(ctx)
-
 		case status := <-s.wsStatusCh:
 			s.handleWSStatus(ctx, status)
 
@@ -252,11 +245,16 @@ func resolveReportInterval(local, bootstrap, base int) int {
 	return 60
 }
 
-// tickerInterval converts seconds to a Duration and clamps it to minimum so
-// time.NewTicker never panics on a zero or negative configured interval.
+// tickerInterval converts seconds to a Duration and clamps it to [minimum,
+// maxTickerSeconds] so time.NewTicker never panics on a non-positive interval
+// and multiplication can never overflow time.Duration.
 func tickerInterval(seconds, minimum int) time.Duration {
+	const maxTickerSeconds = 86400 // 24h
 	if seconds < minimum {
 		seconds = minimum
+	}
+	if seconds > maxTickerSeconds {
+		seconds = maxTickerSeconds
 	}
 	return time.Duration(seconds) * time.Second
 }
@@ -290,7 +288,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		}
 		return fmt.Errorf("initial config is nil")
 	}
-	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config, s.cert.TLSCert()); err != nil {
+	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config, s.cert.TLSCert(), bootstrap.Users); err != nil {
 		return err
 	}
 
@@ -345,15 +343,6 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 	// Certificate configuration from panel (panel-first: takes precedence over local config)
 	if nc.CertConfig != nil {
 		return s.applyNodeCert(ctx, nc.CertConfig)
-	}
-
-	// Legacy fields (deprecated: prefer cert_config)
-	if nc.AutoTLS != s.cfg.Cert.AutoTLS {
-		nlog.Core().Info("cert: auto_tls policy changed (deprecated field)", "new", nc.AutoTLS)
-		s.cfg.Cert.AutoTLS = nc.AutoTLS
-	}
-	if nc.Domain != "" && nc.Domain != s.cfg.Cert.Domain {
-		s.cfg.Cert.Domain = nc.Domain
 	}
 
 	return false, nil
@@ -497,62 +486,6 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 	}
 }
 
-// wsDiscovery periodically checks push availability:
-//
-//  1. REST-only mode (wsClient == nil): Re-handshake to check if the control
-//     plane now has push enabled. If so, create and start a push client. This
-//     handles the case where push was not enabled at startup but enabled later.
-//
-//  2. Push disconnected for >10 min: Re-handshake to check if push is now
-//     disabled. If so, stop the push client and switch to REST-only.
-func (s *Service) wsDiscovery(ctx context.Context) {
-	if !s.source.SupportsDiscovery() {
-		return
-	}
-
-	needsCheck := false
-	if s.wsClient == nil {
-		needsCheck = true
-		nlog.Core().Debug("push discovery: no push client, checking if control plane enabled push")
-	} else if !s.wsDisconnectAt.IsZero() && time.Since(s.wsDisconnectAt) > 10*time.Minute {
-		needsCheck = true
-		nlog.Core().Debug("push discovery: push disconnected for >10min, re-checking")
-	}
-	if !needsCheck {
-		return
-	}
-
-	pushClient, err := s.source.Discover(ctx, s.wsMetrics, s.wsEvents, s.wsStatusCh)
-	if err != nil {
-		nlog.Core().Debug("push discovery failed", "error", err)
-		return
-	}
-	if s.source.SupportsPolling() {
-		s.pullViaAPIAsync(ctx)
-	}
-
-	if pushClient != nil {
-		if s.wsClient == nil {
-			nlog.Core().Info("push discovery: control plane enabled push, creating client")
-			s.metricsMu.Lock()
-			s.wsClient = pushClient
-			s.wsDisconnectAt = time.Time{}
-			s.metricsMu.Unlock()
-			s.startWSClient(ctx)
-		}
-	} else if s.wsClient != nil {
-		nlog.Core().Info("push discovery: control plane disabled push, switching to polling")
-		if s.wsCancel != nil {
-			s.wsCancel()
-		}
-		s.metricsMu.Lock()
-		s.wsClient = nil
-		s.wsDisconnectAt = time.Time{}
-		s.metricsMu.Unlock()
-		s.wsCancel = nil
-	}
-}
-
 // handleWSEvent processes data events received via WebSocket
 func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	switch event.Type {
@@ -564,7 +497,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if newConfigHash == s.lastConfigHash {
 			return
 		}
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, s.cert.TLSCert()); err != nil {
+		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, s.cert.TLSCert(), s.snapshotUsers()); err != nil {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
@@ -649,7 +582,8 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		if certChanged {
 			s.cert.MarkRenewed()
 		}
-		s.wsResyncPending.Store(false)
+		// Keep wsResyncPending set: this pull did not run, so a later
+		// successful pull must still be able to clear the pending resync.
 		return
 	}
 	if s.pullBackoff.shouldSkip() {
@@ -658,7 +592,8 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		if certChanged {
 			s.cert.MarkRenewed()
 		}
-		s.wsResyncPending.Store(false)
+		// Keep wsResyncPending set for the same reason: no snapshot was
+		// actually fetched, so the resync is still outstanding.
 		return
 	}
 
@@ -675,7 +610,9 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 			if certChanged {
 				s.cert.MarkRenewed()
 			}
-			s.wsResyncPending.Store(false)
+			// Do not clear wsResyncPending here: the pull failed, so the
+			// stale-WS reconciliation is still outstanding. A later
+			// successful pull clears it in applyPullResult.
 			return
 		}
 		s.pullBackoff.onSuccess()
@@ -714,11 +651,14 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		result.config = nil
 	}
 	configChanged := false
-	s.metricsMu.Lock()
+	s.metricsMu.RLock()
 	prevConfig := s.lastConfig
-	s.metricsMu.Unlock()
+	prevUsers := append([]model.UserSpec(nil), s.lastUsers...)
+	s.metricsMu.RUnlock()
 	prevConfigHash := s.lastConfigHash
+	prevUserHash := s.lastUserHash
 	prevConfigVer := s.configVersion
+	prevNodeLog := s.nodeLog
 
 	if result.certChanged {
 		nlog.Core().Info("certificate renewed, kernel restart needed")
@@ -726,7 +666,11 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if result.config != nil {
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
+		effectiveUsers := result.users
+		if effectiveUsers == nil {
+			effectiveUsers = s.snapshotUsers()
+		}
+		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert(), effectiveUsers); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			result.config = nil
 		} else if _, err := s.applyRemoteOverrides(ctx, result.config); err != nil {
@@ -760,7 +704,9 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	if configChanged {
 		if !s.applyChanges(ctx, true) {
 			// Roll back so the next pull of the same config is not skipped
-			// by the hash check and can retry the apply.
+			// by the hash check and can retry the apply. Users and the node
+			// logger may already have been mutated for this attempt, so
+			// restore them alongside the config state.
 			nlog.Core().Warn("config apply failed, rolling back config state for retry")
 			if result.certChanged {
 				s.cert.MarkRenewed()
@@ -770,11 +716,20 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			s.metricsMu.Unlock()
 			s.lastConfigHash = prevConfigHash
 			s.configVersion = prevConfigVer
+			s.restoreUserState(prevUsers, prevUserHash)
+			s.nodeLog = prevNodeLog
 		}
 	}
 }
 
 // ─── User state helpers ─────────────────────────────────────────────────────
+
+// snapshotUsers returns a copy of the currently applied user list.
+func (s *Service) snapshotUsers() []model.UserSpec {
+	s.metricsMu.RLock()
+	defer s.metricsMu.RUnlock()
+	return append([]model.UserSpec(nil), s.lastUsers...)
+}
 
 func (s *Service) updateUserState(users []model.UserSpec) {
 	if users == nil {
@@ -1398,12 +1353,20 @@ func (s *Service) reportDevices() {
 
 // ─── Runtime validation ─────────────────────────────────────────────────
 
-func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec, tls kernel.TLSCert) error {
+func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec, tls kernel.TLSCert, users []model.UserSpec) error {
 	if spec == nil {
 		return fmt.Errorf("node spec is nil")
 	}
 	if !containsString(kcfgSupported, spec.Protocol) {
 		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfg.Kernel.Type)
+	}
+	// snell unsafe-raw uses a plaintext first record that cannot be
+	// trial-decrypted per PSK; a multi-user inbound would attribute every
+	// connection to the first user. Reject it before the kernel starts.
+	if strings.EqualFold(strings.TrimSpace(spec.Protocol), "snell") &&
+		strings.EqualFold(strings.TrimSpace(spec.SnellMode), "unsafe-raw") &&
+		len(users) > 1 {
+		return fmt.Errorf("snell: unsafe-raw mode supports only a single user, got %d", len(users))
 	}
 	if err := validateTLSRequirements(spec, tls); err != nil {
 		return err

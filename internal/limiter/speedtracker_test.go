@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/hexllm/cbnode/internal/model"
+	"golang.org/x/time/rate"
 )
 
 func TestSpeedTracker_UpdateBuckets(t *testing.T) {
@@ -120,6 +121,33 @@ func TestSpeedTracker_UpdateBuckets_RemovesUsers(t *testing.T) {
 	}
 	if st.GetLimiter("u2") != nil {
 		t.Error("expected no bucket for removed user 2")
+	}
+}
+
+// P2-13: disabling a user's speed limit must lift the limit on already
+// established connections that still hold the old bucket pointer.
+func TestSpeedTracker_UpdateBuckets_UnlimitedReleasesExistingBuckets(t *testing.T) {
+	l := New()
+	st := NewSpeedTracker(l)
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 3}})
+	st.UpdateBuckets()
+
+	bucket := st.GetLimiter("u1")
+	if bucket == nil {
+		t.Fatal("expected a bucket for the limited user")
+	}
+	if bucket.Limit() == rate.Inf {
+		t.Fatal("test setup: bucket must start limited")
+	}
+
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 0}})
+	st.UpdateBuckets()
+
+	if st.GetLimiter("u1") != nil {
+		t.Error("expected the bucket map entry to be removed")
+	}
+	if bucket.Limit() != rate.Inf {
+		t.Errorf("existing bucket limit = %v, want Inf after removing the limit", bucket.Limit())
 	}
 }
 

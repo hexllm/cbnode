@@ -10,6 +10,7 @@ import (
 	"github.com/hexllm/cbnode/internal/controlplane"
 	"github.com/hexllm/cbnode/internal/kernel"
 	"github.com/hexllm/cbnode/internal/model"
+	"github.com/hexllm/cbnode/internal/nlog"
 	"github.com/hexllm/cbnode/internal/tracker"
 )
 
@@ -174,6 +175,85 @@ func TestPullViaAPIAsyncClearsResyncWhenPollingUnsupported(t *testing.T) {
 	}
 }
 
+// pollingSource is fakeSource with polling enabled, used to exercise the
+// pullActive / backoff skip paths without spawning a real poll.
+type pollingSource struct{ fakeSource }
+
+func (pollingSource) SupportsPolling() bool { return true }
+
+// A pull skipped because another pull is in flight must leave the resync
+// pending bit set: no snapshot was fetched, so the resync is still needed.
+func TestPullViaAPIAsyncKeepsResyncWhenPullActive(t *testing.T) {
+	s := newTestService(&fakeKernel{})
+	s.cfg = &config.Config{}
+	s.source = &pollingSource{}
+	s.wsResyncPending.Store(true)
+	s.pullActive.Store(true)
+
+	s.pullViaAPIAsync(context.Background())
+	if !s.wsResyncPending.Load() {
+		t.Fatal("wsResyncPending must stay set when the pull is skipped as active")
+	}
+	if !s.pullActive.Load() {
+		t.Fatal("a skipped pull must not clear the in-flight pullActive flag")
+	}
+}
+
+// A pull skipped due to API backoff must also leave the resync pending bit set.
+func TestPullViaAPIAsyncKeepsResyncDuringBackoff(t *testing.T) {
+	s := newTestService(&fakeKernel{})
+	s.cfg = &config.Config{}
+	s.source = &pollingSource{}
+	s.wsResyncPending.Store(true)
+	s.pullBackoff.skipRemaining = 1
+
+	s.pullViaAPIAsync(context.Background())
+	if !s.wsResyncPending.Load() {
+		t.Fatal("wsResyncPending must stay set when the pull is skipped by backoff")
+	}
+	if s.pullActive.Load() {
+		t.Fatal("pullActive must be released after a backoff skip")
+	}
+}
+
+// P2-8: a failed config apply must roll back the user snapshot and node
+// logger too, not just lastConfig/lastConfigHash/configVersion.
+func TestApplyPullResultConfigApplyFailureRollsBackUsersAndNodeLog(t *testing.T) {
+	k := &fakeKernel{running: true, reloadErr: errors.New("reload failed"), startErr: errors.New("start failed")}
+	s := newTestService(k)
+	s.cfg = &config.Config{}
+	oldCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 1}
+	oldUsers := []model.UserSpec{{ID: 1, UUID: "u1"}}
+	s.lastConfig = oldCfg
+	s.lastConfigHash = computeConfigHash(oldCfg)
+	s.updateUserState(oldUsers)
+	oldUserHash := s.lastUserHash
+	oldNodeLog := nlog.ForNode("shadowsocks", 1)
+	s.nodeLog = oldNodeLog
+
+	newCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 2}
+	newUsers := []model.UserSpec{{ID: 2, UUID: "u2"}}
+	s.applyPullResult(context.Background(), pullResult{
+		config:     newCfg,
+		configHash: computeConfigHash(newCfg),
+		users:      newUsers,
+		userHash:   computeUserHash(newUsers),
+	})
+
+	if s.lastConfig != oldCfg || s.lastConfigHash != computeConfigHash(oldCfg) {
+		t.Fatalf("config state must roll back: cfg=%#v hash=%q", s.lastConfig, s.lastConfigHash)
+	}
+	if len(s.lastUsers) != 1 || s.lastUsers[0].ID != 1 {
+		t.Fatalf("lastUsers must roll back to the previous snapshot, got %#v", s.lastUsers)
+	}
+	if s.lastUserHash != oldUserHash {
+		t.Fatalf("lastUserHash must roll back, got %q want %q", s.lastUserHash, oldUserHash)
+	}
+	if s.nodeLog != oldNodeLog {
+		t.Fatal("nodeLog must roll back to the previous logger")
+	}
+}
+
 // A failed cert-triggered apply must re-arm CertRenewed for a later retry.
 func TestApplyPullResultRearmsCertOnApplyFailure(t *testing.T) {
 	k := &fakeKernel{running: true, reloadErr: errors.New("reload failed"), startErr: errors.New("start failed")}
@@ -202,7 +282,6 @@ func TestTrackTickerConsumesCertRenewed(t *testing.T) {
 	s.cfg.Node.PushInterval = 3600
 	s.cfg.Node.PullInterval = 3600
 	s.cfg.Node.DeviceReportInterval = 3600
-	s.cfg.WS.DiscoveryInterval = 3600
 	s.tracker = tracker.New()
 	nc := &model.NodeSpec{Protocol: "trojan", ServerPort: 443, CertConfig: &config.CertConfig{CertMode: "self"}}
 	users := []model.UserSpec{{ID: 1, UUID: "u1"}}

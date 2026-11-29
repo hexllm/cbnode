@@ -413,6 +413,10 @@ validate_install_request() {
             log_error "health-port must be a non-negative integer"
             exit 1
         fi
+        if [ "$HEALTH_PORT" -gt 65535 ]; then
+            log_error "health-port must be between 0 and 65535"
+            exit 1
+        fi
         if [ "$HEALTH_PORT" -eq 0 ]; then
             HEALTH_ENABLED=0
         else
@@ -469,7 +473,7 @@ github_release_json() {
     else
         api_url="${GITHUB_API_BASE}/releases/tags/${version}"
     fi
-    curl -fsSL \
+    curl -fsSL --connect-timeout 15 --max-time 120 \
         -H "Authorization: Bearer ${GH_TOKEN_VALUE}" \
         -H "Accept: application/vnd.github+json" \
         "$api_url"
@@ -506,7 +510,7 @@ download_release_asset() {
             exit 1
         fi
         log_step "Downloading ${artifact} via GitHub API (asset ${asset_id})"
-        if ! curl -fsSL \
+        if ! curl -fsSL --connect-timeout 15 --max-time 120 \
             -H "Authorization: Bearer ${GH_TOKEN_VALUE}" \
             -H "Accept: application/octet-stream" \
             "${GITHUB_API_BASE}/releases/assets/${asset_id}" -o "$dest"; then
@@ -517,7 +521,7 @@ download_release_asset() {
         resolve_download_url "$artifact"
         log_step "Downloading ${artifact}: ${DOWNLOAD_URL}"
         local http_code
-        http_code=$(curl -sSL -w '%{http_code}' -o "$dest" "$DOWNLOAD_URL") || true
+        http_code=$(curl -sSL --connect-timeout 15 --max-time 120 -w '%{http_code}' -o "$dest" "$DOWNLOAD_URL") || true
         if [ "$http_code" != "200" ]; then
             rm -f "$dest"
             case "$http_code" in

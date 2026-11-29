@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -16,6 +17,8 @@ func TestTickerIntervalClampsNonPositive(t *testing.T) {
 		{"negative", -30, 1, time.Second},
 		{"below push minimum", 3, 5, 5 * time.Second},
 		{"valid", 10, 1, 10 * time.Second},
+		{"max clamp", 86401, 1, 86400 * time.Second},
+		{"int overflow clamp", math.MaxInt, 1, 86400 * time.Second},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

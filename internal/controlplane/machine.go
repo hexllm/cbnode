@@ -86,11 +86,13 @@ func (p *MachinePanelControlPlane) Initial(
 
 	// Register mailbox access after the initial snapshot is prepared, so the
 	// Service can start the kernel immediately and only then drain coalesced WS
-	// state from the machine mailbox.
+	// state from the machine mailbox. Registration must not depend on the WS
+	// client being connected yet: the machine orchestrator may establish the
+	// shared connection after this node started.
+	if p.registerFn != nil {
+		bootstrap.Mailbox = p.registerFn(statuses)
+	}
 	if p.push != nil {
-		if p.registerFn != nil {
-			bootstrap.Mailbox = p.registerFn(statuses)
-		}
 		bootstrap.Push = p.push
 	}
 

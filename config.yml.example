@@ -13,7 +13,7 @@ machine:
   # (the installer writes MACHINE_TOKEN into /etc/cbnode/credentials.env),
   # or use the inline form below for local testing.
   token_env: MACHINE_TOKEN
-  # token: "MACHINE_TOKEN"
+  # token: "literal-machine-token-here"   # literal secret value (not an env var name)
 
 kernel:
   # Legacy field: the runtime kernel is always sing-box.

@@ -21,6 +21,9 @@ const (
 	dnsDefaultTag    = "dns-default"
 	dnsUnlockPrefix  = "dns-unlock-"
 	remoteListPrefix = "remote-list-"
+	// maxRemoteListURLs caps the number of remote plain-text lists a single
+	// node may reference, bounding fetch goroutines and cache files.
+	maxRemoteListURLs = 32
 )
 
 // dnsMatch is the classified matcher set of a single action=="dns" rule.
@@ -219,10 +222,10 @@ func (c *dnsUnlockCollector) addServer(target dnsUnlockTarget) string {
 }
 
 // isRemoteListURL reports whether a match entry is a remote plain-text domain
-// list URL (http:// or https:// prefix).
+// list URL. Only https:// is accepted; the production client enforces the same
+// policy and rejects plain text HTTP.
 func isRemoteListURL(item string) bool {
-	lower := strings.ToLower(item)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(item)), "https://")
 }
 
 // remoteListHash returns the first 16 hex chars of sha256(url); it names both
@@ -239,11 +242,18 @@ func (c *dnsUnlockCollector) remoteListPath(url string) string {
 }
 
 func (c *dnsUnlockCollector) addRemoteList(url string) string {
-	tag := remoteListTag(url)
-	if _, ok := c.lists[url]; !ok {
-		c.lists[url] = tag
-		c.listURLs = append(c.listURLs, url)
+	url = strings.TrimSpace(url)
+	if tag, ok := c.lists[url]; ok {
+		return tag
 	}
+	if len(c.listURLs) >= maxRemoteListURLs {
+		nlog.Core().Warn("remote list: too many URLs for one node, ignoring extra list",
+			"url", url, "limit", maxRemoteListURLs)
+		return ""
+	}
+	tag := remoteListTag(url)
+	c.lists[url] = tag
+	c.listURLs = append(c.listURLs, url)
 	return tag
 }
 
@@ -265,7 +275,9 @@ func classifyDNSMatch(items []string, asSuffix bool, c *dnsUnlockCollector) dnsM
 			continue
 		}
 		if isRemoteListURL(item) {
-			m.ruleSets = append(m.ruleSets, c.addRemoteList(item))
+			if tag := c.addRemoteList(item); tag != "" {
+				m.ruleSets = append(m.ruleSets, tag)
+			}
 			continue
 		}
 		item = strings.TrimPrefix(item, "*.")
@@ -330,24 +342,112 @@ func compileDNSUnlockMatch(m dnsMatch, target dnsUnlockTarget, c *dnsUnlockColle
 }
 
 // applyDNSUnlock writes the generated dns section and route.default_domain_resolver.
-// It is only called when the user has not supplied a custom dns section.
+// When the user supplied a custom dns section it is never replaced; the
+// generated unlock servers/rules are merged into it instead so route actions
+// that reference dns-unlock-* tags keep working.
 func applyDNSUnlock(cfg M, c *dnsUnlockCollector) {
 	if c.empty() {
 		return
 	}
-	servers := []M{{"type": "local", "tag": dnsDefaultTag}}
-	for _, key := range c.serverKeys {
-		servers = append(servers, c.servers[key])
-	}
-	cfg["dns"] = M{
-		"servers": servers,
-		"rules":   c.dnsRules,
-		"final":   dnsDefaultTag,
-	}
-	if route, ok := cfg["route"].(M); ok {
-		if _, exists := route["default_domain_resolver"]; !exists {
-			route["default_domain_resolver"] = M{"server": dnsDefaultTag}
+	customDNS := false
+	if v, exists := cfg["dns"]; exists && v != nil {
+		dns, ok := v.(M)
+		if !ok {
+			// A non-object custom dns section is invalid; leave it untouched
+			// so sing-box reports the configuration error instead of us
+			// masking it.
+			nlog.Core().Warn("dns unlock: custom dns is not an object, skipping unlock merge")
+			return
 		}
+		mergeDNSUnlock(dns, c)
+		customDNS = true
+	} else {
+		servers := []M{{"type": "local", "tag": dnsDefaultTag}}
+		for _, key := range c.serverKeys {
+			servers = append(servers, c.servers[key])
+		}
+		cfg["dns"] = M{
+			"servers": servers,
+			"rules":   c.dnsRules,
+			"final":   dnsDefaultTag,
+		}
+	}
+	// A custom dns.final already selects the default resolver; do not override
+	// it with the generated dns-default server.
+	if !customDNS {
+		if route, ok := cfg["route"].(M); ok {
+			if _, exists := route["default_domain_resolver"]; !exists {
+				route["default_domain_resolver"] = M{"server": dnsDefaultTag}
+			}
+		}
+	}
+}
+
+// mergeDNSUnlock merges auto-generated unlock servers and dns.rules into a
+// custom dns object. Existing tags are preserved (custom definitions win), the
+// shared dns-default resolver is added only when missing, and the custom final
+// resolver is never overridden.
+func mergeDNSUnlock(dns M, c *dnsUnlockCollector) {
+	servers, serversOK := mergeDNSList(dns["servers"])
+	if !serversOK {
+		nlog.Core().Warn("dns unlock: custom dns.servers has an unsupported shape, skipping unlock server merge")
+	} else {
+		declared := make(map[string]bool, len(servers))
+		for _, srv := range servers {
+			if tag, _ := srv["tag"].(string); tag != "" {
+				declared[tag] = true
+			}
+		}
+		if !declared[dnsDefaultTag] {
+			servers = append(servers, M{"type": "local", "tag": dnsDefaultTag})
+			declared[dnsDefaultTag] = true
+		}
+		for _, key := range c.serverKeys {
+			srv := c.servers[key]
+			tag, _ := srv["tag"].(string)
+			if tag == "" || declared[tag] {
+				continue
+			}
+			servers = append(servers, srv)
+			declared[tag] = true
+		}
+		dns["servers"] = servers
+	}
+
+	if len(c.dnsRules) > 0 {
+		rules, ok := mergeDNSList(dns["rules"])
+		if !ok {
+			// Keep the original rules untouched rather than corrupting them.
+			nlog.Core().Warn("dns unlock: custom dns.rules has an unsupported shape, skipping unlock rule merge")
+		} else {
+			dns["rules"] = append(rules, c.dnsRules...)
+		}
+	}
+	if _, exists := dns["final"]; !exists {
+		dns["final"] = dnsDefaultTag
+	}
+}
+
+// mergeDNSList normalises a dns.servers / dns.rules value into []M. The second
+// return value is false when the value exists but is not a list of objects.
+func mergeDNSList(v any) ([]M, bool) {
+	switch list := v.(type) {
+	case nil:
+		return nil, true
+	case []M:
+		return append([]M(nil), list...), true
+	case []any:
+		out := make([]M, 0, len(list))
+		for _, item := range list {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, m)
+		}
+		return out, true
+	default:
+		return nil, false
 	}
 }
 

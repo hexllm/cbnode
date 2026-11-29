@@ -120,10 +120,10 @@ func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 }
 
 // SetUserMap replaces the UUID→userID mapping and ensures per-user stats
-// structs exist for all users. Old users that are no longer present keep
-// their stats while connections are still active or traffic is pending;
-// idle stats with no pending traffic are reclaimed so a long-running node does
-// not accumulate one entry per user ever seen.
+// structs exist for all users. Removed users keep their stats only while a
+// connection is still active; idle entries are reclaimed even when their
+// traffic counters are non-zero so a long-running node does not accumulate one
+// entry per user ever seen.
 func (t *ConnTracker) SetUserMap(m map[string]int) {
 	t.usersMu.Lock()
 	t.uuidMap = m
@@ -141,7 +141,10 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 		us.mu.Lock()
 		idle := us.connCount <= 0
 		us.mu.Unlock()
-		if idle && us.upload.Load() == 0 && us.download.Load() == 0 {
+		// Reclaim any removed user with no live connection, even if traffic
+		// counters are non-zero: keeping those forever leaks one entry per
+		// user the node has ever seen.
+		if idle {
 			delete(t.users, uid)
 		}
 	}
@@ -192,21 +195,17 @@ func (t *ConnTracker) RoutedConnection(
 	us := t.users[uid]
 	t.usersMu.RUnlock()
 
-	// Device limit gate-keeping
+	// Device limit gate-keeping and connection registration are one atomic
+	// step under us.mu so concurrent connections cannot both pass the limit.
+	limit, hasLimit := 0, false
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
-		if limit, hasLimit := (*dlf)(uuid); hasLimit {
-			if t.checkDeviceGate(us, uid, sourceIP, limit) {
-				nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
-					"user_id", uid, "ip", sourceIP, "limit", limit)
-				conn.Close()
-				return conn
-			}
-		}
+		limit, hasLimit = (*dlf)(uuid)
 	}
-
-	// Register connection
-	if us != nil {
-		us.addConn(sourceIP)
+	if t.admitConn(us, uid, sourceIP, limit, hasLimit) {
+		nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
+			"user_id", uid, "ip", sourceIP, "limit", limit)
+		conn.Close()
+		return conn
 	}
 
 	var lim *rate.Limiter
@@ -237,20 +236,17 @@ func (t *ConnTracker) RoutedPacketConnection(
 	us := t.users[uid]
 	t.usersMu.RUnlock()
 
-	// Device limit gate-keeping
+	// Device limit gate-keeping and connection registration are one atomic
+	// step under us.mu so concurrent UDP connections cannot race the limit.
+	limit, hasLimit := 0, false
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
-		if limit, hasLimit := (*dlf)(uuid); hasLimit {
-			if t.checkDeviceGate(us, uid, sourceIP, limit) {
-				nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
-					"user_id", uid, "ip", sourceIP, "limit", limit)
-				conn.Close()
-				return conn
-			}
-		}
+		limit, hasLimit = (*dlf)(uuid)
 	}
-
-	if us != nil {
-		us.addConn(sourceIP)
+	if t.admitConn(us, uid, sourceIP, limit, hasLimit) {
+		nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
+			"user_id", uid, "ip", sourceIP, "limit", limit)
+		conn.Close()
+		return conn
 	}
 
 	var lim *rate.Limiter
@@ -278,47 +274,68 @@ func (t *ConnTracker) RoutedFlow(
 	return nil
 }
 
+// admitConn atomically applies the device gate and registers the connection.
+// It returns true when the connection must be rejected. Both the check and the
+// connCount/ips increment happen under the same us.mu write lock.
+func (t *ConnTracker) admitConn(us *userStats, userID int, sourceIP string, limit int, hasLimit bool) bool {
+	if us == nil {
+		return false
+	}
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	if hasLimit && limit > 0 && t.deviceLimitExceededLocked(us, userID, sourceIP, limit) {
+		return true
+	}
+	us.connCount++
+	us.ips[sourceIP]++
+	return false
+}
+
 // checkDeviceGate rejects connections exceeding device limit.
 // Strategy: merge local + global state when fresh; local-only when stale.
+// It does not mutate state; callers registering a connection must use
+// admitConn so the check and increment are atomic.
 func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string, limit int) bool {
 	if us == nil || limit <= 0 {
 		return false
 	}
-
 	us.mu.RLock()
-	localIPs := make(map[string]bool, len(us.ips))
-	for ip := range us.ips {
-		localIPs[ip] = true
-	}
-	localCount := len(us.ips)
-	us.mu.RUnlock()
+	defer us.mu.RUnlock()
+	return t.deviceLimitExceededLocked(us, userID, sourceIP, limit)
+}
 
-	// Already known locally
-	if localIPs[sourceIP] {
+// deviceLimitExceededLocked implements the gate. The caller must hold us.mu
+// (read or write lock).
+func (t *ConnTracker) deviceLimitExceededLocked(us *userStats, userID int, sourceIP string, limit int) bool {
+	if us == nil || limit <= 0 {
 		return false
 	}
 
-	// Check global state freshness
+	// Already known locally
+	if us.ips[sourceIP] > 0 {
+		return false
+	}
+	localCount := len(us.ips)
+
+	// Check global state freshness and copy it while holding globalMu so a
+	// concurrent UpdateGlobalDevices cannot replace the map under us.
 	t.globalMu.RLock()
 	globalStale := time.Since(t.globalLastUpdate) > 60*time.Second
-	globalIPs := t.globalDevices[userID]
+	var globalIPs map[string]bool
+	if src := t.globalDevices[userID]; src != nil {
+		globalIPs = make(map[string]bool, len(src))
+		for ip := range src {
+			globalIPs[ip] = true
+		}
+	}
 	t.globalMu.RUnlock()
 
-	// Stale or missing global state → local-only check
+	// Stale or missing global state → local-only check. Local state is the
+	// complete truth in this case, so enforce a strict cap (no lexicographic
+	// swap-in that could leave more local devices connected than the limit).
 	if globalStale || globalIPs == nil {
 		if localCount < limit {
 			return false
-		}
-		ipList := make([]string, 0, localCount+1)
-		for ip := range localIPs {
-			ipList = append(ipList, ip)
-		}
-		ipList = append(ipList, sourceIP)
-		sort.Strings(ipList)
-		for i := 0; i < limit && i < len(ipList); i++ {
-			if ipList[i] == sourceIP {
-				return false
-			}
 		}
 		nlog.Core().Debug("device limit: local over limit, rejecting",
 			"userID", userID, "ip", sourceIP, "localIPs", localCount, "limit", limit)
@@ -332,7 +349,7 @@ func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string
 
 	// Merge local + global
 	allIPs := make(map[string]bool)
-	for ip := range localIPs {
+	for ip := range us.ips {
 		allIPs[ip] = true
 	}
 	for ip := range globalIPs {
@@ -413,6 +430,49 @@ type trackedConn struct {
 	closed   atomic.Bool
 }
 
+// waitRate applies a non-blocking rate check and, when tokens are missing,
+// waits at most until the reservation delay or ctx cancellation. n is clamped
+// to the limiter burst so ReserveN can never return InfDuration; a reservation
+// that is not OK is treated as allowed rather than blocking forever.
+func waitRate(ctx context.Context, lim *rate.Limiter, n int64) error {
+	if lim == nil || n <= 0 {
+		return nil
+	}
+	burst := int64(lim.Burst())
+	if burst > 0 && n > burst {
+		n = burst
+	}
+	if n <= 0 {
+		return nil
+	}
+	now := time.Now()
+	if lim.AllowN(now, int(n)) {
+		return nil
+	}
+	resv := lim.ReserveN(now, int(n))
+	if !resv.OK() {
+		return nil
+	}
+	delay := resv.Delay()
+	if delay <= 0 || delay >= rate.InfDuration {
+		// Zero delay means tokens are available. InfDuration (e.g. a zero
+		// rate) must never be waited on; treat it as allowed instead.
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		resv.Cancel()
+		return ctx.Err()
+	}
+}
+
 func (c *trackedConn) Read(b []byte) (int, error) {
 	if c.limiter != nil {
 		if burst := c.limiter.Burst(); len(b) > burst {
@@ -424,22 +484,8 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 		if c.us != nil {
 			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
 		}
-		if c.limiter != nil {
-			// Non-blocking rate limiting
-			if !c.limiter.AllowN(time.Now(), n) {
-				resv := c.limiter.ReserveN(time.Now(), n)
-				if delay := resv.Delay(); delay > 0 {
-					timer := time.NewTimer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						// Tokens available
-					case <-c.ctx.Done():
-						resv.Cancel()
-						return n, c.ctx.Err()
-					}
-				}
-			}
+		if limErr := waitRate(c.ctx, c.limiter, int64(n)); limErr != nil {
+			return n, limErr
 		}
 	}
 	return n, err
@@ -451,21 +497,9 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 		if burst := c.limiter.Burst(); len(b) > burst {
 			b = b[:burst]
 		}
-		// Non-blocking check first
-		if !c.limiter.AllowN(time.Now(), len(b)) {
-			resv := c.limiter.ReserveN(time.Now(), len(b))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-					return 0, c.ctx.Err()
-				}
-			}
-		}
+	}
+	if err := waitRate(c.ctx, c.limiter, int64(len(b))); err != nil {
+		return 0, err
 	}
 
 	n, err := c.Conn.Write(b)
@@ -492,20 +526,7 @@ func (c *trackedConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
 	}
 	return func(n int64) {
 		counter.Add(n)
-		// Non-blocking rate limiting with context cancellation
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-				}
-			}
-		}
+		_ = waitRate(c.ctx, c.limiter, n)
 	}
 }
 
@@ -545,22 +566,8 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 		if c.us != nil {
 			c.us.upload.Add(n) // 从入站读取 = 用户上传
 		}
-		if c.limiter != nil {
-			// Non-blocking rate limiting with context cancellation
-			if !c.limiter.AllowN(time.Now(), int(n)) {
-				resv := c.limiter.ReserveN(time.Now(), int(n))
-				if delay := resv.Delay(); delay > 0 {
-					timer := time.NewTimer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						// Tokens available
-					case <-c.ctx.Done():
-						resv.Cancel()
-						return dest, c.ctx.Err()
-					}
-				}
-			}
+		if limErr := waitRate(c.ctx, c.limiter, n); limErr != nil {
+			return dest, limErr
 		}
 	}
 	return dest, err
@@ -570,21 +577,8 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 	n := int64(buffer.Len())
 
 	// Apply rate limiting before write
-	if c.limiter != nil {
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-					return c.ctx.Err()
-				}
-			}
-		}
+	if err := waitRate(c.ctx, c.limiter, n); err != nil {
+		return err
 	}
 
 	err := c.PacketConn.WritePacket(buffer, dest)
@@ -609,20 +603,7 @@ func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
 	}
 	return func(n int64) {
 		counter.Add(n)
-		// Non-blocking rate limiting with context cancellation
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-				}
-			}
-		}
+		_ = waitRate(c.ctx, c.limiter, n)
 	}
 }
 

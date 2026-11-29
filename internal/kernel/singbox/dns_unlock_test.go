@@ -2,6 +2,7 @@ package singbox
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,7 +215,7 @@ func TestBuildConfig_DNSUnlockDedupServer(t *testing.T) {
 	unmarshalOptions(t, cfg)
 }
 
-func TestBuildConfig_DNSUnlockCustomDNSOverride(t *testing.T) {
+func TestBuildConfig_DNSUnlockMergesCustomDNS(t *testing.T) {
 	dir := t.TempDir()
 	customPath := filepath.Join(dir, "custom.json")
 	customJSON := `{"dns":{"servers":[{"type":"udp","tag":"my-dns","server":"9.9.9.9"}],"final":"my-dns"}}`
@@ -232,11 +233,34 @@ func TestBuildConfig_DNSUnlockCustomDNSOverride(t *testing.T) {
 	}
 	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: dir, CustomConfig: customPath}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
 
-	// Custom dns wins: no auto dns-default / default_domain_resolver.
+	// Custom dns is preserved (final stays my-dns) but the generated unlock
+	// servers/rules are merged in so route resolve actions can find them.
 	dns := cfg["dns"].(M)
 	assertMapValue(t, dns, "final", "my-dns")
 	if _, ok := cfg["route"].(M)["default_domain_resolver"]; ok {
 		t.Fatal("must not inject default_domain_resolver when custom dns is present")
+	}
+	unlockTag := dnsUnlockTag("1.2.3.4", 53)
+	serverTags := make(map[string]bool)
+	serverList, _ := dns["servers"].([]M)
+	for _, srv := range serverList {
+		tag, _ := srv["tag"].(string)
+		serverTags[tag] = true
+	}
+	for _, want := range []string{"my-dns", dnsDefaultTag, unlockTag} {
+		if !serverTags[want] {
+			t.Errorf("custom dns missing merged server %q, got %v", want, serverTags)
+		}
+	}
+	foundUnlockRule := false
+	ruleList, _ := dns["rules"].([]M)
+	for _, rule := range ruleList {
+		if server, _ := rule["server"].(string); server == unlockTag {
+			foundUnlockRule = true
+		}
+	}
+	if !foundUnlockRule {
+		t.Errorf("custom dns missing unlock rules for %q", unlockTag)
 	}
 	// Remote list rule_set is still injected and resolve/direct rules remain.
 	byTag := make(map[string]M)
@@ -505,4 +529,48 @@ func TestBuildConfig_DNSUnlockDoHCustomRoute(t *testing.T) {
 	assertMapValue(t, server, "server_port", 8443)
 	assertMapValue(t, server, "domain_resolver", "dns-default")
 	unmarshalOptions(t, cfg)
+}
+
+// P2-14: remote lists are production HTTPS-only.
+func TestIsRemoteListURLHTTPSOnly(t *testing.T) {
+	for _, tc := range []struct {
+		url  string
+		want bool
+	}{
+		{"https://example.com/list.txt", true},
+		{"HTTPS://example.com/list.txt", true},
+		{"  https://example.com/list.txt  ", true},
+		{"http://example.com/list.txt", false},
+		{"ftp://example.com/list.txt", false},
+		{"example.com", false},
+	} {
+		if got := isRemoteListURL(tc.url); got != tc.want {
+			t.Errorf("isRemoteListURL(%q) = %v, want %v", tc.url, got, tc.want)
+		}
+	}
+}
+
+// P2-14: a single node may reference at most maxRemoteListURLs distinct lists;
+// duplicates do not consume additional slots.
+func TestAddRemoteListCapsAndDeduplicates(t *testing.T) {
+	c := newDNSUnlockCollector(t.TempDir())
+	first := c.addRemoteList("https://example.com/list-0.txt")
+	if first == "" {
+		t.Fatal("first remote list must be accepted")
+	}
+	if again := c.addRemoteList("https://example.com/list-0.txt"); again != first {
+		t.Fatalf("duplicate URL tag = %q, want %q", again, first)
+	}
+	if len(c.listURLs) != 1 {
+		t.Fatalf("duplicate URL appended, listURLs = %d", len(c.listURLs))
+	}
+	for i := 1; i < maxRemoteListURLs+8; i++ {
+		c.addRemoteList(fmt.Sprintf("https://example.com/list-%d.txt", i))
+	}
+	if len(c.listURLs) != maxRemoteListURLs {
+		t.Fatalf("listURLs = %d, want capped at %d", len(c.listURLs), maxRemoteListURLs)
+	}
+	if tag := c.addRemoteList("https://example.com/overflow.txt"); tag != "" {
+		t.Fatalf("URL over the cap must be ignored, got tag %q", tag)
+	}
 }

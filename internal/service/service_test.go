@@ -216,6 +216,27 @@ func TestApplyUserDeltaAddPreparesLimiterBeforeKernelUpdate(t *testing.T) {
 	}
 }
 
+// P2-21: snell unsafe-raw with multiple users cannot attribute connections per
+// PSK, so it must be rejected before the kernel starts.
+func TestValidateNodeRuntimeRejectsSnellUnsafeRawMultiUser(t *testing.T) {
+	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
+	spec := &model.NodeSpec{Protocol: "snell", SnellMode: "unsafe-raw"}
+	users := []model.UserSpec{{ID: 1, UUID: "u1"}, {ID: 2, UUID: "u2"}}
+	err := validateNodeRuntime(cfg, []string{"snell"}, spec, kernel.TLSCert{}, users)
+	if err == nil {
+		t.Fatal("expected snell unsafe-raw multi-user to be rejected")
+	}
+	if !strings.Contains(err.Error(), "unsafe-raw") || !strings.Contains(err.Error(), "single user") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := validateNodeRuntime(cfg, []string{"snell"}, spec, kernel.TLSCert{}, users[:1]); err != nil {
+		t.Fatalf("single-user snell unsafe-raw must be accepted: %v", err)
+	}
+	if err := validateNodeRuntime(cfg, []string{"snell"}, &model.NodeSpec{Protocol: "snell", SnellMode: "default"}, kernel.TLSCert{}, users); err != nil {
+		t.Fatalf("multi-user snell default mode must be accepted: %v", err)
+	}
+}
+
 func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
 	err := validateNodeRuntime(cfg, []string{"shadowsocks"}, &model.NodeSpec{
@@ -225,7 +246,7 @@ func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
 			DNSProvider: "3123123",
 			Domain:      "example.com",
 		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -245,7 +266,7 @@ func TestValidateNodeRuntimeAllowsSelfManagedTLSBeforeFilesExist(t *testing.T) {
 			CertMode: "self",
 			Domain:   "example.com",
 		},
-	}, kernel.TLSCert{})
+	}, kernel.TLSCert{}, nil)
 	if err != nil {
 		t.Fatalf("expected self-managed TLS config to pass validation, got %v", err)
 	}
@@ -260,7 +281,7 @@ func TestValidateNodeRuntimeAllowsSingboxRealityWithRequiredFields(t *testing.T)
 			"private_key": "test-key",
 			"server_name": "example.com",
 		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
 	if err != nil {
 		t.Fatalf("expected sing-box reality validation to pass, got %v", err)
 	}
@@ -271,7 +292,7 @@ func TestValidateNodeRuntimeRejectsRealityWithoutTLSSettings(t *testing.T) {
 	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
 		Protocol: "trojan",
 		TLS:      2,
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -288,7 +309,7 @@ func TestValidateNodeRuntimeRejectsRealityWithoutPrivateKey(t *testing.T) {
 		TLSSettings: map[string]any{
 			"server_name": "example.com",
 		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -305,7 +326,7 @@ func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) 
 		TLSSettings: map[string]any{
 			"private_key": "test-key",
 		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}

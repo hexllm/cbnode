@@ -33,7 +33,7 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 	// Panel-defined custom outbounds (structured, converted to sing-box native)
 	for _, co := range nc.CustomOutbounds {
 		outbounds = append(outbounds, outboundConfigToSingbox(co))
-		tags[strings.ToLower(co.Tag)] = true
+		tags[strings.ToLower(strings.TrimSpace(co.Tag))] = true
 	}
 
 	// Static outbounds from local config file
@@ -83,11 +83,9 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 	}
 
 	mergeCustomSingbox(cfg, kcfg)
-	// Generate the DNS unlock section only when the user has not supplied a
-	// custom dns section (custom_config dns replaces the auto-generated one).
-	if cfg["dns"] == nil {
-		applyDNSUnlock(cfg, unlock)
-	}
+	// Generate the DNS unlock section, merging unlock servers/rules into a
+	// custom dns section instead of replacing it.
+	applyDNSUnlock(cfg, unlock)
 	ensureRemoteListRuleSets(cfg, unlock)
 	ensureDNSOutbound(cfg)
 	ensureGeoRuleSets(cfg)
@@ -225,15 +223,18 @@ func geoRuleSetDefinition(tag string) M {
 // into a sing-box outbound object. sing-box uses a flat layout where all
 // protocol-specific fields sit at the top level alongside "type" and "tag".
 func outboundConfigToSingbox(oc model.OutboundConfig) M {
+	protocol := strings.ToLower(strings.TrimSpace(oc.Protocol))
+	tag := strings.TrimSpace(oc.Tag)
+	proxyTag := strings.TrimSpace(oc.ProxyTag)
 	m := M{
-		"type": oc.Protocol,
-		"tag":  oc.Tag,
+		"type": protocol,
+		"tag":  tag,
 	}
 
 	// Transform common protocol keys to sing-box native format.
 	// wireguard outbounds were removed in sing-box 1.14 (endpoint-only); the
 	// validation layer rejects them, so no wireguard transform remains here.
-	if oc.Protocol == "snell" {
+	if protocol == "snell" {
 		// sing-box SnellOutboundOptions is flat (server/server_port/psk/version
 		// plus v4 obfs_mode/obfs_host or v6 mode). Normalize version to an int so
 		// panel JSON numbers (float64) marshal as a clean integer.
@@ -250,10 +251,10 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 		}
 	}
 
-	if oc.ProxyTag != "" {
+	if proxyTag != "" {
 		// sing-box DialerOptions chains via "detour"; "proxy_tag" is only the
 		// panel/model wire key and is rejected by option.Options unmarshal.
-		m["detour"] = oc.ProxyTag
+		m["detour"] = proxyTag
 	}
 	return m
 }
@@ -296,8 +297,12 @@ var ssrfPrivateIPv4CIDRs = []string{
 	"169.254.0.0/16",
 	"172.16.0.0/12",
 	"192.0.0.0/24",
+	"192.0.2.0/24", // TEST-NET-1
 	"192.168.0.0/16",
 	"198.18.0.0/15",
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"224.0.0.0/4",     // multicast
 	"240.0.0.0/4",
 	"255.255.255.255/32",
 }
@@ -306,8 +311,12 @@ var ssrfPrivateIPv6CIDRs = []string{
 	"::/128",
 	"::1/128",
 	"::ffff:0:0/96",
+	"64:ff9b::/96", // NAT64
+	"2002::/16",    // 6to4
 	"fc00::/7",
+	"fec0::/10", // deprecated site-local
 	"fe80::/10",
+	"ff00::/8", // multicast
 }
 
 func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any) M {
@@ -517,7 +526,16 @@ func compileCustomRouteRuleUnlock(rule model.CustomRouteRule, unlock *dnsUnlockC
 		}
 	}
 	if len(rule.Match.Networks) > 0 {
-		andFields["network"] = copyStrings(rule.Match.Networks)
+		networks := make([]string, 0, len(rule.Match.Networks))
+		for _, n := range rule.Match.Networks {
+			n = strings.ToLower(strings.TrimSpace(n))
+			if n != "" {
+				networks = append(networks, n)
+			}
+		}
+		if len(networks) > 0 {
+			andFields["network"] = networks
+		}
 	}
 	if len(rule.Match.SourceCIDRs) > 0 {
 		andFields["source_ip_cidr"] = copyStrings(rule.Match.SourceCIDRs)
@@ -571,12 +589,12 @@ func compileCustomRouteRuleUnlock(rule model.CustomRouteRule, unlock *dnsUnlockC
 }
 
 func singboxOutboundForAction(action model.RouteAction) string {
-	switch action.Type {
+	switch strings.ToLower(strings.TrimSpace(action.Type)) {
 	case "direct":
 		return "direct"
 	case "route":
-		if action.Target != "" {
-			return action.Target
+		if target := strings.TrimSpace(action.Target); target != "" {
+			return target
 		}
 		return "block"
 	default:

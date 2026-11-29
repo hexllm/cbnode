@@ -131,7 +131,11 @@ type RemoteListManager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	active map[string]context.CancelFunc // url -> retry goroutine cancel
-	closed bool
+	// completed marks URLs whose cache was written successfully. A later Sync
+	// restarts the fetch when the cache file has disappeared (e.g. the
+	// rulesets directory was cleaned out).
+	completed map[string]bool
+	closed    bool
 }
 
 // NewRemoteListManager creates a manager caching files under dir/rulesets.
@@ -149,6 +153,7 @@ func NewRemoteListManager(dir string, retryInterval time.Duration) *RemoteListMa
 		ctx:           ctx,
 		cancel:        cancel,
 		active:        make(map[string]context.CancelFunc),
+		completed:     make(map[string]bool),
 	}
 }
 
@@ -323,27 +328,58 @@ func (m *RemoteListManager) Sync(urls []string) {
 		return
 	}
 
+	// Deduplicate and cap the managed URL set. The collector applies the same
+	// cap at config time; this guards direct Sync callers and bounds goroutines.
 	want := make(map[string]bool, len(urls))
+	unique := make([]string, 0, len(urls))
+	skipped := 0
 	for _, u := range urls {
+		u = strings.TrimSpace(u)
+		if u == "" || want[u] {
+			continue
+		}
+		if len(unique) >= maxRemoteListURLs {
+			skipped++
+			continue
+		}
 		want[u] = true
+		unique = append(unique, u)
 	}
-	// Cancel goroutines for URLs no longer referenced.
+	if skipped > 0 {
+		nlog.Core().Warn("remote list: too many URLs for one node, ignoring extra lists",
+			"skipped", skipped, "limit", maxRemoteListURLs)
+	}
+
+	// Cancel goroutines and drop completion markers for URLs no longer referenced.
 	for u, cancel := range m.active {
 		if !want[u] {
 			cancel()
 			delete(m.active, u)
 		}
 	}
-	for _, u := range urls {
+	for u := range m.completed {
+		if !want[u] {
+			delete(m.completed, u)
+		}
+	}
+	for _, u := range unique {
 		path := m.Path(u)
+		if _, running := m.active[u]; running {
+			continue
+		}
+		if m.completed[u] {
+			// The cache was written successfully before. Keep it unless the
+			// file disappeared on disk, in which case fetch it again.
+			if _, err := os.Stat(path); err == nil {
+				continue
+			}
+			delete(m.completed, u)
+		}
 		// Never block startup: ensure a valid file exists before the kernel loads it.
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			if err := writeRuleSetAtomic(path, domainListRuleSetJSON(nil)); err != nil {
 				nlog.Core().Warn("remote list: write placeholder failed", "url", u, "error", err)
 			}
-		}
-		if _, running := m.active[u]; running {
-			continue
 		}
 		ctx, cancel := context.WithCancel(m.ctx)
 		m.active[u] = cancel
@@ -358,8 +394,10 @@ func (m *RemoteListManager) Sync(urls []string) {
 // On failure it keeps an existing cache or writes an empty placeholder so
 // sing-box always has a valid rule_set to load.
 func (m *RemoteListManager) fetchLoop(ctx context.Context, url, path string) {
-	// The active map is owned by Sync/Close; a completed goroutine leaves its
-	// entry in place so an unchanged URL set is not re-fetched on every reload.
+	// On success the goroutine clears its active entry and records completion;
+	// on failure it retries until ctx is cancelled. Sync uses the completion
+	// marker to avoid re-fetching a valid cache while still re-fetching when
+	// the cache file is deleted on disk.
 	for {
 		data, err := m.fetch(ctx, url)
 		if err == nil {
@@ -368,6 +406,14 @@ func (m *RemoteListManager) fetchLoop(ctx context.Context, url, path string) {
 				nlog.Core().Warn("remote list: write cache failed, will retry", "url", url, "error", werr, "retry_interval", m.retryInterval.String())
 			} else {
 				nlog.Core().Info("remote list: fetched", "url", url, "domains", len(domains))
+				// Mark completion so Sync can keep the cache without
+				// re-fetching, while still detecting a deleted cache file.
+				m.mu.Lock()
+				delete(m.active, url)
+				if !m.closed {
+					m.completed[url] = true
+				}
+				m.mu.Unlock()
 				return
 			}
 		} else {
@@ -422,5 +468,8 @@ func (m *RemoteListManager) Close() {
 	for u, cancel := range m.active {
 		cancel()
 		delete(m.active, u)
+	}
+	for u := range m.completed {
+		delete(m.completed, u)
 	}
 }

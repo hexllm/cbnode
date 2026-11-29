@@ -102,6 +102,32 @@ func TestValidateCustomRouteRules(t *testing.T) {
 			wantErr: "is not a valid unlock DNS address",
 		},
 		{
+			name: "valid cidrs including geoip",
+			rules: []CustomRouteRule{{
+				Match:  RouteMatch{IPCIDRs: []string{"10.0.0.0/8", "geoip:cn"}, SourceCIDRs: []string{"192.168.1.0/24"}, Networks: []string{"TCP"}},
+				Action: RouteAction{Type: "direct"},
+			}},
+			kernel: "singbox",
+		},
+		{
+			name:    "invalid ip cidr",
+			rules:   []CustomRouteRule{{Match: RouteMatch{IPCIDRs: []string{"10.0.0.1"}}, Action: RouteAction{Type: "direct"}}},
+			kernel:  "singbox",
+			wantErr: `custom_route_rules[0].match.ip_cidrs contains invalid CIDR "10.0.0.1"`,
+		},
+		{
+			name:    "invalid source cidr",
+			rules:   []CustomRouteRule{{Match: RouteMatch{SourceCIDRs: []string{"not-a-cidr"}}, Action: RouteAction{Type: "direct"}}},
+			kernel:  "singbox",
+			wantErr: `custom_route_rules[0].match.source_cidrs contains invalid CIDR "not-a-cidr"`,
+		},
+		{
+			name:    "geoip source cidr rejected",
+			rules:   []CustomRouteRule{{Match: RouteMatch{SourceCIDRs: []string{"geoip:cn"}}, Action: RouteAction{Type: "direct"}}},
+			kernel:  "singbox",
+			wantErr: `custom_route_rules[0].match.source_cidrs does not support geoip: entries`,
+		},
+		{
 			name:    "invalid port range",
 			rules:   []CustomRouteRule{{Match: RouteMatch{Ports: []string{"2000-1000"}}, Action: RouteAction{Type: "direct"}}},
 			kernel:  "singbox",

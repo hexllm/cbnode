@@ -122,7 +122,14 @@ type AgentOps struct {
 	// maintenance is the single-machine lock shared by the long-running /
 	// interrupting actions (sys_upgrade, upgrade, reboot, uninstall).
 	maintenance atomic.Bool
+	// opSlots bounds concurrent non-maintenance operations (sysinfo/logs/
+	// probe) so a burst of panel requests cannot spawn unbounded work.
+	opSlots chan struct{}
 }
+
+// maxConcurrentAgentOps is the capacity of the non-maintenance operation
+// semaphore.
+const maxConcurrentAgentOps = 4
 
 // defaultProbeSites are the common sites checked by the default outbound probe.
 var defaultProbeSites = []string{
@@ -161,6 +168,7 @@ func NewAgentOps(ws *panel.WSClient, currentVersion string) *AgentOps {
 		probeResolve:   defaultProbeResolve,
 		probeEgressURL: "https://www.cloudflare.com/cdn-cgi/trace",
 		probeSites:     defaultProbeSites,
+		opSlots:        make(chan struct{}, maxConcurrentAgentOps),
 	}
 }
 
@@ -185,6 +193,19 @@ func (a *AgentOps) HandleOp(req AgentOpRequest) {
 			return
 		}
 		defer a.maintenance.Store(false)
+	} else if a.opSlots != nil {
+		// Bound non-maintenance work: reject instead of queueing an unbounded
+		// number of sysinfo/logs/probe requests.
+		select {
+		case a.opSlots <- struct{}{}:
+			defer func() { <-a.opSlots }()
+		default:
+			a.sendAck(panel.AgentAck{
+				RequestID: req.RequestID, Action: req.Action, Status: "failed",
+				Message: "too many concurrent operations",
+			})
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), spec.timeout)
 	defer cancel()
@@ -208,11 +229,19 @@ func (a *AgentOps) waitFlush() {
 }
 
 // truncateTail keeps the last limit bytes of s (used for the 32KB output cap).
+// When the cut lands inside a UTF-8 sequence it skips the leading continuation
+// bytes so the result remains valid UTF-8.
 func truncateTail(s string, limit int) string {
 	if len(s) <= limit {
 		return s
 	}
-	return s[len(s)-limit:]
+	s = s[len(s)-limit:]
+	for i := 0; i < len(s); i++ {
+		if s[i]&0xc0 != 0x80 {
+			return s[i:]
+		}
+	}
+	return ""
 }
 
 // ─── sysinfo ────────────────────────────────────────────────────────────────
@@ -912,13 +941,13 @@ func (a *AgentOps) runUpgrade(ctx context.Context, req AgentOpRequest) {
 		})
 	}
 
-	tag, assetURL, checksumURL, err := a.resolveRelease(version)
+	tag, assetURL, checksumURL, err := a.resolveRelease(ctx, version)
 	if err != nil {
 		fail(err.Error())
 		return
 	}
 	assetName := releaseAssetName()
-	expected, err := a.fetchChecksum(checksumURL, assetName)
+	expected, err := a.fetchChecksum(ctx, checksumURL, assetName)
 	if err != nil {
 		fail(err.Error())
 		return
@@ -968,13 +997,13 @@ type githubRelease struct {
 	} `json:"assets"`
 }
 
-func (a *AgentOps) resolveRelease(version string) (tag, assetURL, checksumURL string, err error) {
+func (a *AgentOps) resolveRelease(ctx context.Context, version string) (tag, assetURL, checksumURL string, err error) {
 	endpoint := a.apiBase + "/releases/latest"
 	if v := strings.TrimSpace(version); v != "" {
 		endpoint = a.apiBase + "/releases/tags/" + url.PathEscape(v)
 	}
 	var rel githubRelease
-	if err := a.getJSON(endpoint, &rel); err != nil {
+	if err := a.getJSON(ctx, endpoint, &rel); err != nil {
 		return "", "", "", fmt.Errorf("release lookup: %w", err)
 	}
 	assetName := releaseAssetName()
@@ -995,8 +1024,8 @@ func (a *AgentOps) resolveRelease(version string) (tag, assetURL, checksumURL st
 	return rel.TagName, assetURL, checksumURL, nil
 }
 
-func (a *AgentOps) getJSON(endpoint string, out any) error {
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+func (a *AgentOps) getJSON(ctx context.Context, endpoint string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
 	}
@@ -1015,8 +1044,8 @@ func (a *AgentOps) getJSON(endpoint string, out any) error {
 
 // fetchChecksum downloads checksums.txt and returns the lowercase SHA256 for
 // assetName. The file uses standard sha256sum output: "<hex>  <filename>".
-func (a *AgentOps) fetchChecksum(checksumURL, assetName string) (string, error) {
-	data, err := a.downloadBytes(checksumURL)
+func (a *AgentOps) fetchChecksum(ctx context.Context, checksumURL, assetName string) (string, error) {
+	data, err := a.downloadBytes(ctx, checksumURL)
 	if err != nil {
 		return "", fmt.Errorf("download checksums: %w", err)
 	}
@@ -1037,8 +1066,12 @@ func (a *AgentOps) fetchChecksum(checksumURL, assetName string) (string, error) 
 	return "", fmt.Errorf("checksums.txt has no entry for %s", assetName)
 }
 
-func (a *AgentOps) downloadBytes(endpoint string) ([]byte, error) {
-	resp, err := a.httpClient.Get(endpoint)
+func (a *AgentOps) downloadBytes(ctx context.Context, endpoint string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 
@@ -983,8 +985,78 @@ func TestAgentOps_MaintenanceLock(t *testing.T) {
 	_ = acks
 }
 
-// ─── output truncation ──────────────────────────────────────────────────────
+// P2-17: non-maintenance operations are bounded; overflow is rejected instead
+// of spawning unbounded sysinfo/logs/probe work.
+func TestAgentOps_NonMaintenanceConcurrencyLimit(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
 
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	closeGate := func() { gateOnce.Do(func() { close(gate) }) }
+	defer closeGate()
+	started := make(chan struct{}, maxConcurrentAgentOps)
+	a.collectResources = func() (uint64, uint64, uint64, uint64) {
+		started <- struct{}{}
+		<-gate
+		return 0, 0, 0, 0
+	}
+
+	for i := 0; i < maxConcurrentAgentOps; i++ {
+		go a.HandleOp(AgentOpRequest{RequestID: fmt.Sprintf("req-%d", i), Action: "sysinfo"})
+	}
+	for i := 0; i < maxConcurrentAgentOps; i++ {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("sysinfo handlers did not start")
+		}
+	}
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-overflow", Action: "sysinfo"})
+	rec.wait(t, 1) // the overflow ack is the only one until the gate opens
+	if ack := rec.find("req-overflow", "failed"); ack == nil || ack.Message != "too many concurrent operations" {
+		t.Fatalf("overflow ack = %+v, want failed/too many concurrent operations", ack)
+	}
+	assertNoExit(t, exits)
+
+	closeGate()
+	rec.wait(t, maxConcurrentAgentOps+1)
+}
+
+// P2-16: getJSON and downloadBytes must carry the caller ctx so the upgrade
+// deadline covers release lookup and checksum download as well.
+func TestAgentOps_HTTPHelpersHonorContext(t *testing.T) {
+	reached := make(chan struct{}, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reached <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	a := NewAgentOps(nil, "")
+	a.httpClient = &http.Client{Timeout: 10 * time.Second}
+
+	jsonCtx, cancelJSON := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelJSON()
+	var out map[string]any
+	if err := a.getJSON(jsonCtx, srv.URL, &out); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("getJSON error = %v, want context deadline exceeded", err)
+	}
+
+	dlCtx, cancelDownload := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelDownload()
+	if _, err := a.downloadBytes(dlCtx, srv.URL+"/checksums.txt"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("downloadBytes error = %v, want context deadline exceeded", err)
+	}
+}
+
+// ─── output truncation ──────────────────────────────────────────────────────
 func TestTruncateTail(t *testing.T) {
 	if got := truncateTail("abc", 10); got != "abc" {
 		t.Errorf("short string changed: %q", got)
@@ -996,6 +1068,20 @@ func TestTruncateTail(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "TAIL") {
 		t.Error("truncation must keep the tail")
+	}
+}
+
+// P3-1: a cut inside a multi-byte rune must skip UTF-8 continuation bytes so
+// the truncated agent output is not invalid UTF-8.
+func TestTruncateTailUTF8Boundary(t *testing.T) {
+	// "prefix" (6 bytes) + emoji (4 bytes) + "tail" (4 bytes) = 14 bytes.
+	// Keeping the last 7 bytes starts at the second byte of the emoji.
+	got := truncateTail("prefix😀tail", 7)
+	if got != "tail" {
+		t.Fatalf("truncateTail = %q, want %q", got, "tail")
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated output is not valid UTF-8: %q", got)
 	}
 }
 

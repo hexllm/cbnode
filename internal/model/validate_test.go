@@ -28,3 +28,22 @@ func TestValidateNodeSpecRejectsSS2022Chacha(t *testing.T) {
 		}
 	}
 }
+
+// P2-20: an invalid listen_ip must be rejected during spec validation instead
+// of silently falling back to the "::" wildcard in the kernel config.
+func TestValidateNodeSpecListenIP(t *testing.T) {
+	kcfg := config.KernelConfig{}
+	for _, ip := range []string{"", "0.0.0.0", "127.0.0.1", "::1", "2001:db8::1"} {
+		if err := ValidateNodeSpec(&NodeSpec{Protocol: "shadowsocks", ListenIP: ip}, kcfg); err != nil {
+			t.Errorf("listen_ip %q must be accepted: %v", ip, err)
+		}
+	}
+	for _, ip := range []string{"localhost", "1.2.3.999", "127.0.0.1:443", "not an ip"} {
+		err := ValidateNodeSpec(&NodeSpec{Protocol: "shadowsocks", ListenIP: ip}, kcfg)
+		if err == nil {
+			t.Errorf("listen_ip %q must be rejected", ip)
+		} else if !strings.Contains(err.Error(), "listen_ip") {
+			t.Errorf("listen_ip %q error must name the field, got %v", ip, err)
+		}
+	}
+}

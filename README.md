@@ -22,7 +22,7 @@ always `singbox`.
   hot reload (see below)
 - **Custom outbounds**: panel-managed chain proxies — `shadowsocks` / `trojan` /
   `anytls` / `snell` verified against sing-box options, plus vmess, vless, socks,
-  http, tuic, hysteria2, naive
+  http, tuic, hysteria2
 - **Remote operations**: unified `agent.op` whitelist (`sysinfo` / `logs` /
   `probe` / `sys_upgrade` / `upgrade` / `reboot` / `uninstall`) over the machine
   WS connection, with SHA256-verified self-upgrade on bare metal
@@ -64,7 +64,9 @@ The installer places `cbnode` in `/usr/local/bin`, writes
 `/etc/cbnode/config.yml` + `/etc/cbnode/credentials.env`, and installs
 `cbnode.service` with `Restart=always`, `RestartSec=3`, `LimitNOFILE=1048576`,
 `After=network-online.target` (which is what makes the remote `upgrade` /
-`reboot` operations work). Health check: `http://127.0.0.1:65530/healthz`.
+`reboot` operations work). The local `http://127.0.0.1:65530/healthz` endpoint is
+a **liveness** probe only (the process is up and serving); it is not a deep
+readiness or kernel-health check.
 
 ### Emergency re-run / rollback
 
@@ -113,7 +115,8 @@ panel:
   url: "https://panel.example.com"
 machine:
   machine_id: 1
-  token_env: MACHINE_TOKEN   # or token: "MACHINE_TOKEN"
+  token_env: MACHINE_TOKEN   # read the token from an env var
+  # token: "literal-machine-token-here"   # literal value, not an env var name
 kernel:
   type: singbox             # legacy, ignored (always sing-box)
   config_dir: /etc/cbnode
@@ -130,19 +133,21 @@ runtime:
 Useful keys:
 
 - `machine.machine_id` — required, positive integer.
-- `machine.token` / `machine.token_env` — required machine token (the
-  installer writes `MACHINE_TOKEN` into `credentials.env`). Environment variable
-  `MACHINE_TOKEN` is also accepted.
+- `machine.token` / `machine.token_env` — required machine token.
+  `token` is the **literal secret value**; `token_env` names an environment
+  variable that holds it (the installer writes `MACHINE_TOKEN` into
+  `credentials.env`). The environment variable `MACHINE_TOKEN` is also accepted.
 - `kernel.config_dir` — working directory for generated state; defaults to the
   config file's directory. Each discovered node gets its own
   `<config_dir>/node-<id>` subdirectory.
 - `kernel.custom_config` — path to a sing-box-native JSON/YAML file merged into
-  the generated config with a narrow, explicit policy: `dns` and `experimental`
-  are **replaced** by the custom value; `outbounds` and `endpoints` are
-  **appended**; `route.rule_set` is **appended** and `route.rules` is
-  **prepended** (custom rules match before panel rules), while other `route`
-  keys override the generated ones. Other top-level sections (for example
-  `inbounds` and `log`) are **not** merged.
+  the generated config with a narrow, explicit policy: `experimental` is
+  **replaced** by the custom value, a custom `dns` section is kept and the
+  generated DNS-unlock servers/rules are **merged into it** when unlock routes
+  exist; `outbounds` and `endpoints` are **appended**; `route.rule_set` is
+  **appended** and `route.rules` is **prepended** (custom rules match before
+  panel rules), while other `route` keys override the generated ones. Other
+  top-level sections (for example `inbounds` and `log`) are **not** merged.
 - `kernel.custom_outbound` / `kernel.custom_route` — raw sing-box-native
   outbound / route rule entries.
 - `cert.cert_mode` — `http` | `dns` | `self` | `file` | `content` | `none`;
@@ -181,7 +186,8 @@ Structured custom route (`custom_route_rules`):
   Invalid/empty values are skipped with a warning — the node keeps running.
 - Match entries may also be `geoip:<code>` / `geosite:<code>` (downloaded as
   remote `.srs` rule_sets from SagerNet/sing-geoip & sing-geosite) or an
-  `http(s)://` URL pointing to a **remote plain-text domain list**.
+  `https://` URL pointing to a **remote plain-text domain list** (plain HTTP is
+  rejected). A single node may reference at most 32 distinct remote lists.
 - Private-IP SSRF blocks always take precedence over unlock `direct` rules.
 
 Remote plain-text lists are managed by the node itself:

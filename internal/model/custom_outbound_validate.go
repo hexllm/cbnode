@@ -64,6 +64,9 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 			}
 		}
 		key := strings.ToLower(tag)
+		if key == "direct" || key == "block" {
+			return fmt.Errorf("custom_outbounds[%d].tag %q must not override the built-in %s outbound", i, tag, key)
+		}
 		if _, exists := seen[key]; exists {
 			return fmt.Errorf("custom_outbounds[%d].tag duplicates %q", i, tag)
 		}
@@ -133,7 +136,7 @@ func validateOutboundSettings(index int, settings map[string]any) error {
 	if len(settings) == 0 {
 		return fmt.Errorf("custom_outbounds[%d].settings is required", index)
 	}
-	for _, reservedKey := range []string{"tag", "type", "protocol", "proxy_tag", "proxyTag"} {
+	for _, reservedKey := range []string{"tag", "type", "protocol", "proxy_tag", "proxyTag", "detour"} {
 		if _, exists := settings[reservedKey]; exists {
 			return fmt.Errorf("custom_outbounds[%d].settings.%s is reserved", index, reservedKey)
 		}

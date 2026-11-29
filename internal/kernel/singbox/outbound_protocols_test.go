@@ -31,6 +31,22 @@ func buildWithOutbounds(t *testing.T, obs []model.OutboundConfig) M {
 	return buildConfig(config.KernelConfig{LogLevel: "info"}, nc, testUsers, kernel.TLSCert{})
 }
 
+func TestCustomOutbound_NormalizesProtocolAndTags(t *testing.T) {
+	cfg := buildWithOutbounds(t, []model.OutboundConfig{{
+		Tag:      "  MyProxy  ",
+		Protocol: " SOCKS ",
+		ProxyTag: " direct ",
+		Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080},
+	}})
+	ob := outboundByTag(t, cfg, "MyProxy")
+	if ob["type"] != "socks" {
+		t.Errorf("protocol = %v, want lowercase socks", ob["type"])
+	}
+	if ob["detour"] != "direct" {
+		t.Errorf("detour = %v, want trimmed direct", ob["detour"])
+	}
+}
+
 func TestCustomOutbound_Shadowsocks(t *testing.T) {
 	oc := model.OutboundConfig{
 		Tag:      "ss-out",

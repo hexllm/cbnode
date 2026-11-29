@@ -37,16 +37,15 @@ The node runs a single sing-box kernel. Supported outbound protocols:
 | hysteria2 | ✅ |
 | anytls | ✅ |
 | snell | ✅ |
-| naive | ✅ |
 
 ## Core Fields
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `tag` | ✅ | Outbound tag, referenced in routes |
-| `protocol` | ✅ | Protocol type |
-| `settings` | ✅ | Protocol-specific configuration |
-| `proxy_tag` | ❌ | Chain to another outbound tag (mapped to sing-box `detour`) |
+| `tag` | ✅ | Outbound tag, referenced in routes. Trimmed; compared case-insensitively. `direct` and `block` are reserved for the built-in outbounds and cannot be overridden. |
+| `protocol` | ✅ | Protocol type (normalized to lowercase) |
+| `settings` | ✅ | Protocol-specific configuration. `tag`, `type`, `protocol`, `proxy_tag`, `proxyTag` and `detour` are reserved keys. |
+| `proxy_tag` | ❌ | Chain to another outbound tag (mapped to sing-box `detour`). Use this instead of a raw `detour` setting so tag existence and cycles are validated. |
 
 ## Best Practices
 

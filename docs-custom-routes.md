@@ -29,7 +29,7 @@
 | Condition | Description | Example |
 |-----------|-------------|---------|
 | `domains` | Exact domain match | `["api.example.com"]` |
-| `domain_suffixes` | Suffix match, `geosite:*`, or remote plain-text domain list `http(s)://` URL | `["example.com", "geosite:netflix", "https://example.com/list.txt"]` |
+| `domain_suffixes` | Suffix match, `geosite:*`, or remote plain-text domain list `https://` URL (HTTPS only) | `["example.com", "geosite:netflix", "https://example.com/list.txt"]` |
 | `ip_cidrs` | IP CIDR ranges | `["10.0.0.0/8"]` |
 | `ports` | Port (single or range) | `["443", "8000-9000"]` |
 | `networks` | Protocol | `["tcp"]` or `["udp"]` |
@@ -49,12 +49,20 @@
 
 1. Non-DNS structured `custom_route_rules` (highest priority)
 2. Raw `custom_routes` (plus static `kernel.custom_route`) — the escape hatch, below structured rules
-3. Built-in private/SSRF blocklist rules, emitted as front blocks (intercepts private IPs — including `0.0.0.0/8`, `::/128`, RFC1918/ULA — before any unlock or panel rule can route them)
-4. Custom DNS-unlock rules (structured `custom_route_rules` with action `dns`), each expanded as `resolve` + SSRF block for the resolved answer + `direct`
-5. Panel `routes` (panel action `dns` rules expand inline to the same `resolve` + SSRF block + `direct` sequence)
+3. Built-in private/SSRF blocklist rules, emitted as front blocks. They cover
+   IPv4 `0.0.0.0/8`, RFC1918, CGNAT, loopback, link-local, documentation
+   (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), benchmarking,
+   multicast (`224.0.0.0/4`) and reserved (`240.0.0.0/4`) ranges, plus IPv6
+   `::/128`, `::1/128`, IPv4-mapped, NAT64 (`64:ff9b::/96`), 6to4
+   (`2002::/16`), ULA, site-local (`fec0::/10`), link-local and multicast
+   (`ff00::/8`)
+4. Structured custom DNS-unlock rules (`custom_route_rules` with action `dns`), each expanded as `resolve` + SSRF block for the resolved answer + `direct`
+5. Panel `routes` (including panel action `dns` unlock rules, which expand inline to the same `resolve` + SSRF block + `direct` sequence)
 
-The private/SSRF blocks therefore run *before* any DNS-unlock or panel route,
-and again immediately after every `resolve`, preventing DNS-rebinding SSRF.
+In other words, structured and raw custom routes are evaluated **before** the
+SSRF block, while panel unlock and panel routes are evaluated **after** it. The
+SSRF block runs again immediately after every DNS `resolve`, so a malicious or
+hijacked unlock DNS answer cannot route a private address (DNS rebinding).
 
 ## Kernel Compatibility
 

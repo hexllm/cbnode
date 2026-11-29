@@ -13,7 +13,6 @@ func OutboundSupportMatrix() map[string]KernelOutboundSupport {
 				"tuic",
 				"hysteria2",
 				"anytls",
-				"naive",
 				"snell",
 			},
 			Features: []string{

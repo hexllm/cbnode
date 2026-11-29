@@ -3,6 +3,7 @@ package singbox
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -247,6 +248,73 @@ func TestRemoteListManager_FetchSuccess(t *testing.T) {
 	url := srv.URL + "/list.txt"
 	m.Sync([]string{url})
 	waitForFileDomains(t, m.Path(url), []string{"example.com", "netflix.com"}, 2*time.Second)
+}
+
+func TestRemoteListManager_RefetchesWhenCacheDeleted(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			w.Write([]byte("first.com\n"))
+			return
+		}
+		w.Write([]byte("second.com\n"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	m := newTestRemoteListManager(dir, 20*time.Millisecond)
+	defer m.Close()
+	url := srv.URL + "/list.txt"
+	m.Sync([]string{url})
+	waitForFileDomains(t, m.Path(url), []string{"first.com"}, 2*time.Second)
+
+	// Wait for the success marker (written after the cache file).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.mu.Lock()
+		done := m.completed[url]
+		m.mu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fetch never marked completed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := os.Remove(m.Path(url)); err != nil {
+		t.Fatalf("delete cache: %v", err)
+	}
+	m.Sync([]string{url})
+	waitForFileDomains(t, m.Path(url), []string{"second.com"}, 2*time.Second)
+	if got := hits.Load(); got < 2 {
+		t.Fatalf("cache deletion must trigger a re-fetch, hits = %d", got)
+	}
+}
+
+func TestRemoteListManager_SyncDeduplicatesAndCapsURLs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	m := newTestRemoteListManager(dir, time.Hour)
+	defer m.Close()
+	urls := make([]string, 0, maxRemoteListURLs+8)
+	for i := 0; i < maxRemoteListURLs+8; i++ {
+		urls = append(urls, fmt.Sprintf("%s/list-%d.txt", srv.URL, i))
+	}
+	urls = append(urls, urls[0]) // duplicate
+	m.Sync(urls)
+
+	m.mu.Lock()
+	active := len(m.active)
+	m.mu.Unlock()
+	if active != maxRemoteListURLs {
+		t.Fatalf("active fetches = %d, want capped at %d", active, maxRemoteListURLs)
+	}
 }
 
 func TestRemoteListManager_RetryThenStop(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +27,11 @@ import (
 // resource in tests.
 func generateSelfSignedPair(t *testing.T, domain string) (certPEM, keyPEM []byte) {
 	t.Helper()
+	return generateSelfSignedPairWithValidity(t, domain, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+}
+
+func generateSelfSignedPairWithValidity(t *testing.T, domain string, notBefore, notAfter time.Time) (certPEM, keyPEM []byte) {
+	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("gen key: %v", err)
@@ -34,8 +40,8 @@ func generateSelfSignedPair(t *testing.T, domain string) (certPEM, keyPEM []byte
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: domain},
 		DNSNames:     []string{domain},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -50,6 +56,23 @@ func generateSelfSignedPair(t *testing.T, domain string) (certPEM, keyPEM []byte
 	}
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	return
+}
+
+// P3-11: a persisted certificate that is already expired must be rejected so
+// self-signed/ACME flows regenerate instead of serving an expired cert.
+func TestValidateKeyPairRejectsExpiredCertificate(t *testing.T) {
+	certPEM, keyPEM := generateSelfSignedPairWithValidity(t, "expired.test",
+		time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour))
+	if err := validateKeyPair(certPEM, keyPEM); err == nil {
+		t.Fatal("expired certificate must be rejected")
+	} else if !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("error must mention expiry, got %v", err)
+	}
+
+	validCert, validKey := generateSelfSignedPair(t, "valid.test")
+	if err := validateKeyPair(validCert, validKey); err != nil {
+		t.Fatalf("valid certificate must be accepted: %v", err)
+	}
 }
 
 // TestLoadPEMFromStorage_RestartScenario simulates the warm-restart bug fix:

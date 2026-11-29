@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 
 	"github.com/hexllm/cbnode/internal/config"
@@ -21,6 +22,13 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 	}
 	if err := validateShadowsocksSpec(n); err != nil {
 		return err
+	}
+	// Reject an invalid listen_ip instead of silently falling back to "::" in
+	// the kernel config: a typo should surface as a validation error.
+	if ip := strings.TrimSpace(n.ListenIP); ip != "" && ip != "0.0.0.0" {
+		if _, err := netip.ParseAddr(ip); err != nil {
+			return fmt.Errorf("listen_ip %q is not a valid IP address", n.ListenIP)
+		}
 	}
 
 	additionalOutboundSources, err := collectAdditionalOutboundTagSources(kcfg.CustomConfig, kcfg.CustomOutbound)

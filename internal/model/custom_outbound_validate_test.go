@@ -82,6 +82,21 @@ func TestValidateCustomOutbounds(t *testing.T) {
 			wantErr: `custom_outbounds[1].tag duplicates "proxy"`,
 		},
 		{
+			name:      "built-in direct tag override rejected case-insensitively",
+			outbounds: []OutboundConfig{{Tag: "Direct", Protocol: "socks", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}}},
+			wantErr:   `must not override the built-in direct outbound`,
+		},
+		{
+			name:      "built-in block tag override rejected",
+			outbounds: []OutboundConfig{{Tag: "BLOCK", Protocol: "socks", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}}},
+			wantErr:   `must not override the built-in block outbound`,
+		},
+		{
+			name:      "detour settings key is reserved",
+			outbounds: []OutboundConfig{{Tag: "proxy", Protocol: "socks", Settings: map[string]any{"detour": "direct", "server": "2.2.2.2", "server_port": 1080}}},
+			wantErr:   "custom_outbounds[0].settings.detour is reserved",
+		},
+		{
 			name:      "self proxy tag",
 			outbounds: []OutboundConfig{{Tag: "proxy", Protocol: "socks", ProxyTag: "proxy", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}}},
 			wantErr:   "custom_outbounds[0].proxy_tag must not reference itself",

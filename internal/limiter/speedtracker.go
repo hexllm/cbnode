@@ -76,6 +76,10 @@ func (t *SpeedTracker) UpdateBuckets() {
 					lim.SetLimit(rate.Limit(bytesPerSec))
 					lim.SetBurst(burst)
 				} else {
+					// Release already-established connections immediately:
+					// tracked connections keep a pointer to this bucket, so
+					// deleting it alone would leave them throttled forever.
+					lim.SetLimit(rate.Inf)
 					delete(t.buckets, user.ID)
 				}
 			}

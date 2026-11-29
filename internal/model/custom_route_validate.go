@@ -122,6 +122,12 @@ func ValidateCustomRouteRules(rules []CustomRouteRule, kernelType string, availa
 		if err := validateNetworks(rule.Match.Networks, fmt.Sprintf("custom_route_rules[%d].match.networks", i)); err != nil {
 			return err
 		}
+		if err := validateCIDRs(rule.Match.IPCIDRs, fmt.Sprintf("custom_route_rules[%d].match.ip_cidrs", i), true); err != nil {
+			return err
+		}
+		if err := validateCIDRs(rule.Match.SourceCIDRs, fmt.Sprintf("custom_route_rules[%d].match.source_cidrs", i), false); err != nil {
+			return err
+		}
 
 		actionType := strings.ToLower(strings.TrimSpace(rule.Action.Type))
 		if actionType == "" {
@@ -222,6 +228,28 @@ func validateNetworks(values []string, field string) error {
 		}
 		if value != "tcp" && value != "udp" {
 			return fmt.Errorf("%s contains unsupported network %q", field, value)
+		}
+	}
+	return nil
+}
+
+// validateCIDRs requires every non-geoip entry to be a valid CIDR prefix.
+// allowGeoip is false for source_cidrs because the compiler emits those
+// entries as literal source_ip_cidr values instead of rule_sets.
+func validateCIDRs(values []string, field string, allowGeoip bool) error {
+	for _, raw := range values {
+		value := strings.TrimSpace(raw)
+		if value == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(value), "geoip:") {
+			if allowGeoip {
+				continue
+			}
+			return fmt.Errorf("%s does not support geoip: entries; use explicit CIDRs", field)
+		}
+		if _, err := netip.ParsePrefix(value); err != nil {
+			return fmt.Errorf("%s contains invalid CIDR %q", field, value)
 		}
 	}
 	return nil

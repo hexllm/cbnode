@@ -8,6 +8,26 @@ import (
 	"github.com/hexllm/cbnode/internal/controlplane"
 )
 
+// P2-1: a node started before the shared WS is available must observe the
+// connection once tryStartWS publishes it (no stale nil client capture).
+func TestMachineNodePushResolvesLateWS(t *testing.T) {
+	o := New(&config.Config{Machine: &config.MachineConfig{}})
+	p := &machineNodePush{nodeID: 1, getWS: o.getWS}
+	if p.IsConnected() {
+		t.Fatal("push adapter must report disconnected before WS starts")
+	}
+	if p.SendDeviceReport(map[int][]string{1: {"1.2.3.4"}}) {
+		t.Fatal("device report must fail without a WS client")
+	}
+
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	o.setWS(ws)
+	if !p.IsConnected() {
+		t.Fatal("push adapter must pick up a WS connected after node start")
+	}
+}
+
 // TestOrchestrator_StopNodesOnlyKeepsWS guards the P1 uninstall/reboot ack
 // ordering at the wiring level: the agent stop callback must stop nodes
 // WITHOUT cancelling the shared WS connection, so terminal agent.ack receipts
@@ -16,7 +36,7 @@ func TestOrchestrator_StopNodesOnlyKeepsWS(t *testing.T) {
 	rec := &ackRecorder{}
 	ws := newConnectedWS(t, rec)
 	o := New(&config.Config{Machine: &config.MachineConfig{}})
-	o.ws = ws
+	o.setWS(ws)
 	o.wsCancel = func() { t.Error("stopNodesOnly must not cancel the shared WS") }
 
 	o.stopNodesOnly()
@@ -32,7 +52,7 @@ func TestOrchestrator_StopAllCancelsWS(t *testing.T) {
 	rec := &ackRecorder{}
 	ws := newConnectedWS(t, rec)
 	o := New(&config.Config{Machine: &config.MachineConfig{}})
-	o.ws = ws
+	o.setWS(ws)
 	cancelled := false
 	o.wsCancel = func() { cancelled = true }
 
