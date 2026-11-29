@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-snell/snellv6"
 	singMetadata "github.com/sagernet/sing/common/metadata"
 
@@ -364,5 +366,27 @@ func TestSnellMultiPSK_UnsafeRawRejected(t *testing.T) {
 	opts.Users = append(opts.Users, SnellMultiUser{Name: "u2", PSK: "22222222-2222-2222-2222-222222222222"})
 	if _, err := NewSnellMultiInbound(context.Background(), nil, nil, "snell-multi", opts); err != nil {
 		t.Fatalf("multi-user default mode should be accepted: %v", err)
+	}
+}
+
+// A saturated handshake semaphore must reject new connections immediately
+// instead of queueing unbounded trial decryptions.
+func TestSnellMultiHandshakeConcurrencyLimit(t *testing.T) {
+	h := &snellMultiInbound{
+		users:        []snellMultiUser{{name: "u1"}},
+		logger:       log.NewNOPFactory().Logger(),
+		handshakeSem: make(chan struct{}, 1),
+	}
+	h.handshakeSem <- struct{}{} // saturate
+
+	client, server := net.Pipe()
+	defer client.Close()
+	closed := false
+	h.NewConnection(context.Background(), server, adapter.InboundContext{}, func(error) { closed = true })
+	if !closed {
+		t.Fatal("saturated handshake semaphore must close the connection via onClose")
+	}
+	if len(h.handshakeSem) != 1 {
+		t.Fatalf("rejected connection must not consume a slot, len=%d", len(h.handshakeSem))
 	}
 }

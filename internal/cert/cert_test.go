@@ -474,3 +474,59 @@ func TestReconfigureBumpsACMEGeneration(t *testing.T) {
 		t.Fatalf("ACME generation not bumped on teardown: got %d", gen)
 	}
 }
+
+// tearDownACME / Stop must cancel the ACME context and stop certmagic's cache
+// maintenance goroutine instead of leaking it.
+func TestTearDownACMECancelsContextAndStopsCache(t *testing.T) {
+	m := NewManager(config.CertConfig{})
+	cache := certmagic.NewCache(certmagic.CacheOptions{
+		GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) {
+			return nil, nil
+		},
+	})
+	canceled := false
+	m.acmeCancel = func() { canceled = true }
+	m.acmeCache = cache
+	m.acmeStarted = true
+	m.magic = certmagic.New(cache, certmagic.Config{})
+
+	m.tearDownACME("none")
+
+	if !canceled {
+		t.Fatal("tearDownACME must cancel acmeCancel")
+	}
+	if m.acmeCancel != nil {
+		t.Fatal("acmeCancel must be cleared")
+	}
+	if m.acmeCache != nil {
+		t.Fatal("acmeCache must be stopped and cleared")
+	}
+	if m.acmeStarted || m.magic != nil {
+		t.Fatal("ACME state must be reset")
+	}
+	if m.HasCert() {
+		t.Fatal("mode none must clear certificate material")
+	}
+}
+
+func TestStopCancelsACME(t *testing.T) {
+	m := NewManager(config.CertConfig{})
+	cache := certmagic.NewCache(certmagic.CacheOptions{
+		GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) {
+			return nil, nil
+		},
+	})
+	canceled := false
+	m.acmeCancel = func() { canceled = true }
+	m.acmeCache = cache
+	m.acmeStarted = true
+
+	m.Stop()
+
+	if !canceled {
+		t.Fatal("Stop must cancel acmeCancel")
+	}
+	if m.acmeCache != nil || m.acmeCancel != nil || m.acmeStarted {
+		t.Fatal("Stop must clear all ACME state")
+	}
+}

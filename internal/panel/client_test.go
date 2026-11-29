@@ -276,3 +276,24 @@ func TestRedactURLErrorMasksToken(t *testing.T) {
 		t.Fatalf("wrapped error not redacted: %s", got)
 	}
 }
+
+// Panels sometimes serialize numeric user fields as strings; GetUsers must use
+// the same weak decoding as the WS sync.users path instead of failing.
+func TestGetUsers_WeakNumericStrings(t *testing.T) {
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"users":[{"id":"7","uuid":"uuid-7","speed_limit":"12","device_limit":"3"}]}`))
+	})
+	defer ts.Close()
+
+	users, err := client.GetUsers()
+	if err != nil {
+		t.Fatalf("GetUsers: %v", err)
+	}
+	if len(users) != 1 {
+		t.Fatalf("users count: got %d", len(users))
+	}
+	if users[0].ID != 7 || users[0].SpeedLimit != 12 || users[0].DeviceLimit != 3 {
+		t.Fatalf("weak decode failed: %#v", users[0])
+	}
+}

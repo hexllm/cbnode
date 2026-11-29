@@ -295,7 +295,7 @@ detect_os() {
     if [ -f /etc/os-release ]; then
         # shellcheck disable=SC1091
         . /etc/os-release
-        OS="$ID"
+        OS="${ID:-unknown}"
     else
         OS="unknown"
     fi
@@ -363,7 +363,30 @@ validate_positive_int() {
     fi
 }
 
+# validate_no_control_chars <label> <value>: reject newlines and other control
+# characters before they are interpolated into YAML / credentials files.
+validate_no_control_chars() {
+    local label="$1"
+    local value="$2"
+    if [[ "$value" == *[[:cntrl:]]* ]]; then
+        log_error "${label} must not contain newlines or control characters"
+        exit 1
+    fi
+}
+
+# yaml_escape <value>: escape a value for a YAML double-quoted scalar.
+yaml_escape() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    printf '%s' "$value"
+}
+
 validate_install_request() {
+    validate_no_control_chars "Panel URL" "$PANEL_URL"
+    validate_no_control_chars "Machine token" "$TOKEN"
+    validate_no_control_chars "GOMEMLIMIT" "$RUNTIME_GOMEMLIMIT"
+
     # Emergency/rollback path: an existing flat config is enough when no
     # deployment arguments were supplied.
     if [ -z "$PANEL_URL" ] && [ -z "$MACHINE_ID" ] && [ -z "$TOKEN" ] && [ -f "$CONFIG_FILE" ]; then
@@ -404,20 +427,14 @@ validate_install_request() {
 }
 
 select_binary_source() {
+    # Only an explicit --binary uses a local file; anything else is downloaded
+    # and SHA256-verified so a stale ./cbnode cannot be silently installed.
     if [ -n "$BINARY_SOURCE" ]; then
         if [ ! -f "$BINARY_SOURCE" ]; then
             log_error "Binary source not found: $BINARY_SOURCE"
             exit 1
         fi
         echo "$BINARY_SOURCE"
-        return
-    fi
-    if [ -f "./cbnode" ]; then
-        echo "./cbnode"
-        return
-    fi
-    if [ -f "./cbnode-linux-${ARCH}" ]; then
-        echo "./cbnode-linux-${ARCH}"
         return
     fi
     echo ""
@@ -571,7 +588,7 @@ render_config() {
         cat <<EOF_CONFIG
 # cbnode single-machine Machine mode configuration
 panel:
-  url: "${PANEL_URL}"
+  url: "$(yaml_escape "$PANEL_URL")"
 machine:
   machine_id: ${MACHINE_ID}
   token_env: MACHINE_TOKEN
@@ -593,7 +610,7 @@ EOF_CONFIG
         if [ "$want_runtime" -eq 1 ]; then
             echo "runtime:"
             if [ -n "$RUNTIME_GOMEMLIMIT" ]; then
-                echo "  gomemlimit: \"${RUNTIME_GOMEMLIMIT}\""
+                echo "  gomemlimit: \"$(yaml_escape "$RUNTIME_GOMEMLIMIT")\""
             fi
             if [[ "$RUNTIME_GOGC" =~ ^[0-9]+$ ]] && [ "$RUNTIME_GOGC" -gt 0 ]; then
                 echo "  gogc: ${RUNTIME_GOGC}"

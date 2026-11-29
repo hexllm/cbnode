@@ -291,3 +291,36 @@ func TestApplyUserDeltaUUIDChangeFallbackFailureKeepsState(t *testing.T) {
 		t.Fatalf("user state must stay unchanged, got %#v", s.lastUsers)
 	}
 }
+
+// An all-empty cert_config (`cert_config: {}`) from the panel must be treated
+// as "no override": the already-loaded certificate survives. Only an explicit
+// cert_mode: "none" may clear it.
+func TestApplyNodeCertEmptyConfigKeepsLoadedCert(t *testing.T) {
+	k := &fakeKernel{}
+	s := newTestService(k)
+	s.cfg = &config.Config{Cert: config.CertConfig{CertMode: "self"}}
+	if _, err := s.cert.Reconfigure(context.Background(), s.cfg.Cert); err != nil {
+		t.Fatalf("Reconfigure(self): %v", err)
+	}
+	if !s.cert.HasCert() {
+		t.Fatal("self-signed cert must be loaded before the empty override")
+	}
+
+	if changed := s.applyNodeCert(context.Background(), &config.CertConfig{}); changed {
+		t.Fatal("empty cert_config must not report a cert change")
+	}
+	if !s.cert.HasCert() {
+		t.Fatal("empty cert_config must not clear the loaded certificate")
+	}
+	if s.cfg.Cert.CertMode != "self" {
+		t.Fatalf("empty cert_config must not overwrite local cert config, got %q", s.cfg.Cert.CertMode)
+	}
+
+	// Explicit none is still honored.
+	if !s.applyNodeCert(context.Background(), &config.CertConfig{CertMode: "none"}) {
+		t.Fatal("explicit cert_mode none must report the cert change")
+	}
+	if s.cert.HasCert() {
+		t.Fatal("explicit cert_mode none must clear the certificate")
+	}
+}

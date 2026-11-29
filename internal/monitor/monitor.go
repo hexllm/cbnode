@@ -117,8 +117,46 @@ func collectNetSpeed() (inSpeed, outSpeed float64) {
 	return inSpeed, outSpeed
 }
 
-// Collect gathers current system metrics
+// collectTTL is how long a Collect() snapshot is reused. Multiple node
+// services and the machine status reporter all call Collect() on independent
+// schedules; without a shared snapshot they would each reset the global
+// network baseline within milliseconds of one another and report garbage
+// speeds. 2s is short enough that per-node metrics stay fresh.
+const collectTTL = 2 * time.Second
+
+var (
+	collectMu      sync.Mutex
+	collectCache   Status
+	collectCacheAt time.Time
+)
+
+// Collect gathers current system metrics.
+//
+// It is safe for concurrent use: collection is serialized and the resulting
+// snapshot is reused for collectTTL, so a burst of callers sees consistent
+// values and cpu.Percent is never invoked concurrently.
 func Collect() Status {
+	collectMu.Lock()
+	defer collectMu.Unlock()
+
+	if !collectCacheAt.IsZero() && time.Since(collectCacheAt) < collectTTL {
+		return cloneStatus(collectCache)
+	}
+
+	collectCache = collectUncached()
+	collectCacheAt = time.Now()
+	return cloneStatus(collectCache)
+}
+
+// cloneStatus copies the snapshot so callers cannot mutate the cached slice.
+func cloneStatus(s Status) Status {
+	if len(s.CPUPerCore) > 0 {
+		s.CPUPerCore = append([]float64(nil), s.CPUPerCore...)
+	}
+	return s
+}
+
+func collectUncached() Status {
 	var s Status
 
 	s.Uptime = uint64(time.Since(startTime).Seconds())

@@ -60,6 +60,7 @@ type Manager struct {
 	mat atomic.Pointer[certMaterial]
 
 	magic           *certmagic.Config
+	acmeCache       *certmagic.Cache
 	renewed         atomic.Bool
 	acmeGen         uint64
 	acmeStarted     bool
@@ -259,6 +260,10 @@ func (m *Manager) tearDownACME(newMode string) {
 		m.acmeCancel()
 		m.acmeCancel = nil
 	}
+	if m.acmeCache != nil {
+		m.acmeCache.Stop()
+		m.acmeCache = nil
+	}
 	m.magic = nil
 	m.acmeStarted = false
 	m.acmeFingerprint = ""
@@ -313,6 +318,20 @@ func resolveModeFor(cfg config.CertConfig) string {
 		return "file"
 	}
 	return "none"
+}
+
+// IsEmptyOverride reports whether cfg carries no override fields at all. An
+// empty cert_config from the panel (e.g. `cert_config: {}`) means "no opinion"
+// and must not be interpreted as an explicit request to clear loaded certs.
+// Only an explicit cert_mode: "none" clears the certificate.
+func IsEmptyOverride(cfg config.CertConfig) bool {
+	return strings.TrimSpace(cfg.CertMode) == "" &&
+		strings.TrimSpace(cfg.Domain) == "" &&
+		strings.TrimSpace(cfg.CertFile) == "" &&
+		strings.TrimSpace(cfg.KeyFile) == "" &&
+		strings.TrimSpace(cfg.CertContent) == "" &&
+		strings.TrimSpace(cfg.KeyContent) == "" &&
+		strings.TrimSpace(cfg.DNSProvider) == ""
 }
 
 // resolveMode returns the effective cert mode, handling backward compat for auto_tls.
@@ -391,9 +410,24 @@ func (m *Manager) startLocked(ctx context.Context) error {
 	}
 }
 
-// Stop is a no-op: certmagic's background goroutine is cancelled via the
-// context passed to ManageAsync.
-func (m *Manager) Stop() {}
+// Stop releases ACME background work: cancels the active obtain/manage
+// context and stops certmagic's cache maintenance goroutines. It takes m.mu so
+// a concurrent Reconfigure cannot race the teardown.
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.acmeCancel != nil {
+		m.acmeCancel()
+		m.acmeCancel = nil
+	}
+	if m.acmeCache != nil {
+		m.acmeCache.Stop()
+		m.acmeCache = nil
+	}
+	m.magic = nil
+	m.acmeStarted = false
+	m.acmeFingerprint = ""
+}
 
 // ─── Mode: file ────────────────────────────────────────────────────────────
 
@@ -616,6 +650,7 @@ func (m *Manager) prepareACME(ctx context.Context) (*acmeRun, error) {
 	// Publish the in-flight instance immediately so a concurrent Reconfigure can
 	// cancel this obtain via tearDownACME.
 	m.magic = magic
+	m.acmeCache = cache
 	m.acmeCancel = acmeCancel
 	m.acmeFingerprint = fingerprint
 	m.acmeStarted = true

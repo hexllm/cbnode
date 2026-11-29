@@ -607,3 +607,39 @@ func TestWSClient_SendDeviceReportReturnsEnqueueStatus(t *testing.T) {
 		}
 	}
 }
+
+// A momentarily full write channel must not drop a synchronous message (e.g.
+// the terminal agent.ack): sendSync waits up to its timeout for capacity.
+func TestSendSyncWaitsForChannelCapacity(t *testing.T) {
+	ws := NewWSClient("ws://example.invalid", "tok", 1, WSClientConfig{}, func(WSEvent) {}, nil, nil)
+	ws.connected.Store(true)
+	ch := make(chan wsMessage)
+	ws.writeMu.Lock()
+	ws.writeCh = ch
+	ws.writeMu.Unlock()
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		msg := <-ch
+		if msg.done != nil {
+			close(msg.done)
+		}
+	}()
+
+	if !ws.sendSync(WSEventAgentAck, json.RawMessage(`{}`), time.Second) {
+		t.Fatal("sendSync must wait for write channel capacity instead of dropping")
+	}
+}
+
+// Without a consumer the enqueue must still give up after the timeout.
+func TestSendSyncTimesOutWhenChannelStuck(t *testing.T) {
+	ws := NewWSClient("ws://example.invalid", "tok", 1, WSClientConfig{}, func(WSEvent) {}, nil, nil)
+	ws.connected.Store(true)
+	ws.writeMu.Lock()
+	ws.writeCh = make(chan wsMessage)
+	ws.writeMu.Unlock()
+
+	if ws.sendSync(WSEventAgentAck, json.RawMessage(`{}`), 20*time.Millisecond) {
+		t.Fatal("sendSync must fail when the write channel stays full")
+	}
+}

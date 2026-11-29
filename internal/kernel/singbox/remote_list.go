@@ -351,10 +351,12 @@ func (m *RemoteListManager) Sync(urls []string) {
 	}
 }
 
-// fetchLoop fetches url immediately and, on failure, retries every retryInterval
-// until success or ctx cancellation. On success it writes the cache and returns
-// (no permanent polling). On failure it keeps an existing cache or writes an empty
-// placeholder so sing-box always has a valid rule_set to load.
+// fetchLoop fetches url immediately and retries every retryInterval until both
+// the fetch and the cache write succeed, or ctx is cancelled. On success it
+// writes the cache and returns (no permanent polling). A successful fetch whose
+// write fails keeps retrying instead of silently leaving a stale/missing cache.
+// On failure it keeps an existing cache or writes an empty placeholder so
+// sing-box always has a valid rule_set to load.
 func (m *RemoteListManager) fetchLoop(ctx context.Context, url, path string) {
 	// The active map is owned by Sync/Close; a completed goroutine leaves its
 	// entry in place so an unchanged URL set is not re-fetched on every reload.
@@ -363,20 +365,21 @@ func (m *RemoteListManager) fetchLoop(ctx context.Context, url, path string) {
 		if err == nil {
 			domains := parseDomainList(data)
 			if werr := writeRuleSetAtomic(path, domainListRuleSetJSON(domains)); werr != nil {
-				nlog.Core().Warn("remote list: write cache failed", "url", url, "error", werr)
+				nlog.Core().Warn("remote list: write cache failed, will retry", "url", url, "error", werr, "retry_interval", m.retryInterval.String())
 			} else {
 				nlog.Core().Info("remote list: fetched", "url", url, "domains", len(domains))
+				return
 			}
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		nlog.Core().Warn("remote list: fetch failed, will retry", "url", url, "error", err, "retry_interval", m.retryInterval.String())
-		// Keep existing cache; only write a placeholder when no cache exists yet.
-		if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
-			if werr := writeRuleSetAtomic(path, domainListRuleSetJSON(nil)); werr != nil {
-				nlog.Core().Warn("remote list: write placeholder failed", "url", url, "error", werr)
+		} else {
+			if ctx.Err() != nil {
+				return
+			}
+			nlog.Core().Warn("remote list: fetch failed, will retry", "url", url, "error", err, "retry_interval", m.retryInterval.String())
+			// Keep existing cache; only write a placeholder when no cache exists yet.
+			if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
+				if werr := writeRuleSetAtomic(path, domainListRuleSetJSON(nil)); werr != nil {
+					nlog.Core().Warn("remote list: write placeholder failed", "url", url, "error", werr)
+				}
 			}
 		}
 		select {

@@ -671,10 +671,12 @@ func (w *WSClient) sendSync(event string, data json.RawMessage, timeout time.Dur
 	if ch == nil {
 		return false
 	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case ch <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping sync message", "event", event)
+	case <-timer.C:
+		nlog.Core().Warn("ws write channel full, dropping sync message", "event", event)
 		return false
 	}
 	select {

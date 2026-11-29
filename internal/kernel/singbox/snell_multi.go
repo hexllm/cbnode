@@ -46,6 +46,11 @@ const (
 	// snellMultiAffinityCap bounds the source-IP -> last-matched-user cache
 	// so scanning bots cannot grow it unboundedly.
 	snellMultiAffinityCap = 1024
+
+	// snellMultiHandshakeConcurrency bounds simultaneous trial-decryption
+	// handshakes. Each one can hold a 128 KiB replay buffer and try every user
+	// PSK, so an unbounded flood would exhaust memory/CPU.
+	snellMultiHandshakeConcurrency = 64
 )
 
 // SnellMultiUser is one enabled panel user. Name is the user UUID (used as
@@ -86,6 +91,10 @@ type snellMultiInbound struct {
 
 	affinityMu sync.RWMutex
 	ipAffinity map[netip.Addr]int
+
+	// handshakeSem caps concurrent trial decryptions; a slot is held for the
+	// whole per-connection handshake and released when NewConnection returns.
+	handshakeSem chan struct{}
 }
 
 type snellMultiUser struct {
@@ -103,10 +112,11 @@ func NewSnellMultiInbound(ctx context.Context, router adapter.Router, logger log
 		return nil, err
 	}
 	h := &snellMultiInbound{
-		Adapter:    inbound.NewAdapter(TypeSnellMulti, tag),
-		router:     uot.NewRouter(router, logger),
-		logger:     logger,
-		ipAffinity: make(map[netip.Addr]int),
+		Adapter:      inbound.NewAdapter(TypeSnellMulti, tag),
+		router:       uot.NewRouter(router, logger),
+		logger:       logger,
+		ipAffinity:   make(map[netip.Addr]int),
+		handshakeSem: make(chan struct{}, snellMultiHandshakeConcurrency),
 	}
 	for _, user := range options.Users {
 		// snell-server v6 rejects PSKs outside 12..255 bytes; a 36-byte
@@ -192,9 +202,30 @@ func (h *snellMultiInbound) NewConnection(ctx context.Context, conn net.Conn, me
 		N.CloseOnHandshakeFailure(conn, onClose, snell.ErrNoUsers)
 		return
 	}
+	// Bound concurrent trial decryption. handshakeSem is nil only for
+	// hand-built test inbounds; production always initialises it in the
+	// constructor. The slot is released at commit (inside the user handler) so
+	// a long-lived Snell v6 reuse session does not pin it, or by the deferred
+	// fallback when the handshake fails.
+	var releaseSlot func()
+	if h.handshakeSem != nil {
+		select {
+		case h.handshakeSem <- struct{}{}:
+			var once sync.Once
+			releaseSlot = func() { once.Do(func() { <-h.handshakeSem }) }
+			defer releaseSlot()
+		default:
+			h.logger.WarnContext(ctx, "snell multi: handshake concurrency limit reached, rejecting connection")
+			N.CloseOnHandshakeFailure(conn, onClose, E.New("snell multi: handshake concurrency limit reached"))
+			return
+		}
+	}
 	rec := newRecordingConn(conn)
 	ctx = adapter.WithContext(ctx, &metadata)
 	ctx = context.WithValue(ctx, snellMultiHandshakeKey{}, rec)
+	if releaseSlot != nil {
+		ctx = context.WithValue(ctx, snellMultiHandshakeReleaseKey{}, releaseSlot)
+	}
 
 	srcIP := metadata.Source.Addr.Unmap()
 	hintIdx, hasHint := h.lookupAffinity(srcIP)
@@ -257,9 +288,17 @@ failed:
 // connection to passthrough before the router touches it.
 type snellMultiHandshakeKey struct{}
 
+// snellMultiHandshakeReleaseKey carries the handshake-semaphore release func
+// for the same path; commit releases the slot as soon as trial decryption is
+// over instead of waiting for a reuse session to end.
+type snellMultiHandshakeReleaseKey struct{}
+
 func commitSnellMultiHandshake(ctx context.Context) {
 	if rec, ok := ctx.Value(snellMultiHandshakeKey{}).(*recordingConn); ok {
 		rec.commit()
+	}
+	if release, ok := ctx.Value(snellMultiHandshakeReleaseKey{}).(func()); ok {
+		release()
 	}
 }
 

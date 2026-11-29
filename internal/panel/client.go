@@ -367,9 +367,15 @@ func (c *Client) GetUsers() ([]User, error) {
 		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
 	}
 
+	var raw map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, fmt.Errorf("decode raw users: %w", err)
+	}
 	var usersResp UsersResponse
-	if err := json.NewDecoder(resp.Body).Decode(&usersResp); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
+	// Use the same weak decoder as the WS sync.users path so panels that send
+	// numbers as strings (id/speed_limit/device_limit) are tolerated.
+	if err := decodeWeakRaw(raw, &usersResp); err != nil {
+		return nil, fmt.Errorf("weak decode users: %w", err)
 	}
 
 	if etag := resp.Header.Get("ETag"); etag != "" {

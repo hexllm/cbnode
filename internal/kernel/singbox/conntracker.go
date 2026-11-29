@@ -121,13 +121,28 @@ func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 
 // SetUserMap replaces the UUID→userID mapping and ensures per-user stats
 // structs exist for all users. Old users that are no longer present keep
-// their stats until their connections drain.
+// their stats while connections are still active or traffic is pending;
+// idle stats with no pending traffic are reclaimed so a long-running node does
+// not accumulate one entry per user ever seen.
 func (t *ConnTracker) SetUserMap(m map[string]int) {
 	t.usersMu.Lock()
 	t.uuidMap = m
+	valid := make(map[int]struct{}, len(m))
 	for _, uid := range m {
+		valid[uid] = struct{}{}
 		if _, ok := t.users[uid]; !ok {
 			t.users[uid] = &userStats{ips: make(map[string]int)}
+		}
+	}
+	for uid, us := range t.users {
+		if _, ok := valid[uid]; ok {
+			continue
+		}
+		us.mu.Lock()
+		idle := us.connCount <= 0
+		us.mu.Unlock()
+		if idle && us.upload.Load() == 0 && us.download.Load() == 0 {
+			delete(t.users, uid)
 		}
 	}
 	t.usersMu.Unlock()

@@ -54,7 +54,13 @@ func main() {
 func runWithReload(initial *config.Config, configPath string) {
 	var healthSrv *http.Server
 	var healthPort int
-	var reloading atomic.Bool
+	var stopping atomic.Bool
+	// stopSigCh stays armed for the whole process so a SIGINT/SIGTERM that
+	// arrives while the reload path is waiting for the old agent to exit is
+	// still observed and aborts the restart.
+	stopSigCh := make(chan os.Signal, 1)
+	signal.Notify(stopSigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(stopSigCh)
 	startHealth := func(port int) {
 		if port <= 0 {
 			// Reset the remembered port so disabling and later re-enabling
@@ -94,11 +100,10 @@ func runWithReload(initial *config.Config, configPath string) {
 	}()
 
 	for cfg := initial; ; {
-		reloading.Store(false)
 		ctx, cancel := context.WithCancel(context.Background())
 
 		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
 		reloadCh := make(chan *config.Config, 1)
 		reloadNotify := make(chan struct{}, 1)
@@ -114,25 +119,49 @@ func runWithReload(initial *config.Config, configPath string) {
 		}
 
 		go func() {
-			select {
-			case sig := <-sigCh:
-				nlog.Core().Info(fmt.Sprintf("received %v, shutting down...", sig))
-				cancel()
-
-				// A real SIGINT/SIGTERM shutdown keeps the second-signal and
-				// 15s force-exit path. Only a hot reload (which also cancels
-				// ctx) makes this goroutine exit early.
+			for {
 				select {
-				case sig = <-sigCh:
-					nlog.Core().Warn("received second signal, forcing exit", "signal", sig)
-					os.Exit(1)
-				case <-time.After(15 * time.Second):
-					nlog.Core().Error("shutdown timed out after 15s, forcing exit")
-					os.Exit(2)
-				case <-reloadNotify:
-				}
-			case <-ctx.Done():
-				if reloading.Load() {
+				case sig := <-sigCh:
+					if sig == syscall.SIGHUP {
+						// SIGHUP only reloads config; the process keeps running.
+						nlog.Core().Info("received SIGHUP, reloading config from disk")
+						newCfg, err := config.Load(configPath)
+						if err != nil {
+							nlog.Core().Error("SIGHUP config reload failed", "error", err)
+							continue
+						}
+						select {
+						case reloadCh <- newCfg:
+						default:
+							nlog.Core().Warn("config reload already pending, ignoring SIGHUP")
+						}
+						continue
+					}
+					nlog.Core().Info(fmt.Sprintf("received %v, shutting down...", sig))
+					stopping.Store(true)
+					cancel()
+
+					// A real SIGINT/SIGTERM shutdown keeps the second-signal and
+					// 15s force-exit path. reloadNotify releases this goroutine
+					// if a hot reload is also in flight.
+					for {
+						select {
+						case sig = <-sigCh:
+							if sig == syscall.SIGHUP {
+								// Config reload is pointless while shutting down.
+								nlog.Core().Info("ignoring SIGHUP during shutdown")
+								continue
+							}
+							nlog.Core().Warn("received second signal, forcing exit", "signal", sig)
+							os.Exit(1)
+						case <-time.After(15 * time.Second):
+							nlog.Core().Error("shutdown timed out after 15s, forcing exit")
+							os.Exit(2)
+						case <-reloadNotify:
+							return
+						}
+					}
+				case <-ctx.Done():
 					return
 				}
 			}
@@ -169,7 +198,6 @@ func runWithReload(initial *config.Config, configPath string) {
 		select {
 		case newCfg = <-reloadCh:
 			nlog.Core().Info("config changed, restarting machine agent...")
-			reloading.Store(true)
 			cancel()
 			select {
 			case reloadNotify <- struct{}{}:
@@ -179,12 +207,23 @@ func runWithReload(initial *config.Config, configPath string) {
 		case <-doneCh:
 		}
 
+		// A SIGINT/SIGTERM that arrived while reloading was waiting for the
+		// old agent to exit must not be followed by a restart.
+		select {
+		case <-stopSigCh:
+			if newCfg != nil {
+				nlog.Core().Info("received termination signal during config reload, stopping")
+			}
+			stopping.Store(true)
+		default:
+		}
+
 		signal.Stop(sigCh)
 		if watcher != nil {
 			watcher.Stop()
 		}
 
-		if newCfg == nil {
+		if newCfg == nil || stopping.Load() {
 			close(errCh)
 			if err := <-errCh; err != nil {
 				os.Exit(1)

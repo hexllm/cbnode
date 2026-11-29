@@ -365,6 +365,12 @@ func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) 
 	if newCfg == nil {
 		return false
 	}
+	// An all-empty cert_config (panel sent `cert_config: {}`) is not an
+	// override: keep the currently loaded certificate instead of letting
+	// Reconfigure fall back to mode "none" and wipe it.
+	if cert.IsEmptyOverride(*newCfg) {
+		return false
+	}
 	cfgCopy := *newCfg
 	cfgCopy.CertDir = s.cfg.Cert.CertDir
 

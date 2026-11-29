@@ -227,3 +227,44 @@ func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 		t.Fatalf("second Write() = (%d, %v), want (0, context canceled)", n, err)
 	}
 }
+
+// Removed users must have their stats reclaimed once idle, otherwise a
+// long-running node leaks one entry per user ever seen.
+func TestConnTrackerSetUserMapReclaimsRemovedUsers(t *testing.T) {
+	tracker := NewConnTracker()
+	tracker.SetUserMap(map[string]int{"uuid-1": 1, "uuid-2": 2})
+	if _, ok := tracker.users[2]; !ok {
+		t.Fatal("stats for user 2 must exist after first SetUserMap")
+	}
+
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	if _, ok := tracker.users[2]; ok {
+		t.Fatal("idle removed user must be reclaimed")
+	}
+	if _, ok := tracker.users[1]; !ok {
+		t.Fatal("active user must be kept")
+	}
+
+	// An active connection keeps the removed user's stats alive.
+	tracker.SetUserMap(map[string]int{"uuid-1": 1, "uuid-2": 2})
+	conn := tracker.RoutedConnection(context.Background(), &testConn{}, testInboundContext("uuid-2", "1.1.1.1"), nil, nil)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	if _, ok := tracker.users[2]; !ok {
+		t.Fatal("removed user with an active connection must keep stats")
+	}
+	conn.Close()
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	if _, ok := tracker.users[2]; ok {
+		t.Fatal("removed user stats must be reclaimed after the last connection drains")
+	}
+
+	// Pending traffic for a removed user must not be dropped before reporting.
+	tracker.usersMu.Lock()
+	tracker.users[3] = &userStats{ips: make(map[string]int)}
+	tracker.users[3].upload.Store(42)
+	tracker.usersMu.Unlock()
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	if _, ok := tracker.users[3]; !ok {
+		t.Fatal("removed user with pending traffic must keep stats")
+	}
+}

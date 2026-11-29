@@ -48,11 +48,13 @@
 ## Application Order
 
 1. Non-DNS structured `custom_route_rules` (highest priority)
-2. Raw `custom_routes`
-3. DNS-unlock `resolve` rules (structured `custom_route_rules` then panel `routes`)
-4. Built-in private/SSRF blocklist rules (intercepts private IPs — including `0.0.0.0/8`, `::/128`, RFC1918/ULA — **after** `resolve` and **before** `direct` to prevent DNS-rebinding SSRF)
-5. DNS-unlock `direct` egress rules
-6. Other panel `routes`
+2. Raw `custom_routes` (plus static `kernel.custom_route`) — the escape hatch, below structured rules
+3. Built-in private/SSRF blocklist rules, emitted as front blocks (intercepts private IPs — including `0.0.0.0/8`, `::/128`, RFC1918/ULA — before any unlock or panel rule can route them)
+4. Custom DNS-unlock rules (structured `custom_route_rules` with action `dns`), each expanded as `resolve` + SSRF block for the resolved answer + `direct`
+5. Panel `routes` (panel action `dns` rules expand inline to the same `resolve` + SSRF block + `direct` sequence)
+
+The private/SSRF blocks therefore run *before* any DNS-unlock or panel route,
+and again immediately after every `resolve`, preventing DNS-rebinding SSRF.
 
 ## Kernel Compatibility
 

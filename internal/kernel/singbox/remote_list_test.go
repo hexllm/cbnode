@@ -3,6 +3,7 @@ package singbox
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -343,5 +344,55 @@ func TestRemoteListManager_PathMatchesCollector(t *testing.T) {
 	url := "https://lists.example.com/stream.text.list"
 	if m.Path(url) != c.remoteListPath(url) {
 		t.Fatalf("manager path %q != collector path %q", m.Path(url), c.remoteListPath(url))
+	}
+}
+
+// A successful fetch whose cache write fails must not end the retry loop: the
+// cached rule_set stays stale until a later write succeeds.
+func TestFetchLoopRetriesAfterWriteFailure(t *testing.T) {
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		io.WriteString(w, "example.com\n")
+	}))
+	defer ts.Close()
+
+	m := NewRemoteListManager(t.TempDir(), 10*time.Millisecond)
+	defer m.Close()
+	m.client = ts.Client()
+	m.allowInsecureHTTP = true
+
+	path := filepath.Join(m.dir, "rulesets", "list.json")
+	// A directory at the target path makes os.Rename fail every time.
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatalf("mkdir target path: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.fetchLoop(ctx, ts.URL+"/list.txt", path)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for hits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if hits.Load() < 2 {
+		t.Fatalf("fetchLoop stopped retrying after write failure, hits=%d", hits.Load())
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove blocking directory: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fetchLoop did not exit after the write finally succeeded")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("rule_set cache was not written: %v", err)
 	}
 }

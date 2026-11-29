@@ -1095,3 +1095,74 @@ func TestAgentOps_RebootFailureAckWhileWSAlive(t *testing.T) {
 	}
 	assertNoExit(t, exits)
 }
+
+func TestMaskSecretsYAMLAndBearer(t *testing.T) {
+	input := "token: yaml-secret\n" +
+		"password: hunter2\n" +
+		"  api_key: abc123\n" +
+		"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature\n" +
+		"level: info\n"
+	out := maskSecrets(input)
+	for _, leaked := range []string{"yaml-secret", "hunter2", "abc123", "eyJhbGciOiJIUzI1NiJ9"} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("masked output leaked %q:\n%s", leaked, out)
+		}
+	}
+	for _, want := range []string{"token: ***", "password: ***", "api_key: ***", "Authorization: Bearer ***"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("masked output missing %q:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(out, "level: info") {
+		t.Errorf("non-secret line must be preserved:\n%s", out)
+	}
+}
+
+// probe must not be usable as an internal port scanner.
+func TestAgentOps_ProbeRejectsNonPublicTargets(t *testing.T) {
+	targets := []string{
+		"127.0.0.1:443",
+		"10.0.0.5",
+		"192.168.1.1:22",
+		"169.254.169.254:80",
+		"[::1]:443",
+		"[fc00::1]:443",
+		"0.0.0.1:80",
+		"[::ffff:127.0.0.1]:443",
+		"[::]:443",
+	}
+	for _, target := range targets {
+		rec := &ackRecorder{}
+		ws := newConnectedWS(t, rec)
+		exits := make(chan int, 4)
+		a := newTestOps(t, ws, "v1.0.0", exits)
+		a.probeDial = func(network, address string, timeout time.Duration) (net.Conn, error) {
+			t.Errorf("target %q: probe dialed non-public %s", target, address)
+			return nil, fmt.Errorf("must not dial")
+		}
+		a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "probe", Params: map[string]any{"target": target}})
+		ack := rec.wait(t, 1)[0]
+		if ack.Status != "failed" || !strings.Contains(ack.Message, "non-public") {
+			t.Errorf("target %q: ack = %+v, want failed mentioning non-public", target, ack)
+		}
+	}
+}
+
+func TestAgentOps_ProbeRejectsDNSResolvedPrivateIP(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.probeResolve = func(ctx context.Context, host string) ([]string, error) {
+		return []string{"127.0.0.1"}, nil
+	}
+	a.probeDial = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		t.Errorf("probe dialed private DNS result %s", address)
+		return nil, fmt.Errorf("must not dial")
+	}
+	a.HandleOp(AgentOpRequest{RequestID: "req-1", Action: "probe", Params: map[string]any{"target": "internal.example.com:443"}})
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "failed" || !strings.Contains(ack.Message, "non-public") {
+		t.Fatalf("probe ack = %+v, want failed mentioning non-public", ack)
+	}
+}

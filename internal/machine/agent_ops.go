@@ -485,16 +485,21 @@ func (a *AgentOps) runLogs(ctx context.Context, req AgentOpRequest) {
 	})
 }
 
-// Secret-masking patterns: key=value (env / slog / URL query) and JSON
-// "key": "value" forms whose key contains token/secret/password/apikey/psk.
+// Secret-masking patterns: key=value (env / slog / URL query), JSON
+// "key": "value", YAML `key: value`, and HTTP Authorization headers. Keys
+// containing token/secret/password/apikey/psk are masked.
 var (
 	secretKVRE   = regexp.MustCompile(`(?i)([a-z0-9_]*(?:token|secret|password|api_?key|psk)[a-z0-9_]*=)[^\s&"']+`)
 	secretJSONRE = regexp.MustCompile(`(?i)("[a-z0-9_]*(?:token|secret|password|api_?key|psk)[a-z0-9_]*"\s*:\s*")[^"]*(")`)
+	secretYAMLRE = regexp.MustCompile(`(?im)^(\s*[a-z0-9_.-]*(?:token|secret|password|api_?key|psk)[a-z0-9_.-]*\s*:\s*)(.+)$`)
+	secretAuthRE = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)\S+`)
 )
 
 func maskSecrets(s string) string {
 	s = secretKVRE.ReplaceAllString(s, "${1}***")
 	s = secretJSONRE.ReplaceAllString(s, "${1}***${2}")
+	s = secretYAMLRE.ReplaceAllString(s, "${1}***")
+	s = secretAuthRE.ReplaceAllString(s, "${1}***")
 	return s
 }
 
@@ -660,6 +665,54 @@ func (a *AgentOps) probeSiteTLS(ctx context.Context, addr string) (time.Duration
 	return time.Since(start), nil
 }
 
+// probeBlockedV4/V6 mirror the kernel's remote-list SSRF policy: a probe must
+// never be usable as an internal port scanner. Loopback, RFC1918, link-local,
+// ULA, unspecified and multicast are also covered by the netip predicates.
+var (
+	probeBlockedV4 = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"), // CGNAT
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"),        // reserved
+		netip.MustParsePrefix("255.255.255.255/32"), // limited broadcast
+	}
+	probeBlockedV6 = []netip.Prefix{
+		netip.MustParsePrefix("64:ff9b::/96"),  // NAT64
+		netip.MustParsePrefix("2001:db8::/32"), // documentation
+	}
+)
+
+// isNonPublicProbeAddr reports whether addr must not be dialed by a probe.
+func isNonPublicProbeAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	// Reject IPv4-mapped IPv6 (::ffff:0:0/96) outright, like the kernel does.
+	if addr.Is4In6() {
+		return true
+	}
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsUnspecified() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() || addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	prefixes := probeBlockedV6
+	if addr.Is4() {
+		prefixes = probeBlockedV4
+	}
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // probeTarget resolves the custom target once, then runs 5 serial TCP connects
 // (1s each, 100ms apart) and reports success/loss and min/avg/max latency.
 func (a *AgentOps) probeTarget(ctx context.Context, target string) (output, message string, ok bool) {
@@ -669,6 +722,9 @@ func (a *AgentOps) probeTarget(ctx context.Context, target string) (output, mess
 	}
 	var ip string
 	if addr, err := netip.ParseAddr(host); err == nil {
+		if isNonPublicProbeAddr(addr) {
+			return "", fmt.Sprintf("refusing to probe non-public address %s", addr), false
+		}
 		ip = addr.String()
 	} else {
 		ips, err := a.probeResolve(ctx, host)
@@ -678,7 +734,17 @@ func (a *AgentOps) probeTarget(ctx context.Context, target string) (output, mess
 		if len(ips) == 0 {
 			return "", "dns lookup returned no addresses", false
 		}
-		ip = ips[0]
+		for _, candidate := range ips {
+			addr, err := netip.ParseAddr(candidate)
+			if err != nil || isNonPublicProbeAddr(addr) {
+				continue
+			}
+			ip = addr.String()
+			break
+		}
+		if ip == "" {
+			return "", fmt.Sprintf("refusing to probe non-public address %s", strings.Join(ips, ", ")), false
+		}
 	}
 	address := net.JoinHostPort(ip, strconv.Itoa(port))
 

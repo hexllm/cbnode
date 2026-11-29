@@ -227,3 +227,31 @@ func TestDecodeWeakRaw_CertConfigLegacyKeys(t *testing.T) {
 		t.Errorf("canonical keys must win, got %+v", nc2.CertConfig)
 	}
 }
+
+// The panel may serialize an unset base_config as [] or null; both must decode
+// to the zero value instead of failing the whole machine-nodes response.
+func TestMachineNodesResponseToleratesEmptyBaseConfig(t *testing.T) {
+	for _, payload := range []string{
+		`{"nodes":[{"id":1,"type":"vmess"}],"base_config":[]}`,
+		`{"nodes":[{"id":1,"type":"vmess"}],"base_config":null}`,
+	} {
+		var out MachineNodesResponse
+		if err := json.Unmarshal([]byte(payload), &out); err != nil {
+			t.Fatalf("unmarshal %s: %v", payload, err)
+		}
+		if len(out.Nodes) != 1 || out.Nodes[0].ID != 1 {
+			t.Fatalf("nodes lost for %s: %#v", payload, out.Nodes)
+		}
+		if out.BaseConfig.PushInterval != 0 || out.BaseConfig.PullInterval != 0 {
+			t.Fatalf("base_config must be zero for %s, got %#v", payload, out.BaseConfig)
+		}
+	}
+
+	var out MachineNodesResponse
+	if err := json.Unmarshal([]byte(`{"base_config":{"push_interval":30,"pull_interval":60}}`), &out); err != nil {
+		t.Fatalf("object base_config: %v", err)
+	}
+	if out.BaseConfig.PushInterval != 30 || out.BaseConfig.PullInterval != 60 {
+		t.Fatalf("object base_config lost: %#v", out.BaseConfig)
+	}
+}

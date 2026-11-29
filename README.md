@@ -135,8 +135,13 @@ Useful keys:
 - `kernel.config_dir` — working directory for generated state; defaults to the
   config file's directory. Each discovered node gets its own
   `<config_dir>/node-<id>` subdirectory.
-- `kernel.custom_config` — path to a sing-box-native JSON/YAML file deep-merged
-  into the generated config (dns, outbounds, route, experimental, ...).
+- `kernel.custom_config` — path to a sing-box-native JSON/YAML file merged into
+  the generated config with a narrow, explicit policy: `dns` and `experimental`
+  are **replaced** by the custom value; `outbounds` and `endpoints` are
+  **appended**; `route.rule_set` is **appended** and `route.rules` is
+  **prepended** (custom rules match before panel rules), while other `route`
+  keys override the generated ones. Other top-level sections (for example
+  `inbounds` and `log`) are **not** merged.
 - `kernel.custom_outbound` / `kernel.custom_route` — raw sing-box-native
   outbound / route rule entries.
 - `cert.cert_mode` — `http` | `dns` | `self` | `file` | `content` | `none`;
