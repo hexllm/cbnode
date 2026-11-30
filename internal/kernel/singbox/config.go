@@ -410,6 +410,10 @@ func compilePanelRouteRuleUnlock(pr model.RouteRule, unlock *dnsUnlockCollector)
 			}
 			continue
 		}
+		if strings.Contains(item, "://") {
+			nlog.Core().Warn("panel route: ignoring URL entry in non-DNS route", "url", item)
+			continue
+		}
 		item = strings.TrimPrefix(item, "*.")
 		if strings.Contains(item, "/") {
 			cidrs = append(cidrs, item)

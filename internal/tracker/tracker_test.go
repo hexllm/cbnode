@@ -421,25 +421,30 @@ func TestFlushTrafficBatchReusesReportIDAfterRestore(t *testing.T) {
 		t.Fatal("expected traffic in first batch")
 	}
 
-	// Simulate a failed report: restore and flush again.
-	tr.RestoreTraffic(first.Traffic)
+	// Simulate a failed report with new traffic arriving before retry:
+	// retry must resend the exact original batch under the original report_id,
+	// leaving new traffic for a subsequent batch with a fresh id.
+	tr.RestoreTrafficBatch(first)
+	tr.Process(map[int][2]int64{1: {15, 25}}, nil, 1)
 	second := tr.FlushTrafficBatch()
 	if second.ReportID != first.ReportID {
 		t.Fatalf("retry report_id = %q, want the original %q", second.ReportID, first.ReportID)
 	}
 	if second.Traffic[1] != first.Traffic[1] {
-		t.Fatalf("retry traffic = %v, want %v", second.Traffic, first.Traffic)
+		t.Fatalf("retry traffic = %v, want immutable %v (must not merge new traffic)", second.Traffic, first.Traffic)
 	}
 
-	// Success clears the key; a new batch gets a fresh id.
+	// Success clears the retry batch; new traffic gets a fresh id.
 	tr.CompleteTrafficReport(second.ReportID)
 	if got := tr.PendingReportID(); got != "" {
 		t.Fatalf("pending report_id after success = %q, want empty", got)
 	}
-	tr.Process(map[int][2]int64{1: {15, 25}}, nil, 1)
 	third := tr.FlushTrafficBatch()
 	if third.ReportID == "" || third.ReportID == first.ReportID {
 		t.Fatalf("new batch report_id = %q, want a fresh non-empty id", third.ReportID)
+	}
+	if third.Traffic[1] != [2]int64{5, 5} {
+		t.Fatalf("new batch traffic = %v, want delta [5 5]", third.Traffic)
 	}
 }
 

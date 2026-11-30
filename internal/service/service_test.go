@@ -362,8 +362,8 @@ func TestValidateTLSRequirementsTrojanUpstreamTLS(t *testing.T) {
 		spec    *model.NodeSpec
 		wantErr bool
 	}{
-		{"no cert config", &model.NodeSpec{Protocol: "trojan", TLS: 1}, true},
-		{"empty cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{}}, true},
+		{"no cert config", &model.NodeSpec{Protocol: "trojan", TLS: 1}, false},
+		{"empty cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{}}, false},
 		{"none cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "none"}}, false},
 		{"self cert mode", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "self"}}, false},
 		{"file mode without paths", &model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "file"}}, true},

@@ -53,10 +53,10 @@ type Tracker struct {
 	// Protected by mu — written by Process, drained by FlushTraffic.
 	pendingTraffic map[int][2]int64
 
-	// pendingReportID is the idempotency key bound to the current traffic
-	// batch. It is generated on the first non-empty flush and only cleared
-	// after a successful report, so retries after RestoreTraffic reuse it.
-	pendingReportID string
+	// retryBatch holds an immutable failed traffic batch with its original
+	// report_id so retries resend the exact same payload and never merge new
+	// traffic under an already-attempted idempotency key.
+	retryBatch *ReportBatch
 
 	// live holds the current snapshot, swapped atomically.
 	// Readers load this pointer without any lock.
@@ -203,33 +203,64 @@ func (t *Tracker) FlushTrafficBatch() ReportBatch {
 
 func (t *Tracker) flushTraffic(withReportID bool) ReportBatch {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if withReportID && t.retryBatch != nil {
+		batch := *t.retryBatch
+		t.retryBatch = nil
+		return batch
+	}
 	data := t.pendingTraffic
 	t.pendingTraffic = make(map[int][2]int64, len(data))
 	reportID := ""
 	if withReportID && len(data) > 0 {
-		if t.pendingReportID == "" {
-			t.pendingReportID = newTrafficReportID()
-		}
-		reportID = t.pendingReportID
+		reportID = newTrafficReportID()
 	}
-	t.mu.Unlock()
 	return ReportBatch{Traffic: data, ReportID: reportID}
 }
 
-// CompleteTrafficReport clears the idempotency key after a successful report.
+// RestoreTrafficBatch stores a failed immutable batch so the next
+// FlushTrafficBatch resends the exact same traffic with its original report_id.
+// If another retry batch is already queued, the incoming traffic is merged back
+// into pendingTraffic so it will be sent under a fresh report_id.
+func (t *Tracker) RestoreTrafficBatch(batch ReportBatch) {
+	if len(batch.Traffic) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if batch.ReportID != "" && t.retryBatch == nil {
+		cp := make(map[int][2]int64, len(batch.Traffic))
+		for uid, d := range batch.Traffic {
+			cp[uid] = d
+		}
+		t.retryBatch = &ReportBatch{Traffic: cp, ReportID: batch.ReportID}
+		return
+	}
+	for uid, d := range batch.Traffic {
+		cur := t.pendingTraffic[uid]
+		cur[0] += d[0]
+		cur[1] += d[1]
+		t.pendingTraffic[uid] = cur
+	}
+}
+
+// CompleteTrafficReport clears the retry batch if it matches reportID.
 func (t *Tracker) CompleteTrafficReport(reportID string) {
 	t.mu.Lock()
-	if t.pendingReportID == reportID {
-		t.pendingReportID = ""
+	if t.retryBatch != nil && t.retryBatch.ReportID == reportID {
+		t.retryBatch = nil
 	}
 	t.mu.Unlock()
 }
 
-// PendingReportID returns the idempotency key bound to the pending batch.
+// PendingReportID returns the idempotency key of a queued retry batch, if any.
 func (t *Tracker) PendingReportID() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.pendingReportID
+	if t.retryBatch != nil {
+		return t.retryBatch.ReportID
+	}
+	return ""
 }
 
 // newTrafficReportID produces a unique batch key. crypto/rand keeps concurrent

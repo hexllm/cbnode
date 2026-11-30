@@ -461,14 +461,17 @@ func TestStartKernelRejectsMissingTLSCert(t *testing.T) {
 	if s.startKernel(&model.NodeSpec{Protocol: "anytls"}, users) {
 		t.Fatal("anytls must not start without a TLS certificate")
 	}
-	if s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 1}, users) {
-		t.Fatal("non-Reality trojan must not start without a TLS certificate")
+	if s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "dns", Domain: "a.example", DNSProvider: "cloudflare"}}, users) {
+		t.Fatal("trojan with local cert_mode must not start without a TLS certificate")
 	}
 	if k.startCalls != 0 {
 		t.Fatalf("kernel.Start must not be called, startCalls=%d", k.startCalls)
 	}
 
-	// Explicit cert_mode none is the documented plaintext/CDN opt-out.
+	// Omitted/empty cert_config or explicit cert_mode none allows upstream CDN/Nginx TLS.
+	if !s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 1}, users) {
+		t.Fatal("trojan without cert_config must be allowed for upstream TLS")
+	}
 	if !s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "none"}}, users) {
 		t.Fatal("trojan with explicit cert_mode none must be allowed to start")
 	}
@@ -485,8 +488,10 @@ func TestRequiresLocalTLS(t *testing.T) {
 	}{
 		{&model.NodeSpec{Protocol: "shadowsocks"}, false},
 		{&model.NodeSpec{Protocol: "anytls"}, true},
-		{&model.NodeSpec{Protocol: "trojan"}, true},
+		{&model.NodeSpec{Protocol: "trojan"}, false},
+		{&model.NodeSpec{Protocol: "trojan", CertConfig: &config.CertConfig{}}, false},
 		{&model.NodeSpec{Protocol: "trojan", CertConfig: &config.CertConfig{CertMode: "none"}}, false},
+		{&model.NodeSpec{Protocol: "trojan", CertConfig: &config.CertConfig{CertMode: "dns"}}, true},
 		{&model.NodeSpec{Protocol: "trojan", TLS: 2}, false},
 	}
 	for _, tc := range cases {

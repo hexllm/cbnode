@@ -280,6 +280,10 @@ func classifyDNSMatch(items []string, asSuffix bool, c *dnsUnlockCollector) dnsM
 			}
 			continue
 		}
+		if strings.Contains(item, "://") {
+			nlog.Core().Warn("dns unlock: ignoring unsupported remote list URL (only https:// is allowed)", "url", item)
+			continue
+		}
 		item = strings.TrimPrefix(item, "*.")
 		item = strings.TrimPrefix(item, ".")
 		if strings.Contains(item, "/") {

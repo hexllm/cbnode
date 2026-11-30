@@ -837,6 +837,9 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		// the kernel again from scratch.
 		s.prepareUserState(users)
 		s.kernel.Stop()
+		if s.tracker != nil {
+			s.tracker.Process(nil, nil, 0)
+		}
 		if s.nodeLog != nil {
 			s.nodeLog.Info("no users left, kernel stopped")
 		}
@@ -955,6 +958,9 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			// an empty inbound (see applyUserUpdate).
 			s.prepareUserState(filtered)
 			s.kernel.Stop()
+			if s.tracker != nil {
+				s.tracker.Process(nil, nil, 0)
+			}
 			if s.nodeLog != nil {
 				s.nodeLog.Info("no users left, kernel stopped")
 			}
@@ -1039,8 +1045,20 @@ func (s *Service) applyChanges(ctx context.Context, configChanged bool) bool {
 	if s.lastConfig == nil || len(s.lastUsers) == 0 {
 		if len(s.lastUsers) == 0 {
 			s.kernel.Stop()
+			if s.tracker != nil {
+				s.tracker.Process(nil, nil, 0)
+			}
 		}
 		return true
+	}
+
+	// Enforce TLS fail-closed on Reload as well as cold start so clearing
+	// certificates on an active AnyTLS/TLS-required Trojan node never reloads
+	// into a plaintext listener.
+	if requiresLocalTLS(s.lastConfig) && (s.cert == nil || !s.cert.TLSCert().HasCert()) {
+		nlog.Core().Error("refusing to reload kernel: protocol requires a TLS certificate but none is loaded",
+			"protocol", s.lastConfig.Protocol, "tls", s.lastConfig.TLS)
+		return false
 	}
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
@@ -1146,9 +1164,9 @@ func (s *Service) pushReportAsync() {
 		if err := s.reportWithContext(context.Background(), payload); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
 			if len(traffic) > 0 {
-				// RestoreTraffic keeps batch.ReportID bound, so the retry
-				// reuses the same idempotency key.
-				s.tracker.RestoreTraffic(traffic)
+				// Re-queue the immutable failed batch so the retry resends the
+				// exact same payload under its original idempotency key.
+				s.tracker.RestoreTrafficBatch(batch)
 			}
 			if aliveIPs != nil {
 				s.tracker.RestoreAliveIPs(tracker.ConsumerReport, aliveIPs)
@@ -1184,9 +1202,9 @@ func (s *Service) pushReportSync() {
 	if err := s.reportWithContext(ctx, payload); err != nil {
 		nlog.Core().Warn("failed to push final report", "error", err)
 		if len(traffic) > 0 {
-			// Keep the batch (and its report_id) for a possible retry
-			// instead of dropping the final traffic on a transient error.
-			s.tracker.RestoreTraffic(traffic)
+			// Keep the immutable failed batch (and its report_id) for a
+			// possible retry instead of dropping the final traffic.
+			s.tracker.RestoreTrafficBatch(batch)
 		}
 		if aliveIPs != nil {
 			s.tracker.RestoreAliveIPs(tracker.ConsumerReport, aliveIPs)
@@ -1392,7 +1410,13 @@ func requiresLocalTLS(spec *model.NodeSpec) bool {
 		if spec.TLS == 2 {
 			return false
 		}
-		if spec.CertConfig != nil && strings.ToLower(strings.TrimSpace(spec.CertConfig.CertMode)) == "none" {
+		// Trojan may terminate TLS upstream (CDN/Nginx) when panel omits
+		// cert_config or explicitly sets cert_mode to empty/"none".
+		if spec.CertConfig == nil {
+			return false
+		}
+		mode := strings.ToLower(strings.TrimSpace(spec.CertConfig.CertMode))
+		if mode == "" || mode == "none" {
 			return false
 		}
 		return true
@@ -1408,13 +1432,13 @@ func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert) error {
 		needsCert = true
 	case "trojan":
 		if spec.TLS != 2 {
-			// Trojan may terminate TLS upstream (CDN/Nginx), but only when
-			// the panel explicitly opts out with cert_mode == "none".
+			// Trojan may terminate TLS upstream (CDN/Nginx) when panel omits
+			// cert_config or leaves cert_mode empty/"none".
 			mode := ""
 			if spec.CertConfig != nil {
 				mode = strings.ToLower(strings.TrimSpace(spec.CertConfig.CertMode))
 			}
-			if mode != "none" {
+			if mode != "" && mode != "none" {
 				needsCert = true
 			}
 		}
