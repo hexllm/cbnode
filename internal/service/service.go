@@ -1212,6 +1212,19 @@ func (s *Service) pushReportSync() {
 		return
 	}
 	s.tracker.CompleteTrafficReport(batch.ReportID)
+
+	// If the first flush drained a queued retryBatch, any newer deltas that
+	// accumulated in pendingTraffic while the retry was waiting must also be
+	// flushed under a fresh report_id before the service exits.
+	if next := s.tracker.FlushTrafficBatch(); len(next.Traffic) > 0 {
+		nextPayload := s.buildReportPayload(next.Traffic, next.ReportID, nil, online, status, metrics)
+		if err := s.reportWithContext(ctx, nextPayload); err != nil {
+			nlog.Core().Warn("failed to push final pending report", "error", err)
+			s.tracker.RestoreTrafficBatch(next)
+			return
+		}
+		s.tracker.CompleteTrafficReport(next.ReportID)
+	}
 }
 
 // buildMetrics aggregates node-level metrics to be reported to the panel.

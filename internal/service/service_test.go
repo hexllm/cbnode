@@ -510,12 +510,14 @@ func TestComputeConfigHashNormalizesEmptySlices(t *testing.T) {
 type recordingSink struct {
 	*fakeSource
 	payload     controlplane.ReportPayload
+	payloads    []controlplane.ReportPayload
 	contextSeen bool
 }
 
 func (r *recordingSink) ReportWithContext(ctx context.Context, payload controlplane.ReportPayload) error {
 	_, r.contextSeen = ctx.Deadline()
 	r.payload = payload
+	r.payloads = append(r.payloads, payload)
 	return nil
 }
 func (r *recordingSink) SupportsReporting() bool { return true }
@@ -547,5 +549,34 @@ func TestPushReportSyncUsesTimeoutAndReportID(t *testing.T) {
 	}
 	if got := tr.PendingReportID(); got != "" {
 		t.Fatalf("successful report must clear the pending report_id, got %q", got)
+	}
+}
+
+func TestPushReportSyncFlushesRetryAndPendingBatches(t *testing.T) {
+	sink := &recordingSink{fakeSource: &fakeSource{}}
+	tr := tracker.New()
+	tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+	failed := tr.FlushTrafficBatch()
+	tr.RestoreTrafficBatch(failed)
+	tr.Process(map[int][2]int64{1: {15, 25}}, nil, 1)
+
+	s := &Service{
+		kernel:       &fakeKernel{},
+		tracker:      tr,
+		speedTracker: limiter.NewSpeedTracker(limiter.New()),
+		source:       sink.fakeSource,
+		sink:         sink,
+	}
+
+	s.pushReportSync()
+
+	if len(sink.payloads) != 2 {
+		t.Fatalf("payload count = %d, want 2 (retry batch + pending batch)", len(sink.payloads))
+	}
+	if sink.payloads[0].ReportID != failed.ReportID || sink.payloads[0].Traffic[1] != [2]int64{10, 20} {
+		t.Fatalf("first payload = %+v, want retry batch %+v", sink.payloads[0], failed)
+	}
+	if sink.payloads[1].ReportID == "" || sink.payloads[1].ReportID == failed.ReportID || sink.payloads[1].Traffic[1] != [2]int64{5, 5} {
+		t.Fatalf("second payload = %+v, want fresh report_id with delta [5 5]", sink.payloads[1])
 	}
 }
