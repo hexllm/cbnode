@@ -308,7 +308,6 @@ func TestValidate_NegativeInternalIntervals(t *testing.T) {
 		{"ws-handshake", func(c *Config) { c.WS.HandshakeTimeout = -1 }, "ws.handshake_timeout must not be negative"},
 		{"ws-backoff", func(c *Config) { c.WS.BackoffInitial = -1 }, "ws.backoff_initial must not be negative"},
 		{"ws-backoff-max", func(c *Config) { c.WS.BackoffMax = -1 }, "ws.backoff_max must not be negative"},
-		{"ws-discovery", func(c *Config) { c.WS.DiscoveryInterval = -1 }, "ws.discovery_interval must not be negative"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

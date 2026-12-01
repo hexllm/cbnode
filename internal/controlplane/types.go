@@ -25,8 +25,7 @@ type Event struct {
 }
 
 type StatusChange struct {
-	Connected   bool
-	NeedsResync bool
+	Connected bool
 }
 
 type APIMetrics struct {
@@ -73,17 +72,14 @@ type PushClient interface {
 type Source interface {
 	Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (Bootstrap, error)
 	Poll(ctx context.Context) (Snapshot, error)
-	Discover(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (PushClient, error)
 	Metrics() APIMetrics
 	SupportsPolling() bool
-	SupportsDiscovery() bool
 }
 
 type Sink interface {
 	Report(payload ReportPayload) error
 	ReportDevices(push PushClient, devices map[int][]string) bool
 	SupportsReporting() bool
-	SupportsDeviceReports() bool
 }
 
 type ControlPlane interface {

@@ -1266,3 +1266,92 @@ func TestBuildRoutes_CustomRuleNetworksLowercased(t *testing.T) {
 		t.Fatalf("network = %v, want [tcp udp]", networks)
 	}
 }
+
+func TestOutboundSettingsNormalized(t *testing.T) {
+	m := outboundConfigToSingbox(model.OutboundConfig{
+		Tag:      "  Exit  ",
+		Protocol: " SOCKS ",
+		Settings: map[string]any{
+			"server":     "1.2.3.4",
+			"serverPort": "1080",
+			"privateKey": "pk",
+		},
+	})
+	assertMapValue(t, m, "tag", "exit")
+	assertMapValue(t, m, "server_port", 1080)
+	assertMapValue(t, m, "private_key", "pk")
+	if _, ok := m["serverPort"]; ok {
+		t.Fatal("camelCase serverPort leaked into sing-box config")
+	}
+}
+
+func TestSplitGeoEntriesTrimsAndDropsEmpty(t *testing.T) {
+	plain, tags := splitGeoEntries([]string{"", "  ", " example.com ", "GEOIP:CN"})
+	if len(plain) != 1 || plain[0] != "example.com" {
+		t.Fatalf("plain = %#v, want [example.com]", plain)
+	}
+	if len(tags) != 1 || tags[0] != "geoip-cn" {
+		t.Fatalf("tags = %#v, want [geoip-cn]", tags)
+	}
+}
+
+func TestSplitPortsFormatsRanges(t *testing.T) {
+	ports, ranges := splitPorts([]string{"443", "8000 - 9000", " ", "1000-2000"})
+	if len(ports) != 1 || ports[0] != 443 {
+		t.Fatalf("ports = %#v, want [443]", ports)
+	}
+	if len(ranges) != 2 || ranges[0] != "8000:9000" || ranges[1] != "1000:2000" {
+		t.Fatalf("ranges = %#v, want [8000:9000 1000:2000]", ranges)
+	}
+}
+
+func TestBuildRoutes_DNSActionKeepsAndMatchers(t *testing.T) {
+	rules := buildRoutes(nil, []model.CustomRouteRule{{
+		Match: model.RouteMatch{
+			DomainSuffixes: []string{"x.example"},
+			SourceCIDRs:    []string{"10.0.0.0/8"},
+			Ports:          []string{"443"},
+		},
+		Action: model.RouteAction{Type: "dns", Target: "1.2.3.4"},
+	}}, nil)
+	compiled, ok := rules["rules"].([]M)
+	if !ok {
+		t.Fatalf("rules = %#v", rules["rules"])
+	}
+	found := false
+	for _, r := range compiled {
+		if r["outbound"] == "direct" && r["domain_suffix"] != nil {
+			found = true
+			if r["source_ip_cidr"] == nil || r["port"] == nil {
+				t.Fatalf("dns direct rule lost AND matchers: %#v", r)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("dns direct rule with domain_suffix not found")
+	}
+}
+
+func TestBuildRoutes_StructuredRemoteListURL(t *testing.T) {
+	rules := buildRoutes(nil, []model.CustomRouteRule{{
+		Match:  model.RouteMatch{DomainSuffixes: []string{"https://example.com/list.txt"}},
+		Action: model.RouteAction{Type: "direct"},
+	}}, nil)
+	compiled, ok := rules["rules"].([]M)
+	if !ok {
+		t.Fatalf("rules = %#v", rules["rules"])
+	}
+	found := false
+	for _, r := range compiled {
+		if rs, ok := r["rule_set"].([]string); ok {
+			for _, tag := range rs {
+				if strings.HasPrefix(tag, "remote-list-") {
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("remote list URL was not compiled to a rule_set")
+	}
+}

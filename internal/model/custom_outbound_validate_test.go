@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestValidateCustomOutbounds(t *testing.T) {
+func TestValidateCustomOutboundsForKernel(t *testing.T) {
 	tests := []struct {
 		name      string
 		outbounds []OutboundConfig

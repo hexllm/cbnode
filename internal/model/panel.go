@@ -29,12 +29,8 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 	var multiplex *MultiplexConfig
 	if nc.Multiplex != nil {
 		multiplex = &MultiplexConfig{
-			Enabled:        nc.Multiplex.Enabled,
-			Protocol:       nc.Multiplex.Protocol,
-			MaxConnections: nc.Multiplex.MaxConnections,
-			MinStreams:     nc.Multiplex.MinStreams,
-			MaxStreams:     nc.Multiplex.MaxStreams,
-			Padding:        nc.Multiplex.Padding,
+			Enabled: nc.Multiplex.Enabled,
+			Padding: nc.Multiplex.Padding,
 		}
 		if nc.Multiplex.Brutal != nil {
 			multiplex.Brutal = &BrutalConfig{

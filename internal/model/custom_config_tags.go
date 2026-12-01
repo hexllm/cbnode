@@ -67,7 +67,7 @@ func collectCustomConfigOutboundTagSources(path string) ([]outboundTagSource, er
 		}
 	}
 
-	items, ok := toSliceOfMaps(decoded["outbounds"])
+	items, ok := ToSliceOfMaps(decoded["outbounds"])
 	if !ok {
 		return nil, nil
 	}
@@ -83,7 +83,7 @@ func collectCustomConfigOutboundTagSources(path string) ([]outboundTagSource, er
 	return sources, nil
 }
 
-func toSliceOfMaps(v any) ([]map[string]any, bool) {
+func ToSliceOfMaps(v any) ([]map[string]any, bool) {
 	if v == nil {
 		return nil, false
 	}
@@ -91,7 +91,7 @@ func toSliceOfMaps(v any) ([]map[string]any, bool) {
 	case []any:
 		result := make([]map[string]any, 0, len(items))
 		for _, item := range items {
-			mapped, ok := toMap(item)
+			mapped, ok := ToMap(item)
 			if ok {
 				result = append(result, mapped)
 			}
@@ -104,7 +104,7 @@ func toSliceOfMaps(v any) ([]map[string]any, bool) {
 	}
 }
 
-func toMap(v any) (map[string]any, bool) {
+func ToMap(v any) (map[string]any, bool) {
 	switch mapped := v.(type) {
 	case map[string]any:
 		return mapped, true

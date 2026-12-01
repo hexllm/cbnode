@@ -39,10 +39,16 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 	// Static outbounds from local config file
 	for _, co := range kcfg.CustomOutbound {
 		tag, _ := co["tag"].(string)
-		if tag != "" {
-			tags[strings.ToLower(tag)] = true
+		raw := make(M, len(co))
+		for k, v := range co {
+			raw[k] = v
 		}
-		outbounds = append(outbounds, M(co))
+		if tag != "" {
+			tag = strings.ToLower(strings.TrimSpace(tag))
+			raw["tag"] = tag
+			tags[tag] = true
+		}
+		outbounds = append(outbounds, raw)
 	}
 
 	// Add default outbounds only if not already defined
@@ -224,8 +230,8 @@ func geoRuleSetDefinition(tag string) M {
 // protocol-specific fields sit at the top level alongside "type" and "tag".
 func outboundConfigToSingbox(oc model.OutboundConfig) M {
 	protocol := strings.ToLower(strings.TrimSpace(oc.Protocol))
-	tag := strings.TrimSpace(oc.Tag)
-	proxyTag := strings.TrimSpace(oc.ProxyTag)
+	tag := strings.ToLower(strings.TrimSpace(oc.Tag))
+	proxyTag := strings.ToLower(strings.TrimSpace(oc.ProxyTag))
 	m := M{
 		"type": protocol,
 		"tag":  tag,
@@ -234,11 +240,12 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 	// Transform common protocol keys to sing-box native format.
 	// wireguard outbounds were removed in sing-box 1.14 (endpoint-only); the
 	// validation layer rejects them, so no wireguard transform remains here.
+	settings := normalizeOutboundSettings(oc.Settings)
 	if protocol == "snell" {
 		// sing-box SnellOutboundOptions is flat (server/server_port/psk/version
 		// plus v4 obfs_mode/obfs_host or v6 mode). Normalize version to an int so
 		// panel JSON numbers (float64) marshal as a clean integer.
-		for k, v := range oc.Settings {
+		for k, v := range settings {
 			if k == "version" {
 				m["version"] = normalizeSnellVersion(v)
 				continue
@@ -246,7 +253,7 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 			m[k] = v
 		}
 	} else {
-		for k, v := range oc.Settings {
+		for k, v := range settings {
 			m[k] = v
 		}
 	}
@@ -257,6 +264,62 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 		m["detour"] = proxyTag
 	}
 	return m
+}
+
+// normalizeOutboundSettings normalizes panel wire aliases (camelCase) and
+// coerces string ports to int so sing-box's typed decoder accepts them.
+func normalizeOutboundSettings(settings map[string]any) M {
+	out := make(M, len(settings))
+	for k, v := range settings {
+		switch k {
+		case "serverPort":
+			k = "server_port"
+		case "privateKey":
+			k = "private_key"
+		case "secretKey":
+			k = "secret_key"
+		}
+		if k == "server_port" {
+			if port, ok := coercePort(v); ok {
+				v = port
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func coercePort(v any) (int, bool) {
+	switch t := v.(type) {
+	case int:
+		return t, true
+	case int32:
+		return int(t), true
+	case int64:
+		return int(t), true
+	case float64:
+		if t == float64(int(t)) {
+			return int(t), true
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(t)); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// normalizeStrings trims entries and drops empty ones. Used for match lists
+// that may arrive from a textarea with blank lines.
+func normalizeStrings(src []string) []string {
+	out := make([]string, 0, len(src))
+	for _, v := range src {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // normalizeSnellVersion coerces a panel-provided snell version (int/float64/
@@ -423,12 +486,12 @@ func compilePanelRouteRuleUnlock(pr model.RouteRule, unlock *dnsUnlockCollector)
 	}
 
 	outbound := "block"
-	switch pr.Action {
+	switch strings.ToLower(strings.TrimSpace(pr.Action)) {
 	case "direct":
 		outbound = "direct"
 	case "proxy":
-		if pr.ActionValue != "" {
-			outbound = pr.ActionValue
+		if v := strings.ToLower(strings.TrimSpace(pr.ActionValue)); v != "" {
+			outbound = v
 		}
 	}
 
@@ -473,10 +536,51 @@ func geoRuleSetTag(item string) (string, bool) {
 	return "", false
 }
 
+// splitGeoAndRemoteLists partitions domain matchers into plain entries,
+// geo rule_set tags and downloaded remote-list rule_set tags.
+func splitGeoAndRemoteLists(values []string, unlock *dnsUnlockCollector) (plain, tags []string) {
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if tag, isGeo := geoRuleSetTag(v); isGeo {
+			if tag != "" {
+				tags = append(tags, tag)
+			}
+			continue
+		}
+		if isRemoteListURL(v) {
+			if tag := unlock.addRemoteList(v); tag != "" {
+				tags = append(tags, tag)
+			}
+			continue
+		}
+		plain = append(plain, v)
+	}
+	return plain, tags
+}
+
+// normalizeNetworks lower-cases network names and drops empty entries.
+func normalizeNetworks(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 // splitGeoEntries partitions match values into plain entries and rule_set
 // tags extracted from geoip:/geosite: entries (empty codes are dropped).
 func splitGeoEntries(values []string) (plain, tags []string) {
 	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
 		if tag, isGeo := geoRuleSetTag(v); isGeo {
 			if tag != "" {
 				tags = append(tags, tag)
@@ -504,6 +608,10 @@ func compileCustomRouteRuleUnlock(rule model.CustomRouteRule, unlock *dnsUnlockC
 		m := classifyDNSMatch(rule.Match.Domains, false, unlock)
 		m = mergeDNSMatch(m, classifyDNSMatch(rule.Match.DomainSuffixes, true, unlock))
 		m = mergeDNSMatch(m, classifyDNSMatch(rule.Match.IPCIDRs, true, unlock))
+		m.ports, m.portRanges = splitPorts(rule.Match.Ports)
+		m.networks = normalizeNetworks(rule.Match.Networks)
+		m.sourceCIDRs = normalizeStrings(rule.Match.SourceCIDRs)
+		m.sourcePorts, m.sourcePortRanges = splitPorts(rule.Match.SourcePorts)
 		return compileDNSUnlockMatch(m, target, unlock)
 	}
 
@@ -513,8 +621,8 @@ func compileCustomRouteRuleUnlock(rule model.CustomRouteRule, unlock *dnsUnlockC
 	// semantics: sing-box ANDs distinct keys inside a single rule (values
 	// within one key stay OR). Splitting each field into its own rule would
 	// turn e.g. {ip_cidrs, ports:["443"]} into "all port-443 traffic".
-	domains, domainTags := splitGeoEntries(rule.Match.Domains)
-	suffixes, suffixTags := splitGeoEntries(rule.Match.DomainSuffixes)
+	domains, domainTags := splitGeoAndRemoteLists(rule.Match.Domains, unlock)
+	suffixes, suffixTags := splitGeoAndRemoteLists(rule.Match.DomainSuffixes, unlock)
 	cidrs, cidrTags := splitGeoEntries(rule.Match.IPCIDRs)
 	ruleSets := append(append(append([]string{}, domainTags...), suffixTags...), cidrTags...)
 
@@ -530,19 +638,13 @@ func compileCustomRouteRuleUnlock(rule model.CustomRouteRule, unlock *dnsUnlockC
 		}
 	}
 	if len(rule.Match.Networks) > 0 {
-		networks := make([]string, 0, len(rule.Match.Networks))
-		for _, n := range rule.Match.Networks {
-			n = strings.ToLower(strings.TrimSpace(n))
-			if n != "" {
-				networks = append(networks, n)
-			}
-		}
+		networks := normalizeNetworks(rule.Match.Networks)
 		if len(networks) > 0 {
 			andFields["network"] = networks
 		}
 	}
 	if len(rule.Match.SourceCIDRs) > 0 {
-		andFields["source_ip_cidr"] = copyStrings(rule.Match.SourceCIDRs)
+		andFields["source_ip_cidr"] = normalizeStrings(rule.Match.SourceCIDRs)
 	}
 	if len(rule.Match.SourcePorts) > 0 {
 		ports, portRanges := splitPorts(rule.Match.SourcePorts)
@@ -615,7 +717,16 @@ func splitPorts(values []string) ([]int, []string) {
 			continue
 		}
 		if strings.ContainsAny(value, ":-") {
-			ranges = append(ranges, strings.ReplaceAll(value, "-", ":"))
+			parts := strings.FieldsFunc(value, func(r rune) bool { return r == ':' || r == '-' })
+			if len(parts) == 2 {
+				start := strings.TrimSpace(parts[0])
+				end := strings.TrimSpace(parts[1])
+				if start != "" && end != "" {
+					ranges = append(ranges, start+":"+end)
+					continue
+				}
+			}
+			ranges = append(ranges, value)
 			continue
 		}
 		if port, err := strconv.Atoi(value); err == nil {
@@ -897,14 +1008,15 @@ func buildSnell(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 }
 
 func applyTransport(base M, nc *model.NodeSpec) {
-	if nc.Network == "" || nc.Network == "tcp" {
+	network := strings.ToLower(strings.TrimSpace(nc.Network))
+	if network == "" || network == "tcp" {
 		return
 	}
 
-	transport := M{"type": nc.Network}
+	transport := M{"type": network}
 
 	if nc.NetworkSettings != nil {
-		switch nc.Network {
+		switch network {
 		case "ws":
 			if v, ok := nc.NetworkSettings["path"]; ok {
 				transport["path"] = v

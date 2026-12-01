@@ -21,9 +21,10 @@ type SpeedTracker struct {
 	buckets map[int]*rate.Limiter // userID → shared rate limiter
 	uuidMap map[string]int        // UUID → userID
 
-	// Fast-path: when no users have a speed limit, GetLimiter returns nil
-	// immediately without any map lookup.
-	hasLimits atomic.Bool
+	// Metrics: hasLimits is derived from configured limits, not from the
+	// number of live buckets, so it is correct before the first connection.
+	hasLimits    atomic.Bool
+	limitedUsers atomic.Int64
 
 	// Optional callback for logging
 	logFunc SpeedTrackerLogCallback
@@ -58,6 +59,7 @@ func (t *SpeedTracker) UpdateBuckets() {
 
 		newUUIDMap := make(map[string]int, len(currentUsers))
 		activeIDs := make(map[int]struct{}, len(currentUsers))
+		limitedCount := 0
 
 		for _, user := range currentUsers {
 			activeIDs[user.ID] = struct{}{}
@@ -65,23 +67,28 @@ func (t *SpeedTracker) UpdateBuckets() {
 				newUUIDMap[user.UUID] = user.ID
 			}
 
-			// Update existing limiter if speed changed
-			if lim, ok := t.buckets[user.ID]; ok {
-				if user.SpeedLimit > 0 {
-					bytesPerSec := int(user.SpeedLimit) * 1_000_000 / 8
-					burst := bytesPerSec
-					if burst < 64*1024 {
-						burst = 64 * 1024
-					}
+			// Create or update the bucket for every configured limit. Creating
+			// eagerly (instead of only on first connection) ensures a user who
+			// already has established connections starts being limited as soon
+			// as the panel enables the limit.
+			if user.SpeedLimit > 0 {
+				if user.UUID != "" {
+					limitedCount++
+				}
+				bytesPerSec := int(user.SpeedLimit) * 1_000_000 / 8
+				burst := bytesPerSec
+				if lim, ok := t.buckets[user.ID]; ok {
 					lim.SetLimit(rate.Limit(bytesPerSec))
 					lim.SetBurst(burst)
 				} else {
-					// Release already-established connections immediately:
-					// tracked connections keep a pointer to this bucket, so
-					// deleting it alone would leave them throttled forever.
-					lim.SetLimit(rate.Inf)
-					delete(t.buckets, user.ID)
+					t.buckets[user.ID] = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
 				}
+			} else if lim, ok := t.buckets[user.ID]; ok {
+				// Release already-established connections immediately:
+				// tracked connections resolve the bucket on every I/O, so an
+				// infinite limiter would otherwise keep them throttled.
+				lim.SetLimit(rate.Inf)
+				delete(t.buckets, user.ID)
 			}
 		}
 
@@ -93,7 +100,8 @@ func (t *SpeedTracker) UpdateBuckets() {
 		}
 
 		t.uuidMap = newUUIDMap
-		t.hasLimits.Store(len(t.buckets) > 0)
+		t.hasLimits.Store(limitedCount > 0)
+		t.limitedUsers.Store(int64(limitedCount))
 	}()
 
 	if t.logFunc != nil {
@@ -129,9 +137,6 @@ func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
 	// Create limiter on-demand
 	bytesPerSec := int(u.SpeedLimit) * 1_000_000 / 8
 	burst := bytesPerSec
-	if burst < 64*1024 {
-		burst = 64 * 1024
-	}
 
 	lim := rate.NewLimiter(rate.Limit(bytesPerSec), burst)
 
@@ -153,9 +158,7 @@ func (t *SpeedTracker) HasLimits() bool {
 	return t.hasLimits.Load()
 }
 
-// LimitedUserCount returns the number of users with active speed limits.
+// LimitedUserCount returns the number of users with a configured speed limit.
 func (t *SpeedTracker) LimitedUserCount() int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return len(t.buckets)
+	return int(t.limitedUsers.Load())
 }

@@ -279,8 +279,6 @@ func TestTrackTickerConsumesCertRenewed(t *testing.T) {
 	s := newTestService(k)
 	s.cfg = &config.Config{}
 	s.cfg.Node.TrackInterval = 1
-	s.cfg.Node.PushInterval = 3600
-	s.cfg.Node.PullInterval = 3600
 	s.cfg.Node.DeviceReportInterval = 3600
 	s.tracker = tracker.New()
 	nc := &model.NodeSpec{Protocol: "trojan", ServerPort: 443, CertConfig: &config.CertConfig{CertMode: "self"}}

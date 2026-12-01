@@ -215,13 +215,9 @@ type NodeConfig struct {
 }
 
 type MultiplexConfig struct {
-	Enabled        bool          `json:"enabled"`
-	Protocol       string        `json:"protocol"`
-	MaxConnections int           `json:"max_connections"`
-	MinStreams     int           `json:"min_streams"`
-	MaxStreams     int           `json:"max_streams"`
-	Padding        bool          `json:"padding"`
-	Brutal         *BrutalConfig `json:"brutal,omitempty"`
+	Enabled bool          `json:"enabled"`
+	Padding bool          `json:"padding"`
+	Brutal  *BrutalConfig `json:"brutal,omitempty"`
 }
 
 // UnmarshalJSON tolerates PHP's empty-array encoding ([]) for an unset object.

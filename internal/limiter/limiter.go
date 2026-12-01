@@ -23,23 +23,14 @@ func New() *Limiter {
 	}
 }
 
-// UpdateUsers refreshes the user limit configuration and returns
-// the IDs of users that were present before but are now removed.
-func (l *Limiter) UpdateUsers(users []model.UserSpec) []int {
+// UpdateUsers replaces the user set and rebuilds the UUID→device-limit index.
+func (l *Limiter) UpdateUsers(users []model.UserSpec) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	newUsers := make(map[int]model.UserSpec, len(users))
 	for _, u := range users {
 		newUsers[u.ID] = u
-	}
-
-	// Find removed users
-	var removed []int
-	for id := range l.users {
-		if _, ok := newUsers[id]; !ok {
-			removed = append(removed, id)
-		}
 	}
 
 	l.users = newUsers
@@ -52,8 +43,6 @@ func (l *Limiter) UpdateUsers(users []model.UserSpec) []int {
 		}
 	}
 	l.uuidDeviceLimit = idx
-
-	return removed
 }
 
 // GetDeviceLimitByUUID returns the device limit for a user identified by UUID.

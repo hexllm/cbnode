@@ -34,6 +34,13 @@ type dnsMatch struct {
 	suffixes []string
 	cidrs    []string
 	ruleSets []string
+
+	ports            []int
+	portRanges       []string
+	networks         []string
+	sourceCIDRs      []string
+	sourcePorts      []int
+	sourcePortRanges []string
 }
 
 func mergeDNSMatch(a, b dnsMatch) dnsMatch {
@@ -41,6 +48,12 @@ func mergeDNSMatch(a, b dnsMatch) dnsMatch {
 	a.suffixes = append(a.suffixes, b.suffixes...)
 	a.cidrs = append(a.cidrs, b.cidrs...)
 	a.ruleSets = append(a.ruleSets, b.ruleSets...)
+	a.ports = append(a.ports, b.ports...)
+	a.portRanges = append(a.portRanges, b.portRanges...)
+	a.networks = append(a.networks, b.networks...)
+	a.sourceCIDRs = append(a.sourceCIDRs, b.sourceCIDRs...)
+	a.sourcePorts = append(a.sourcePorts, b.sourcePorts...)
+	a.sourcePortRanges = append(a.sourcePortRanges, b.sourcePortRanges...)
 	return a
 }
 
@@ -309,10 +322,33 @@ func classifyDNSMatch(items []string, asSuffix bool, c *dnsUnlockCollector) dnsM
 // route.default_domain_resolver points at the system resolver for everything
 // else.
 func compileDNSUnlockMatch(m dnsMatch, target dnsUnlockTarget, c *dnsUnlockCollector) []M {
+	// Cross-field AND constraints (ports/networks/source) must be attached to
+	// every emitted rule, otherwise a dns action with e.g. source_cidrs would
+	// silently widen to all clients.
+	and := M{}
+	if len(m.ports) > 0 {
+		and["port"] = m.ports
+	}
+	if len(m.portRanges) > 0 {
+		and["port_range"] = m.portRanges
+	}
+	if len(m.networks) > 0 {
+		and["network"] = m.networks
+	}
+	if len(m.sourceCIDRs) > 0 {
+		and["source_ip_cidr"] = m.sourceCIDRs
+	}
+	if len(m.sourcePorts) > 0 {
+		and["source_port"] = m.sourcePorts
+	}
+	if len(m.sourcePortRanges) > 0 {
+		and["source_port_range"] = m.sourcePortRanges
+	}
+
 	// IP-only matches need no DNS server; route them direct directly.
 	if len(m.domains) == 0 && len(m.suffixes) == 0 && len(m.ruleSets) == 0 {
 		if len(m.cidrs) > 0 {
-			return []M{{"ip_cidr": copyStrings(m.cidrs), "outbound": "direct"}}
+			return []M{withAndFields(M{"ip_cidr": copyStrings(m.cidrs), "outbound": "direct"}, and)}
 		}
 		return nil
 	}
@@ -323,26 +359,34 @@ func compileDNSUnlockMatch(m dnsMatch, target dnsUnlockTarget, c *dnsUnlockColle
 		if len(values) == 0 {
 			return
 		}
-		c.dnsRules = append(c.dnsRules, M{key: copyStrings(values), "server": tag})
+		c.dnsRules = append(c.dnsRules, withAndFields(M{key: copyStrings(values), "server": tag}, and))
 		// sing-box matches route rules forward-only: the front SSRF blocks
 		// ran before this domain was resolved, so the resolved address must
 		// be re-checked here (resolve -> SSRF block -> direct). Without this,
 		// a malicious/hijacked unlock DNS answering with a private IP would
 		// bypass SSRF protection and egress direct (DNS rebinding).
 		compiled = append(compiled,
-			M{key: copyStrings(values), "action": "resolve", "server": tag},
+			withAndFields(M{key: copyStrings(values), "action": "resolve", "server": tag}, and),
 			M{"outbound": "block", "ip_cidr": copyStrings(ssrfPrivateIPv4CIDRs)},
 			M{"outbound": "block", "ip_cidr": copyStrings(ssrfPrivateIPv6CIDRs)},
-			M{key: copyStrings(values), "outbound": "direct"},
+			withAndFields(M{key: copyStrings(values), "outbound": "direct"}, and),
 		)
 	}
 	add("domain", m.domains)
 	add("domain_suffix", m.suffixes)
 	add("rule_set", m.ruleSets)
 	if len(m.cidrs) > 0 {
-		compiled = append(compiled, M{"ip_cidr": copyStrings(m.cidrs), "outbound": "direct"})
+		compiled = append(compiled, withAndFields(M{"ip_cidr": copyStrings(m.cidrs), "outbound": "direct"}, and))
 	}
 	return compiled
+}
+
+// withAndFields copies the cross-field AND matchers onto one rule.
+func withAndFields(rule M, and M) M {
+	for k, v := range and {
+		rule[k] = v
+	}
+	return rule
 }
 
 // applyDNSUnlock writes the generated dns section and route.default_domain_resolver.

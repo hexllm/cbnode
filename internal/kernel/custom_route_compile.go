@@ -9,12 +9,7 @@ import (
 func NeedsGeoIPRules(rules []model.CustomRouteRule) bool {
 	for _, r := range rules {
 		for _, v := range r.Match.IPCIDRs {
-			if strings.HasPrefix(v, "geoip:") {
-				return true
-			}
-		}
-		for _, v := range r.Match.SourceCIDRs {
-			if strings.HasPrefix(v, "geoip:") {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "geoip:") {
 				return true
 			}
 		}
@@ -25,12 +20,12 @@ func NeedsGeoIPRules(rules []model.CustomRouteRule) bool {
 func NeedsGeoSiteRules(rules []model.CustomRouteRule) bool {
 	for _, r := range rules {
 		for _, v := range r.Match.Domains {
-			if strings.HasPrefix(v, "geosite:") {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "geosite:") {
 				return true
 			}
 		}
 		for _, v := range r.Match.DomainSuffixes {
-			if strings.HasPrefix(v, "geosite:") {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "geosite:") {
 				return true
 			}
 		}

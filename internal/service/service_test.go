@@ -48,7 +48,6 @@ type fakeKernel struct {
 	logLevel        string
 }
 
-func (f *fakeKernel) Name() string { return "fake" }
 func (f *fakeKernel) Protocols() []string {
 	return []string{"shadowsocks", "trojan", "anytls", "snell"}
 }

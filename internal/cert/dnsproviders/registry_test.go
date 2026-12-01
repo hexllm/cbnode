@@ -59,12 +59,15 @@ func TestRegistryRejectsUnknown(t *testing.T) {
 // helpful error when no credentials are supplied (rather than panicking or
 // silently building an unusable client).
 func TestProvidersValidateMissingEnv(t *testing.T) {
-	for _, p := range List() {
-		canonical := p.Names[0]
-		t.Run(canonical, func(t *testing.T) {
+	for _, name := range CanonicalNames() {
+		p, ok := Get(name)
+		if !ok {
+			t.Fatalf("provider %q missing from registry", name)
+		}
+		t.Run(name, func(t *testing.T) {
 			_, err := p.Build(map[string]string{})
 			if err == nil {
-				t.Errorf("provider %q built successfully with empty env; expected missing-credential error", canonical)
+				t.Errorf("provider %q built successfully with empty env; expected missing-credential error", name)
 			}
 		})
 	}
@@ -91,9 +94,7 @@ func TestCloudflareBuild(t *testing.T) {
 
 func TestCanonicalNamesSorted(t *testing.T) {
 	names := CanonicalNames()
-	for i := 1; i < len(names); i++ {
-		if names[i-1] > names[i] {
-			t.Fatalf("CanonicalNames not sorted: %v", names)
-		}
+	if len(names) != 1 || names[0] != "cloudflare" {
+		t.Fatalf("CanonicalNames = %v, want [cloudflare]", names)
 	}
 }

@@ -10,7 +10,7 @@ import (
 func NeedsGeoIP(routes []model.RouteRule) bool {
 	for _, r := range routes {
 		for _, m := range r.Match {
-			if strings.HasPrefix(m, "geoip:") {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(m)), "geoip:") {
 				return true
 			}
 		}
@@ -22,7 +22,7 @@ func NeedsGeoIP(routes []model.RouteRule) bool {
 func NeedsGeoSite(routes []model.RouteRule) bool {
 	for _, r := range routes {
 		for _, m := range r.Match {
-			if strings.HasPrefix(m, "geosite:") {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(m)), "geosite:") {
 				return true
 			}
 		}

@@ -203,46 +203,57 @@ func TestConnTrackerDeviceGateIsAtomic(t *testing.T) {
 	}
 }
 
-func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
+func TestConnTrackerLimitEnabledAfterConnect(t *testing.T) {
 	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
-	us := tracker.users[1]
-	us.addConn("1.1.1.1")
-	tracker.UpdateGlobalDevices(map[int][]string{1: {"9.9.9.9"}})
+	var mu sync.Mutex
+	var current *rate.Limiter
+	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
+		if uuid != "uuid-1" {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return current
+	})
 
-	if tracker.checkDeviceGate(us, 1, "2.2.2.2", 2) {
-		t.Fatal("expected lexicographically earlier candidate to remain allowed")
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	base := &testConn{reads: [][]byte{[]byte("a"), []byte("b"), []byte("c")}}
+	conn := tracker.RoutedConnection(ctx, base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil).(*trackedConn)
+	buf := make([]byte, 8)
+	if n, err := conn.Read(buf); err != nil || n != 1 {
+		t.Fatalf("unlimited Read() = (%d, %v), want (1, nil)", n, err)
 	}
-	if !tracker.checkDeviceGate(us, 1, "99.99.99.99", 2) {
-		t.Fatal("expected merged local+global device state to reject lexicographically later third device")
-	}
-	if tracker.checkDeviceGate(us, 1, "1.1.1.1", 2) {
-		t.Fatal("existing local IP should still be allowed")
-	}
-	if tracker.checkDeviceGate(us, 1, "9.9.9.9", 2) {
-		t.Fatal("existing global IP should still be allowed")
-	}
-}
 
-func TestBuildUserMapIncludesNumericID(t *testing.T) {
-	m := buildUserMap([]model.UserSpec{{ID: 7, UUID: "uuid-7"}})
-	if m["uuid-7"] != 7 {
-		t.Fatalf("UUID mapping missing: %v", m)
+	// Enable the limit after the connection is already established. The
+	// connection must resolve the new limiter on the next I/O instead of
+	// keeping the nil limiter captured at connect time.
+	lim := rate.NewLimiter(rate.Limit(1), 1)
+	mu.Lock()
+	current = lim
+	mu.Unlock()
+
+	if n, err := conn.Read(buf); err != nil || n != 1 {
+		t.Fatalf("first limited Read() = (%d, %v), want (1, nil)", n, err)
 	}
-	// The decimal ID string is mapped as a fallback lookup key.
-	if m["7"] != 7 {
-		t.Fatalf("numeric ID mapping missing: %v", m)
+	if n, err := conn.Read(buf); !errors.Is(err, context.DeadlineExceeded) || n != 1 {
+		t.Fatalf("second limited Read() = (%d, %v), want (1, context deadline exceeded)", n, err)
 	}
 }
 
 func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	readLim := rate.NewLimiter(rate.Limit(1), 1)
 	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
 		if uuid != "uuid-1" {
 			return nil
 		}
-		return rate.NewLimiter(rate.Limit(1), 1)
+		// Return the shared bucket: real SpeedTracker.GetLimiter returns the
+		// same limiter for every I/O, so a fresh limiter per call would
+		// defeat rate limiting entirely.
+		return readLim
 	})
 
 	readCtx, cancelRead := context.WithCancel(context.Background())
@@ -258,6 +269,13 @@ func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 	}
 
 	writeCtx, cancelWrite := context.WithCancel(context.Background())
+	writeLim := rate.NewLimiter(rate.Limit(1), 1)
+	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
+		if uuid != "uuid-1" {
+			return nil
+		}
+		return writeLim
+	})
 	writeBase := &testConn{}
 	writeTracked := tracker.RoutedConnection(writeCtx, writeBase, testInboundContext("uuid-1", "1.1.1.2"), nil, nil).(*trackedConn)
 	if n, err := writeTracked.Write([]byte("a")); err != nil || n != 1 {

@@ -40,8 +40,6 @@ func (t TLSCert) HasCert() bool {
 // Implementors: singbox.SingBox
 type Kernel interface {
 	// ─── Identity ───────────────────────────────────────────────────────
-	// Name returns the kernel identifier ("sing-box").
-	Name() string
 	// Protocols returns the protocol names this kernel supports.
 	Protocols() []string
 

@@ -84,7 +84,12 @@ func (c *Client) ForNode(nodeID int) *Client {
 
 // Handshake calls the new v2 API to get WS config + initial data in one shot.
 func (c *Client) Handshake() (*HandshakeResponse, error) {
-	resp, err := c.doRequest("POST", "/api/v2/server/handshake", nil, "")
+	return c.HandshakeContext(context.Background())
+}
+
+// HandshakeContext is Handshake bound to ctx.
+func (c *Client) HandshakeContext(ctx context.Context) (*HandshakeResponse, error) {
+	resp, err := c.doRequestWithHeadersContext(ctx, "POST", "/api/v2/server/handshake", nil, "", nil)
 	if err != nil {
 		return nil, fmt.Errorf("handshake: %w", err)
 	}
@@ -337,7 +342,12 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 
 // GetConfig fetches node configuration. Returns nil if not modified (304).
 func (c *Client) GetConfig() (*NodeConfig, error) {
-	resp, err := c.doRequest("GET", "/api/v2/server/config", nil, c.configETag)
+	return c.GetConfigContext(context.Background())
+}
+
+// GetConfigContext is GetConfig bound to ctx.
+func (c *Client) GetConfigContext(ctx context.Context) (*NodeConfig, error) {
+	resp, err := c.doRequestWithHeadersContext(ctx, "GET", "/api/v2/server/config", nil, c.configETag, nil)
 	if err != nil {
 		return nil, fmt.Errorf("get config: %w", err)
 	}
@@ -375,7 +385,12 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 
 // GetUsers fetches available users. Returns nil if not modified (304).
 func (c *Client) GetUsers() ([]User, error) {
-	resp, err := c.doRequest("GET", "/api/v2/server/user", nil, c.userETag)
+	return c.GetUsersContext(context.Background())
+}
+
+// GetUsersContext is GetUsers bound to ctx.
+func (c *Client) GetUsersContext(ctx context.Context) ([]User, error) {
+	resp, err := c.doRequestWithHeadersContext(ctx, "GET", "/api/v2/server/user", nil, c.userETag, nil)
 	if err != nil {
 		return nil, fmt.Errorf("get users: %w", err)
 	}

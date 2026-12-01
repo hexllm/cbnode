@@ -15,17 +15,10 @@ func OutboundSupportMatrix() map[string]KernelOutboundSupport {
 				"anytls",
 				"snell",
 			},
-			Features: []string{
-				"tag",
-				"protocol",
-				"settings",
-				"proxy_tag",
-			},
 		},
 	}
 }
 
 type KernelOutboundSupport struct {
 	Protocols []string
-	Features  []string
 }

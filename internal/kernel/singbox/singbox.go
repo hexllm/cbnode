@@ -81,7 +81,7 @@ func New(cfg config.KernelConfig) *SingBox {
 
 var _ kernel.Kernel = (*SingBox)(nil)
 
-func (s *SingBox) Name() string { return "sing-box" }
+
 
 func (s *SingBox) Protocols() []string {
 	return []string{"shadowsocks", "trojan", "anytls", "snell"}

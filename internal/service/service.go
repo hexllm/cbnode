@@ -66,15 +66,12 @@ type Service struct {
 	pullResults chan pullResult
 
 	wsClient         controlplane.PushClient        // Push client (nil if push is not enabled)
-	wsEvents         chan controlplane.Event        // receives data events from push transport
 	wsStatusCh       chan controlplane.StatusChange // receives push connectivity notifications
-	wsCancel         context.CancelFunc             // cancels the WS client goroutine
-	wsDisconnectAt   time.Time                      // when WS last disconnected (zero if connected)
 	wsResyncPending  atomic.Bool
 	machineMailbox   *controlplane.NodeMailbox
 	machineMailboxCh <-chan struct{}
 
-	// metricsMu: lastUsers, lastConfig, wsClient, wsDisconnectAt (buildMetrics vs main loop).
+	// metricsMu: lastUsers, lastConfig, wsClient (buildMetrics vs main loop).
 	metricsMu sync.RWMutex
 }
 
@@ -147,7 +144,6 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		limiter:      l,
 		speedTracker: st,
 		cert:         certMgr,
-		wsEvents:     make(chan controlplane.Event, 16),
 		wsStatusCh:   make(chan controlplane.StatusChange, 4),
 		pullResults:  make(chan pullResult, 1),
 	}
@@ -226,9 +222,6 @@ func (s *Service) Run(ctx context.Context) error {
 
 		case <-s.machineMailboxCh:
 			s.drainMachineMailbox(ctx)
-
-		case event := <-s.wsEvents:
-			s.handleWSEvent(ctx, event)
 		}
 	}
 }
@@ -264,13 +257,13 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
 	s.kernel.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 
-	bootstrap, err := s.source.Initial(ctx, s.wsMetrics, s.wsEvents, s.wsStatusCh)
+	bootstrap, err := s.source.Initial(ctx, nil, nil, s.wsStatusCh)
 	if err != nil {
 		return err
 	}
 
-	s.pushInterval = resolveReportInterval(s.cfg.Node.PushInterval, bootstrap.PushInterval, bootstrap.ConfigPushInterval)
-	s.pullInterval = resolveReportInterval(s.cfg.Node.PullInterval, bootstrap.PullInterval, bootstrap.ConfigPullInterval)
+	s.pushInterval = resolveReportInterval(0, bootstrap.PushInterval, bootstrap.ConfigPushInterval)
+	s.pullInterval = resolveReportInterval(0, bootstrap.PullInterval, bootstrap.ConfigPullInterval)
 
 	if bootstrap.Push != nil {
 		s.wsClient = bootstrap.Push
@@ -386,9 +379,11 @@ func (s *Service) startWSClient(ctx context.Context) {
 	if s.wsClient == nil {
 		return
 	}
-	wsCtx, wsCancel := context.WithCancel(ctx)
-	s.wsCancel = wsCancel
-	go s.wsClient.Run(wsCtx)
+	wsCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		s.wsClient.Run(wsCtx)
+	}()
 }
 
 func (s *Service) markMailboxReadyAndDrain(ctx context.Context) {
@@ -437,25 +432,12 @@ func (s *Service) requestWSResync(ctx context.Context, reason string) {
 	s.pullViaAPIAsync(ctx)
 }
 
-func (s *Service) wsMetrics() map[string]interface{} {
-	status := monitor.Collect()
-	m := s.buildMetrics(status)
-	m["kernel_status"] = s.kernel.IsRunning()
-	return m
-}
-
 // handleWSStatus reacts to WS connectivity changes.
 
 // - On disconnect: record timestamp, immediately REST poll.
 // - On reconnect: clear disconnect timestamp, REST poll to catch missed events.
 func (s *Service) handleWSStatus(ctx context.Context, status controlplane.StatusChange) {
-	if status.NeedsResync {
-		s.requestWSResync(ctx, "drop_detected")
-	}
 	if status.Connected {
-		s.metricsMu.Lock()
-		s.wsDisconnectAt = time.Time{}
-		s.metricsMu.Unlock()
 		// Use nodeLog if available, otherwise core
 		if s.nodeLog != nil {
 			s.nodeLog.Info("ws connected")
@@ -470,11 +452,6 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		}
 		s.pullViaAPIAsync(ctx)
 	} else {
-		s.metricsMu.Lock()
-		if s.wsDisconnectAt.IsZero() {
-			s.wsDisconnectAt = time.Now()
-		}
-		s.metricsMu.Unlock()
 		if s.nodeLog != nil {
 			s.nodeLog.Info("ws disconnected")
 		} else {
@@ -1187,6 +1164,10 @@ func (s *Service) pushReportSync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
+	// Wait briefly for an in-flight async push. Without this, a failed async
+	// batch restored to retryBatch after this function drains would be lost
+	// when the process exits.
+	s.waitPushIdle(2 * time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -1224,6 +1205,14 @@ func (s *Service) pushReportSync() {
 			return
 		}
 		s.tracker.CompleteTrafficReport(next.ReportID)
+	}
+}
+
+// waitPushIdle waits until no async report is in flight or the timeout expires.
+func (s *Service) waitPushIdle(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for s.pushActive.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

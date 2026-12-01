@@ -82,8 +82,6 @@ type RuntimeConfig struct {
 }
 
 type NodeConfig struct {
-	PushInterval         int `yaml:"-"`
-	PullInterval         int `yaml:"-"`
 	TrackInterval        int `yaml:"-"`
 	DeviceReportInterval int `yaml:"-"`
 }
@@ -94,7 +92,6 @@ type WSConfig struct {
 	HandshakeTimeout  int `yaml:"-"`
 	BackoffInitial    int `yaml:"-"`
 	BackoffMax        int `yaml:"-"`
-	DiscoveryInterval int `yaml:"-"`
 }
 
 type KernelConfig struct {
@@ -297,9 +294,6 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 	if c.WS.BackoffMax == 0 {
 		c.WS.BackoffMax = DefaultWSBackoffMaxSeconds
 	}
-	if c.WS.DiscoveryInterval == 0 {
-		c.WS.DiscoveryInterval = DefaultWSDiscoveryIntervalSeconds
-	}
 }
 
 // ExpandMachineNode returns a copy of the machine config scoped to one
@@ -341,9 +335,6 @@ func (c *Config) validate() error {
 	}
 	if c.WS.BackoffMax < 0 {
 		return fmt.Errorf("ws.backoff_max must not be negative")
-	}
-	if c.WS.DiscoveryInterval < 0 {
-		return fmt.Errorf("ws.discovery_interval must not be negative")
 	}
 	return nil
 }

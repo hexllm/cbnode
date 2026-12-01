@@ -55,13 +55,9 @@ type RouteRule struct {
 }
 
 type MultiplexConfig struct {
-	Enabled        bool
-	Protocol       string
-	MaxConnections int
-	MinStreams     int
-	MaxStreams     int
-	Padding        bool
-	Brutal         *BrutalConfig
+	Enabled bool
+	Padding bool
+	Brutal  *BrutalConfig
 }
 
 type BrutalConfig struct {

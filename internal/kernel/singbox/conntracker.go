@@ -208,17 +208,18 @@ func (t *ConnTracker) RoutedConnection(
 		return conn
 	}
 
-	var lim *rate.Limiter
+	var speedLimit func(string) *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
-		lim = (*slf)(uuid)
+		speedLimit = *slf
 	}
 
 	return &trackedConn{
-		Conn:     conn,
-		us:       us,
-		sourceIP: sourceIP,
-		limiter:  lim,
-		ctx:      ctx,
+		Conn:       conn,
+		us:         us,
+		sourceIP:   sourceIP,
+		speedLimit: speedLimit,
+		uuid:       uuid,
+		ctx:        ctx,
 	}
 }
 
@@ -249,16 +250,17 @@ func (t *ConnTracker) RoutedPacketConnection(
 		return conn
 	}
 
-	var lim *rate.Limiter
+	var speedLimit func(string) *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
-		lim = (*slf)(uuid)
+		speedLimit = *slf
 	}
 
 	return &trackedPacketConn{
 		PacketConn: conn,
 		us:         us,
 		sourceIP:   sourceIP,
-		limiter:    lim,
+		speedLimit: speedLimit,
+		uuid:       uuid,
 		ctx:        ctx,
 	}
 }
@@ -289,19 +291,6 @@ func (t *ConnTracker) admitConn(us *userStats, userID int, sourceIP string, limi
 	us.connCount++
 	us.ips[sourceIP]++
 	return false
-}
-
-// checkDeviceGate rejects connections exceeding device limit.
-// Strategy: merge local + global state when fresh; local-only when stale.
-// It does not mutate state; callers registering a connection must use
-// admitConn so the check and increment are atomic.
-func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string, limit int) bool {
-	if us == nil || limit <= 0 {
-		return false
-	}
-	us.mu.RLock()
-	defer us.mu.RUnlock()
-	return t.deviceLimitExceededLocked(us, userID, sourceIP, limit)
 }
 
 // deviceLimitExceededLocked implements the gate. The caller must hold us.mu
@@ -423,11 +412,22 @@ func (t *ConnTracker) ActiveCount() int {
 
 type trackedConn struct {
 	net.Conn
-	us       *userStats // per-user stats (upload/download atomics + IP tracking)
-	sourceIP string
-	limiter  *rate.Limiter
-	ctx      context.Context
-	closed   atomic.Bool
+	us         *userStats // per-user stats (upload/download atomics + IP tracking)
+	sourceIP   string
+	speedLimit func(string) *rate.Limiter // resolved per I/O so limit changes apply to live conns
+	uuid       string
+	ctx        context.Context
+	closed     atomic.Bool
+}
+
+// currentLimiter resolves the user's current limiter on every I/O. Caching a
+// *rate.Limiter at connect time would permanently bypass a limit that is
+// enabled (or re-enabled) while the connection is already established.
+func (c *trackedConn) currentLimiter() *rate.Limiter {
+	if c.speedLimit == nil {
+		return nil
+	}
+	return c.speedLimit(c.uuid)
 }
 
 // waitRate applies a non-blocking rate check and, when tokens are missing,
@@ -474,17 +474,12 @@ func waitRate(ctx context.Context, lim *rate.Limiter, n int64) error {
 }
 
 func (c *trackedConn) Read(b []byte) (int, error) {
-	if c.limiter != nil {
-		if burst := c.limiter.Burst(); len(b) > burst {
-			b = b[:burst]
-		}
-	}
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		if c.us != nil {
 			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
 		}
-		if limErr := waitRate(c.ctx, c.limiter, int64(n)); limErr != nil {
+		if limErr := waitRate(c.ctx, c.currentLimiter(), int64(n)); limErr != nil {
 			return n, limErr
 		}
 	}
@@ -492,13 +487,10 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 }
 
 func (c *trackedConn) Write(b []byte) (int, error) {
-	// Apply rate limiting before write
-	if c.limiter != nil {
-		if burst := c.limiter.Burst(); len(b) > burst {
-			b = b[:burst]
-		}
-	}
-	if err := waitRate(c.ctx, c.limiter, int64(len(b))); err != nil {
+	// Apply rate limiting before write. Do not truncate b to the burst: the
+	// caller expects all bytes to be written, and waitRate already clamps the
+	// accounting size internally.
+	if err := waitRate(c.ctx, c.currentLimiter(), int64(len(b))); err != nil {
 		return 0, err
 	}
 
@@ -521,12 +513,9 @@ func (c *trackedConn) Close() error {
 // makeCountFunc builds a CountFunc for zero-copy byte counting via sing's
 // ReadCounter/WriteCounter unwrap interfaces.
 func (c *trackedConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
-	if c.limiter == nil {
-		return func(n int64) { counter.Add(n) }
-	}
 	return func(n int64) {
 		counter.Add(n)
-		_ = waitRate(c.ctx, c.limiter, n)
+		_ = waitRate(c.ctx, c.currentLimiter(), n)
 	}
 }
 
@@ -552,11 +541,19 @@ func (c *trackedConn) WriterReplaceable() bool { return true }
 
 type trackedPacketConn struct {
 	N.PacketConn
-	us       *userStats
-	sourceIP string
-	limiter  *rate.Limiter
-	ctx      context.Context
-	closed   atomic.Bool
+	us         *userStats
+	sourceIP   string
+	speedLimit func(string) *rate.Limiter // resolved per packet so limit changes apply to live sessions
+	uuid       string
+	ctx        context.Context
+	closed     atomic.Bool
+}
+
+func (c *trackedPacketConn) currentLimiter() *rate.Limiter {
+	if c.speedLimit == nil {
+		return nil
+	}
+	return c.speedLimit(c.uuid)
 }
 
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
@@ -566,7 +563,7 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 		if c.us != nil {
 			c.us.upload.Add(n) // 从入站读取 = 用户上传
 		}
-		if limErr := waitRate(c.ctx, c.limiter, n); limErr != nil {
+		if limErr := waitRate(c.ctx, c.currentLimiter(), n); limErr != nil {
 			return dest, limErr
 		}
 	}
@@ -577,7 +574,7 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 	n := int64(buffer.Len())
 
 	// Apply rate limiting before write
-	if err := waitRate(c.ctx, c.limiter, n); err != nil {
+	if err := waitRate(c.ctx, c.currentLimiter(), n); err != nil {
 		return err
 	}
 
@@ -598,12 +595,9 @@ func (c *trackedPacketConn) Close() error {
 }
 
 func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
-	if c.limiter == nil {
-		return func(n int64) { counter.Add(n) }
-	}
 	return func(n int64) {
 		counter.Add(n)
-		_ = waitRate(c.ctx, c.limiter, n)
+		_ = waitRate(c.ctx, c.currentLimiter(), n)
 	}
 }
 

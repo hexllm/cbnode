@@ -38,7 +38,7 @@ func TestCustomOutbound_NormalizesProtocolAndTags(t *testing.T) {
 		ProxyTag: " direct ",
 		Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080},
 	}})
-	ob := outboundByTag(t, cfg, "MyProxy")
+	ob := outboundByTag(t, cfg, "myproxy")
 	if ob["type"] != "socks" {
 		t.Errorf("protocol = %v, want lowercase socks", ob["type"])
 	}

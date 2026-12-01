@@ -309,7 +309,7 @@ func TestObjectTypesToleratePHPEmptyArray(t *testing.T) {
 		t.Fatalf("CertConfig [] = %+v, err=%v", cc, err)
 	}
 	var mc MultiplexConfig
-	if err := json.Unmarshal([]byte(`[]`), &mc); err != nil || mc.Enabled || mc.Protocol != "" {
+	if err := json.Unmarshal([]byte(`[]`), &mc); err != nil || mc.Enabled || mc.Padding {
 		t.Fatalf("MultiplexConfig [] = %+v, err=%v", mc, err)
 	}
 }

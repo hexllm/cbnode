@@ -1,6 +1,6 @@
 # DNS Providers
 
-Used by `cert_config.cert_mode: "dns"` for ACME DNS-01.
+Used by `cert.cert_mode: "dns"` for ACME DNS-01.
 
 cbnode ships only the **Cloudflare** provider. The registry framework
 (`internal/cert/dnsproviders/registry.go` + `helpers.go`) is kept generic: to
@@ -8,7 +8,7 @@ re-add another provider later, drop a new file into that package and call
 `Register(&Provider{...})` from `init()` — no other code changes are needed.
 
 ```yaml
-cert_config:
+cert:
   cert_mode: "dns"
   dns_provider: "cloudflare"
   dns_env:
