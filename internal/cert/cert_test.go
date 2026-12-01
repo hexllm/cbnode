@@ -659,7 +659,22 @@ func TestReconfigureRollbackKeepsPreviousNonACMEMode(t *testing.T) {
 
 func TestReconfigureRollbackRestoresACMEState(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("", "cert-reconfigure-")
+	if err != nil {
+		t.Fatalf("temp dir: %v", err)
+	}
+	// certmagic's file storage can still write a lock file while the manager
+	// stops; retry RemoveAll so a transient late write does not fail the test
+	// (t.TempDir cleanup is strict and races with that write on CI).
+	t.Cleanup(func() {
+		for i := 0; i < 100; i++ {
+			if err := os.RemoveAll(dir); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Logf("cleanup: %v", os.RemoveAll(dir))
+	})
 	domain := "acme-restore.test"
 	oldCfg := config.CertConfig{CertMode: "http", Domain: domain, CertDir: dir}
 	m := NewManager(oldCfg)
