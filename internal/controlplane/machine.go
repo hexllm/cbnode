@@ -121,15 +121,6 @@ func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 	return Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}, nil
 }
 
-func (p *MachinePanelControlPlane) Discover(
-	ctx context.Context,
-	metricsFn func() map[string]interface{},
-	events chan<- Event,
-	statuses chan<- StatusChange,
-) (PushClient, error) {
-	return nil, nil
-}
-
 func (p *MachinePanelControlPlane) Report(payload ReportPayload) error {
 	return p.ReportWithContext(context.Background(), payload)
 }

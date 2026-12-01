@@ -60,9 +60,6 @@ type WSEvent struct {
 	DeviceUsers map[int][]string // userID -> IPs (for sync.devices)
 	NodeID      int
 
-	// Machine node discovery fields (for sync.nodes)
-	Nodes []MachineNode
-
 	// Agent operation fields (for agent.op / legacy agent.upgrade)
 	AgentRequestID string
 	AgentAction    string         // whitelisted action name (e.g. "sysinfo", "upgrade")
@@ -122,11 +119,6 @@ type syncDevicesPayload struct {
 	Users     map[int][]string `json:"users"`
 	Timestamp int64            `json:"timestamp"`
 	NodeID    int              `json:"node_id"`
-}
-
-// syncNodesPayload carries the updated node list for a machine.
-type syncNodesPayload struct {
-	Nodes []MachineNode `json:"nodes"`
 }
 
 // wsReadTimeout is the read watchdog for the panel connection. The panel
@@ -558,13 +550,10 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		event.NodeID = p.NodeID
 
 	case WSEventSyncNodes:
+		// The node list itself is not needed here: sync.nodes only asks the
+		// machine to rediscover its nodes via REST. Decode nothing so a bad
+		// payload cannot drop the rediscover trigger.
 		nlog.Core().Info("ws sync nodes event received (machine node list changed)")
-		var p syncNodesPayload
-		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode nodes payload", "error", err)
-			return
-		}
-		event.Nodes = p.Nodes
 
 	case WSEventAgentOp, WSEventAgentUpgrade:
 		nlog.Core().Info("ws agent operation received", "event", msg.Event)

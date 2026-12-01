@@ -26,12 +26,8 @@ func (f *fakeSource) Initial(ctx context.Context, metricsFn func() map[string]in
 func (f *fakeSource) Poll(ctx context.Context) (controlplane.Snapshot, error) {
 	return controlplane.Snapshot{}, nil
 }
-func (f *fakeSource) Discover(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- controlplane.Event, statuses chan<- controlplane.StatusChange) (controlplane.PushClient, error) {
-	return nil, nil
-}
 func (f *fakeSource) Metrics() controlplane.APIMetrics { return controlplane.APIMetrics{} }
 func (f *fakeSource) SupportsPolling() bool            { return false }
-func (f *fakeSource) SupportsDiscovery() bool          { return false }
 func (f *fakeSource) Report(payload controlplane.ReportPayload) error {
 	return nil
 }
@@ -41,8 +37,7 @@ func (f *fakeSource) ReportDevices(push controlplane.PushClient, devices map[int
 	}
 	return false
 }
-func (f *fakeSource) SupportsReporting() bool     { return false }
-func (f *fakeSource) SupportsDeviceReports() bool { return false }
+func (f *fakeSource) SupportsReporting() bool { return false }
 
 // 3.6: bootstrapping with zero users must still apply panel overrides (kernel
 // log level, cert_config) so the first user batch starts with correct settings.

@@ -157,6 +157,23 @@ func TestValidateCustomOutboundsForKernel(t *testing.T) {
 			kernel:    "singbox",
 		},
 		{
+			name:      "valid snell v6 camelCase serverPort",
+			outbounds: []OutboundConfig{{Tag: "snell", Protocol: "snell", Settings: map[string]any{"server": "1.1.1.1", "serverPort": 9100, "psk": "k", "version": 6}}},
+			kernel:    "singbox",
+		},
+		{
+			name:      "snell missing server port",
+			outbounds: []OutboundConfig{{Tag: "snell", Protocol: "snell", Settings: map[string]any{"server": "1.1.1.1", "psk": "k", "version": 6}}},
+			kernel:    "singbox",
+			wantErr:   "custom_outbounds[0].settings.server_port is required for snell",
+		},
+		{
+			name:      "snell invalid camelCase serverPort",
+			outbounds: []OutboundConfig{{Tag: "snell", Protocol: "snell", Settings: map[string]any{"server": "1.1.1.1", "serverPort": 0, "psk": "k", "version": 6}}},
+			kernel:    "singbox",
+			wantErr:   "must be between 1 and 65535",
+		},
+		{
 			name:      "snell missing psk",
 			outbounds: []OutboundConfig{{Tag: "snell", Protocol: "snell", Settings: map[string]any{"server": "1.1.1.1", "server_port": 9100, "version": 6}}},
 			kernel:    "singbox",

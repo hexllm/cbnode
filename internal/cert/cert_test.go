@@ -553,3 +553,170 @@ func TestStopCancelsACME(t *testing.T) {
 		t.Fatal("Stop must clear all ACME state")
 	}
 }
+
+func TestReconfigureRejectsUnknownModeBeforeTeardown(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	oldCfg := config.CertConfig{CertMode: "self", Domain: "unknown.test", CertDir: dir}
+	m := NewManager(oldCfg)
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	oldTLS := m.TLSCert()
+
+	m.mu.Lock()
+	m.acmeStarted = true
+	m.acmeFingerprint = "old-fingerprint"
+	m.acmeGen = 11
+	m.mu.Unlock()
+
+	_, err := m.Reconfigure(ctx, config.CertConfig{CertMode: "bogus", CertDir: dir})
+	if err == nil {
+		t.Fatal("unknown cert_mode must be rejected")
+	}
+	if !strings.Contains(err.Error(), "unknown cert_mode") || !strings.Contains(err.Error(), "self") {
+		t.Fatalf("error must list supported modes, got %v", err)
+	}
+
+	m.mu.Lock()
+	cfg := m.cfg
+	gen := m.acmeGen
+	started := m.acmeStarted
+	m.mu.Unlock()
+	if cfg.CertMode != oldCfg.CertMode || cfg.Domain != oldCfg.Domain || cfg.CertDir != oldCfg.CertDir {
+		t.Fatalf("cfg changed after preflight rejection: %#v", cfg)
+	}
+	if gen != 11 {
+		t.Fatalf("acmeGen changed after preflight rejection: got %d, want 11", gen)
+	}
+	if !started {
+		t.Fatal("ACME state was torn down before preflight rejection")
+	}
+	if !m.HasCert() || string(m.TLSCert().CertPEM) != string(oldTLS.CertPEM) {
+		t.Fatal("previous certificate material was lost")
+	}
+}
+
+func TestReconfigureRollbackKeepsPreviousNonACMEMode(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("self", func(t *testing.T) {
+		dir := t.TempDir()
+		oldCfg := config.CertConfig{CertMode: "self", Domain: "old-self.test", CertDir: dir}
+		m := NewManager(oldCfg)
+		if err := m.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		oldTLS := m.TLSCert()
+
+		_, err := m.Reconfigure(ctx, config.CertConfig{CertMode: "content", CertDir: t.TempDir()})
+		if err == nil {
+			t.Fatal("empty content with no persisted material must fail")
+		}
+
+		m.mu.Lock()
+		cfg := m.cfg
+		started := m.acmeStarted
+		m.mu.Unlock()
+		if cfg.CertMode != oldCfg.CertMode || cfg.Domain != oldCfg.Domain || cfg.CertDir != oldCfg.CertDir {
+			t.Fatalf("cfg left on failed config: %#v", cfg)
+		}
+		if started {
+			t.Fatal("non-ACME rollback must not leave ACME started")
+		}
+		if !m.HasCert() || string(m.TLSCert().CertPEM) != string(oldTLS.CertPEM) {
+			t.Fatal("previous self-signed material was lost")
+		}
+		if err := m.Start(ctx); err != nil {
+			t.Fatalf("previous self mode no longer usable: %v", err)
+		}
+	})
+
+	t.Run("none", func(t *testing.T) {
+		dir := t.TempDir()
+		oldCfg := config.CertConfig{CertMode: "none", CertDir: dir}
+		m := NewManager(oldCfg)
+		if err := m.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+
+		_, err := m.Reconfigure(ctx, config.CertConfig{CertMode: "content", CertDir: t.TempDir()})
+		if err == nil {
+			t.Fatal("empty content with no persisted material must fail")
+		}
+
+		m.mu.Lock()
+		cfg := m.cfg
+		m.mu.Unlock()
+		if cfg.CertMode != oldCfg.CertMode || cfg.CertDir != oldCfg.CertDir {
+			t.Fatalf("cfg left on failed config: %#v", cfg)
+		}
+		if m.HasCert() {
+			t.Fatal("none rollback must not load a certificate")
+		}
+	})
+}
+
+func TestReconfigureRollbackRestoresACMEState(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	domain := "acme-restore.test"
+	oldCfg := config.CertConfig{CertMode: "http", Domain: domain, CertDir: dir}
+	m := NewManager(oldCfg)
+	t.Cleanup(m.Stop)
+
+	// Build a real certmagic instance, seed its storage with a long-lived
+	// certificate, and finish the run so no network is needed at any point.
+	m.mu.Lock()
+	run, err := m.prepareACME(ctx)
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatalf("prepare acme: %v", err)
+	}
+	certPEM, keyPEM := generateSelfSignedPairWithValidity(t, domain,
+		time.Now().Add(-time.Hour), time.Now().Add(10*365*24*time.Hour))
+	issuerKey := run.magic.Issuers[0].IssuerKey()
+	for key, value := range map[string][]byte{
+		certmagic.StorageKeys.SiteCert(issuerKey, domain):       certPEM,
+		certmagic.StorageKeys.SitePrivateKey(issuerKey, domain): keyPEM,
+		certmagic.StorageKeys.SiteMeta(issuerKey, domain):       []byte("{}"),
+	} {
+		if err := run.storage.Store(ctx, key, value); err != nil {
+			t.Fatalf("store %s: %v", key, err)
+		}
+	}
+	if applied, err := m.finishACME(ctx, run); err != nil || !applied {
+		t.Fatalf("finish acme: applied=%v err=%v", applied, err)
+	}
+	oldTLS := m.TLSCert()
+	if !m.HasCert() {
+		t.Fatal("ACME run did not load certificate")
+	}
+
+	_, err = m.Reconfigure(ctx, config.CertConfig{CertMode: "content", CertDir: t.TempDir()})
+	if err == nil {
+		t.Fatal("empty content with no persisted material must fail")
+	}
+
+	m.mu.Lock()
+	cfg := m.cfg
+	started := m.acmeStarted
+	magic := m.magic
+	cancel := m.acmeCancel
+	m.mu.Unlock()
+	if cfg.CertMode != oldCfg.CertMode || cfg.Domain != oldCfg.Domain || cfg.CertDir != oldCfg.CertDir {
+		t.Fatalf("cfg left on failed config: %#v", cfg)
+	}
+	if !started || magic == nil || cancel == nil {
+		t.Fatal("previous ACME lifecycle was not restored")
+	}
+	if !m.HasCert() || string(m.TLSCert().CertPEM) != string(oldTLS.CertPEM) {
+		t.Fatal("previous ACME certificate material was lost")
+	}
+
+	// Pushing the previous config again must succeed without relying on any
+	// service-level hash bookkeeping.
+	if _, err := m.Reconfigure(ctx, oldCfg); err != nil {
+		t.Fatalf("re-push old ACME config: %v", err)
+	}
+}

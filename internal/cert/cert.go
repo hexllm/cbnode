@@ -199,6 +199,14 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 		newCfg.CertDir = m.cfg.CertDir
 	}
 
+	// Snapshot the active configuration (and its material) so any failure
+	// after preflight can be rolled back instead of leaving the manager on a
+	// half-applied config with no renewal loop.
+	oldCfg := m.cfg
+	oldStarted := m.acmeStarted
+	oldFp := m.acmeFingerprint
+	oldMat := m.mat.Load()
+
 	mode := resolveModeFor(newCfg)
 
 	// Validate the incoming configuration before touching a running ACME
@@ -235,12 +243,14 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 		run, err := m.prepareACME(ctx)
 		if err != nil {
 			m.mu.Unlock()
+			m.restoreAfterReconfigureFailure(ctx, oldCfg, oldStarted, oldFp, oldMat)
 			return false, fmt.Errorf("cert reconfigure: %w", err)
 		}
 		m.mu.Unlock()
 
 		applied, err := m.finishACME(ctx, run)
 		if err != nil {
+			m.restoreAfterReconfigureFailure(ctx, oldCfg, oldStarted, oldFp, oldMat)
 			return false, fmt.Errorf("cert reconfigure: %w", err)
 		}
 		if !applied {
@@ -251,11 +261,38 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 
 	if err := m.startLocked(ctx); err != nil {
 		m.mu.Unlock()
+		m.restoreAfterReconfigureFailure(ctx, oldCfg, oldStarted, oldFp, oldMat)
 		return false, fmt.Errorf("cert reconfigure: %w", err)
 	}
 	newTLS := m.TLSCert()
 	m.mu.Unlock()
 	return !pemEqual(oldTLS, newTLS), nil
+}
+
+// restoreAfterReconfigureFailure rolls the manager back to the configuration
+// that was active before a failed Reconfigure. It must be called without m.mu:
+// restoring an ACME config re-enters Start (which takes the lock) to rebuild
+// certmagic and its renewal loop. Rollback errors are logged only; the caller
+// still returns the original reconfigure error.
+func (m *Manager) restoreAfterReconfigureFailure(ctx context.Context, oldCfg config.CertConfig, oldStarted bool, oldFp string, oldMat *certMaterial) {
+	m.mu.Lock()
+	m.cfg = oldCfg
+	m.mat.Store(oldMat)
+	if oldStarted {
+		m.acmeFingerprint = oldFp
+		m.mu.Unlock()
+		if err := m.Start(ctx); err != nil {
+			nlog.Core().Warn("cert: failed to restore previous ACME configuration", "error", err)
+		}
+		return
+	}
+	if err := m.startLocked(ctx); err != nil {
+		// startLocked may have already cleared/overwritten material before
+		// failing; keep the previous cert usable.
+		m.mat.Store(oldMat)
+		nlog.Core().Warn("cert: failed to restore previous certificate mode", "mode", m.resolveMode(), "error", err)
+	}
+	m.mu.Unlock()
 }
 
 // tearDownACME cancels the running certmagic background goroutines and clears
@@ -325,6 +362,10 @@ func preflightCertConfig(cfg config.CertConfig, mode string) error {
 		if err := validateKeyPair([]byte(cfg.CertContent), []byte(cfg.KeyContent)); err != nil {
 			return fmt.Errorf("invalid certificate content: %w", err)
 		}
+	case "self", "none":
+		// No external material to validate.
+	default:
+		return fmt.Errorf("unknown cert_mode: %q (supported: http, dns, self, file, content, none)", mode)
 	}
 	return nil
 }

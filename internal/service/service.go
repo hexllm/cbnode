@@ -27,6 +27,15 @@ import (
 	"github.com/hexllm/cbnode/internal/tracker"
 )
 
+// Shutdown report flush timeouts. Each of the two sequential final flushes
+// gets its own context: a slow first report (retryBatch + pending) must not
+// consume the deadline of the second one (deltas accumulated meanwhile).
+// Package-level so tests can shorten them; production values stay 5s/3s.
+var (
+	finalReportTimeout      = 5 * time.Second
+	finalReportBatchTimeout = 3 * time.Second
+)
+
 type Service struct {
 	cfg          *config.Config
 	source       controlplane.Source
@@ -800,6 +809,12 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		// No users or no config yet: persist the user state so that a later
 		// config arrival (applyChanges) can start the kernel directly.
 		s.prepareUserState(users)
+		if len(users) == 0 && s.tracker != nil {
+			// The kernel is stopped and there is nobody left to report; clear
+			// the last snapshot so stale online/connection metrics cannot be
+			// pushed after an abnormal stop.
+			s.tracker.Process(nil, nil, 0)
+		}
 		if newHash != "" {
 			s.lastUserHash = newHash
 		}
@@ -927,6 +942,9 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			// Kernel not running: still keep the persisted user state
 			// consistent so a later start uses the correct user set.
 			s.updateUserState(filtered)
+			if len(filtered) == 0 && s.tracker != nil {
+				s.tracker.Process(nil, nil, 0)
+			}
 			return
 		}
 
@@ -1168,7 +1186,7 @@ func (s *Service) pushReportSync() {
 	// batch restored to retryBatch after this function drains would be lost
 	// when the process exits.
 	s.waitPushIdle(2 * time.Second)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), finalReportTimeout)
 	defer cancel()
 
 	batch := s.tracker.FlushTrafficBatch()
@@ -1199,7 +1217,9 @@ func (s *Service) pushReportSync() {
 	// flushed under a fresh report_id before the service exits.
 	if next := s.tracker.FlushTrafficBatch(); len(next.Traffic) > 0 {
 		nextPayload := s.buildReportPayload(next.Traffic, next.ReportID, nil, online, status, metrics)
-		if err := s.reportWithContext(ctx, nextPayload); err != nil {
+		nextCtx, nextCancel := context.WithTimeout(context.Background(), finalReportBatchTimeout)
+		defer nextCancel()
+		if err := s.reportWithContext(nextCtx, nextPayload); err != nil {
 			nlog.Core().Warn("failed to push final pending report", "error", err)
 			s.tracker.RestoreTrafficBatch(next)
 			return

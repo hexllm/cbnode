@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hexllm/cbnode/internal/cert"
 	"github.com/hexllm/cbnode/internal/config"
@@ -577,5 +578,127 @@ func TestPushReportSyncFlushesRetryAndPendingBatches(t *testing.T) {
 	}
 	if sink.payloads[1].ReportID == "" || sink.payloads[1].ReportID == failed.ReportID || sink.payloads[1].Traffic[1] != [2]int64{5, 5} {
 		t.Fatalf("second payload = %+v, want fresh report_id with delta [5 5]", sink.payloads[1])
+	}
+}
+
+type slowFlushSink struct {
+	*fakeSource
+	calls           int
+	firstDelay      time.Duration
+	payloads        []controlplane.ReportPayload
+	secondCtxErr    error
+	secondRemaining time.Duration
+}
+
+func (s *slowFlushSink) SupportsReporting() bool { return true }
+
+func (s *slowFlushSink) ReportWithContext(ctx context.Context, payload controlplane.ReportPayload) error {
+	s.calls++
+	if s.calls == 1 {
+		// Consume most of the first flush's deadline, then succeed just in time.
+		time.Sleep(s.firstDelay)
+	} else {
+		s.secondCtxErr = ctx.Err()
+		if deadline, ok := ctx.Deadline(); ok {
+			s.secondRemaining = time.Until(deadline)
+		}
+	}
+	s.payloads = append(s.payloads, payload)
+	return nil
+}
+
+func TestPushReportSyncSecondBatchUsesFreshContext(t *testing.T) {
+	oldFirst, oldSecond := finalReportTimeout, finalReportBatchTimeout
+	finalReportTimeout = 200 * time.Millisecond
+	finalReportBatchTimeout = 300 * time.Millisecond
+	t.Cleanup(func() {
+		finalReportTimeout = oldFirst
+		finalReportBatchTimeout = oldSecond
+	})
+
+	sink := &slowFlushSink{fakeSource: &fakeSource{}, firstDelay: 170 * time.Millisecond}
+	tr := tracker.New()
+	tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+	failed := tr.FlushTrafficBatch()
+	tr.RestoreTrafficBatch(failed)
+	tr.Process(map[int][2]int64{1: {15, 25}}, nil, 1)
+
+	s := &Service{
+		kernel:       &fakeKernel{},
+		tracker:      tr,
+		speedTracker: limiter.NewSpeedTracker(limiter.New()),
+		source:       sink.fakeSource,
+		sink:         sink,
+	}
+
+	s.pushReportSync()
+
+	if sink.calls != 2 {
+		t.Fatalf("report calls = %d, want 2", sink.calls)
+	}
+	if sink.secondCtxErr != nil {
+		t.Fatalf("second flush got an expired context: %v", sink.secondCtxErr)
+	}
+	if sink.secondRemaining < 150*time.Millisecond {
+		t.Fatalf("second flush deadline remaining = %v, want a fresh independent timeout", sink.secondRemaining)
+	}
+	if len(sink.payloads) != 2 {
+		t.Fatalf("payload count = %d, want 2", len(sink.payloads))
+	}
+	if sink.payloads[1].Traffic[1] != [2]int64{5, 5} {
+		t.Fatalf("second payload = %+v, want pending delta [5 5]", sink.payloads[1])
+	}
+	if got := tr.PendingReportID(); got != "" {
+		t.Fatalf("successful second flush must clear pending report_id, got %q", got)
+	}
+}
+
+func TestStoppedKernelEmptyUsersResetsTracker(t *testing.T) {
+	apply := []struct {
+		name string
+		run  func(s *Service)
+	}{
+		{
+			name: "push empty user list",
+			run: func(s *Service) {
+				s.applyUserUpdate(context.Background(), nil, "")
+			},
+		},
+		{
+			name: "remove last user",
+			run: func(s *Service) {
+				s.applyUserDelta(context.Background(), "remove", []model.UserSpec{{ID: 1, UUID: "u1"}})
+			},
+		},
+	}
+
+	for _, tc := range apply {
+		t.Run(tc.name, func(t *testing.T) {
+			k := &fakeKernel{running: false}
+			s := newTestService(k)
+			s.lastUsers = []model.UserSpec{{ID: 1, UUID: "u1"}}
+			tr := tracker.New()
+			tr.Process(
+				map[int][2]int64{1: {10, 20}},
+				map[int]map[string]bool{1: {"1.2.3.4": true}},
+				5,
+			)
+			s.tracker = tr
+			if len(tr.CurrentOnline()) == 0 || tr.ActiveConnections() == 0 {
+				t.Fatal("test setup must populate tracker before reset")
+			}
+
+			tc.run(s)
+
+			if got := tr.CurrentOnline(); len(got) != 0 {
+				t.Fatalf("CurrentOnline = %v, want empty after stopped kernel + zero users", got)
+			}
+			if got := tr.ActiveConnections(); got != 0 {
+				t.Fatalf("ActiveConnections = %d, want 0", got)
+			}
+			if k.running {
+				t.Fatal("kernel must stay stopped")
+			}
+		})
 	}
 }

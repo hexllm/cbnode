@@ -195,8 +195,15 @@ func validateSnellOutboundSettings(index int, settings map[string]any) error {
 			return fmt.Errorf("%s.%s is required for snell", prefix, field)
 		}
 	}
-	if _, ok := settings["server_port"]; !ok {
+	port, hasServerPort := settings["server_port"]
+	if !hasServerPort {
+		port, hasServerPort = settings["serverPort"]
+	}
+	if !hasServerPort {
 		return fmt.Errorf("%s.server_port is required for snell", prefix)
+	}
+	if _, err := asPort(port); err != nil {
+		return fmt.Errorf("%s.server_port %w", prefix, err)
 	}
 	ver, ok := settings["version"]
 	if !ok {

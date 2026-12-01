@@ -45,7 +45,6 @@ const (
 	DefaultWSHandshakeTimeoutSeconds   = 15
 	DefaultWSBackoffInitialSeconds     = 1
 	DefaultWSBackoffMaxSeconds         = 60
-	DefaultWSDiscoveryIntervalSeconds  = 300
 )
 
 // PanelConfig identifies the CloudBox panel.
@@ -88,10 +87,10 @@ type NodeConfig struct {
 
 // WSConfig holds WebSocket client tuning options.
 type WSConfig struct {
-	StatusInterval    int `yaml:"-"`
-	HandshakeTimeout  int `yaml:"-"`
-	BackoffInitial    int `yaml:"-"`
-	BackoffMax        int `yaml:"-"`
+	StatusInterval   int `yaml:"-"`
+	HandshakeTimeout int `yaml:"-"`
+	BackoffInitial   int `yaml:"-"`
+	BackoffMax       int `yaml:"-"`
 }
 
 type KernelConfig struct {

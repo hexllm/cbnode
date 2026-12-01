@@ -94,6 +94,7 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 	applyDNSUnlock(cfg, unlock)
 	ensureRemoteListRuleSets(cfg, unlock)
 	ensureDNSOutbound(cfg)
+	normalizeOutboundTagReferences(cfg)
 	ensureGeoRuleSets(cfg)
 	return cfg, unlock
 }
@@ -117,6 +118,68 @@ func ensureDNSOutbound(cfg M) {
 		}
 	}
 	cfg["outbounds"] = append(outbounds, M{"type": "dns", "tag": "dns-out"})
+}
+
+// normalizeOutboundTagReferences rewrites case-insensitive outbound references
+// to the actual tag spelling declared by the final outbound list. sing-box
+// resolves tags exactly, while the panel validation layer compares them
+// case-insensitively; custom_config outbounds keep their original casing.
+// References that do not match any outbound tag are left untouched so the
+// validation layer / user can report them.
+func normalizeOutboundTagReferences(cfg M) {
+	outbounds, ok := cfg["outbounds"].([]M)
+	if !ok {
+		return
+	}
+	actual := make(map[string]string, len(outbounds))
+	for _, ob := range outbounds {
+		tag, _ := ob["tag"].(string)
+		key := strings.ToLower(strings.TrimSpace(tag))
+		if key == "" {
+			continue
+		}
+		if _, exists := actual[key]; !exists {
+			actual[key] = tag
+		}
+	}
+	resolve := func(ref string) (string, bool) {
+		tag, ok := actual[strings.ToLower(strings.TrimSpace(ref))]
+		return tag, ok
+	}
+
+	for _, ob := range outbounds {
+		detour, _ := ob["detour"].(string)
+		if detour == "" {
+			continue
+		}
+		if tag, ok := resolve(detour); ok {
+			ob["detour"] = tag
+		}
+	}
+
+	route, ok := cfg["route"].(M)
+	if !ok {
+		return
+	}
+	if final, _ := route["final"].(string); final != "" {
+		if tag, ok := resolve(final); ok {
+			route["final"] = tag
+		}
+	}
+	rules, _ := route["rules"].([]M)
+	for _, rule := range rules {
+		if outbound, _ := rule["outbound"].(string); outbound != "" {
+			if tag, ok := resolve(outbound); ok {
+				rule["outbound"] = tag
+			}
+		}
+		action, _ := rule["action"].(M)
+		if outbound, _ := action["outbound"].(string); outbound != "" {
+			if tag, ok := resolve(outbound); ok {
+				action["outbound"] = tag
+			}
+		}
+	}
 }
 
 // routeUsesDNSOut reports whether the final outbound or any compiled route

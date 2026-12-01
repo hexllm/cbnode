@@ -1355,3 +1355,111 @@ func TestBuildRoutes_StructuredRemoteListURL(t *testing.T) {
 		t.Fatal("remote list URL was not compiled to a rule_set")
 	}
 }
+
+func TestBuildConfig_NormalizesOutboundTagReferences(t *testing.T) {
+	dir := t.TempDir()
+	customPath := filepath.Join(dir, "custom.json")
+	customJSON := `{
+		"outbounds": [
+			{"type": "socks", "tag": "MyTag", "server": "1.2.3.4", "server_port": 1080},
+			{"type": "socks", "tag": "chain", "server": "1.2.3.5", "server_port": 1080, "detour": "mytag"}
+		],
+		"route": {"final": "MYTAG"}
+	}`
+	if err := os.WriteFile(customPath, []byte(customJSON), 0o600); err != nil {
+		t.Fatalf("write custom config: %v", err)
+	}
+
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		CustomOutbounds: []panel.OutboundConfig{
+			{Tag: "MyProxy", Protocol: "socks", Settings: map[string]any{"server": "1.2.3.6", "serverPort": 1080}},
+		},
+	}
+	spec := testNodeSpec(nc)
+	spec.CustomRouteRules = []model.CustomRouteRule{
+		{Name: "panel-case", Match: model.RouteMatch{DomainSuffixes: []string{"proxied.example"}}, Action: model.RouteAction{Type: "route", Target: "MyProxy"}},
+		{Name: "panel-case-padded", Match: model.RouteMatch{DomainSuffixes: []string{"proxied-padded.example"}}, Action: model.RouteAction{Type: "route", Target: " MYPROXY "}},
+		{Name: "custom-case", Match: model.RouteMatch{DomainSuffixes: []string{"custom.example"}}, Action: model.RouteAction{Type: "route", Target: "MyTag"}},
+		{Name: "unmatched", Match: model.RouteMatch{DomainSuffixes: []string{"missing.example"}}, Action: model.RouteAction{Type: "route", Target: "NoSuchTag"}},
+	}
+	kcfg := config.KernelConfig{LogLevel: "info", ConfigDir: dir, CustomConfig: customPath}
+	cfg := buildConfig(kcfg, spec, testUsers, kernel.TLSCert{})
+
+	actualTags := map[string]string{}
+	outbounds := cfg["outbounds"].([]M)
+	for _, ob := range outbounds {
+		tag, _ := ob["tag"].(string)
+		actualTags[strings.ToLower(strings.TrimSpace(tag))] = tag
+	}
+	if actualTags["myproxy"] != "myproxy" {
+		t.Fatalf("panel outbound tag = %q, want myproxy", actualTags["myproxy"])
+	}
+	if actualTags["mytag"] != "MyTag" {
+		t.Fatalf("custom_config outbound tag = %q, want MyTag", actualTags["mytag"])
+	}
+
+	route := cfg["route"].(M)
+	if route["final"] != "MyTag" {
+		t.Errorf("route.final = %v, want MyTag", route["final"])
+	}
+
+	byDomain := map[string]M{}
+	for _, rule := range route["rules"].([]M) {
+		if domains, ok := rule["domain_suffix"].([]string); ok {
+			for _, domain := range domains {
+				byDomain[domain] = rule
+			}
+		}
+	}
+	for _, domain := range []string{"proxied.example", "proxied-padded.example", "custom.example", "missing.example"} {
+		if _, ok := byDomain[domain]; !ok {
+			t.Fatalf("rule for %s not found", domain)
+		}
+	}
+	if byDomain["proxied.example"]["outbound"] != "myproxy" {
+		t.Errorf("proxied.example outbound = %v, want myproxy", byDomain["proxied.example"]["outbound"])
+	}
+	if byDomain["proxied-padded.example"]["outbound"] != "myproxy" {
+		t.Errorf("proxied-padded.example outbound = %v, want myproxy", byDomain["proxied-padded.example"]["outbound"])
+	}
+	if byDomain["custom.example"]["outbound"] != "MyTag" {
+		t.Errorf("custom.example outbound = %v, want MyTag", byDomain["custom.example"]["outbound"])
+	}
+	if byDomain["missing.example"]["outbound"] != "NoSuchTag" {
+		t.Errorf("unmatched outbound = %v, want NoSuchTag", byDomain["missing.example"]["outbound"])
+	}
+
+	chainFound := false
+	for _, ob := range outbounds {
+		if ob["tag"] == "chain" {
+			chainFound = true
+			if ob["detour"] != "MyTag" {
+				t.Errorf("chain detour = %v, want MyTag", ob["detour"])
+			}
+		}
+	}
+	if !chainFound {
+		t.Error("chain outbound not found")
+	}
+}
+
+func TestOutboundConfigToSingbox_SnellServerPortAlias(t *testing.T) {
+	ob := outboundConfigToSingbox(model.OutboundConfig{
+		Tag:      "snell",
+		Protocol: "snell",
+		Settings: map[string]any{"server": "1.1.1.1", "serverPort": "9100", "psk": "k", "version": 6},
+	})
+	if _, exists := ob["serverPort"]; exists {
+		t.Fatal("serverPort alias must be normalized away")
+	}
+	port, ok := ob["server_port"].(int)
+	if !ok {
+		t.Fatalf("server_port = %#v, want int", ob["server_port"])
+	}
+	if port != 9100 {
+		t.Fatalf("server_port = %d, want 9100", port)
+	}
+}
