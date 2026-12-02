@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 )
 
@@ -563,6 +564,143 @@ func TestReadMachineNodesBody(t *testing.T) {
 type machineReadFunc func([]byte) (int, error)
 
 func (f machineReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+type handshakeCleanupBody struct {
+	io.Reader
+	onClose func()
+}
+
+func (b handshakeCleanupBody) Close() error {
+	b.onClose()
+	return nil
+}
+
+func TestHandshakeContextCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		waitForDeadline bool
+		cancelOnClose   bool
+		wantErr         error
+	}{
+		{name: "before_deadline"},
+		{name: "deadline_during_drain", waitForDeadline: true, wantErr: context.DeadlineExceeded},
+		{name: "canceled_during_close", cancelOnClose: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+
+				// Supply the complete JSON before the trailing bytes that cleanup reads.
+				jsonBody := strings.NewReader(`{"settings":{"push_interval":17}}`)
+				tail := strings.NewReader(strings.Repeat(" ", 513))
+				drainAttempted, closeCalls := false, 0
+				client := NewClient(ClientConfig{URL: "https://panel.invalid", MachineID: 7})
+				client.httpClient = &http.Client{Transport: machineRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body: handshakeCleanupBody{
+							Reader: io.MultiReader(jsonBody, machineReadFunc(func(p []byte) (int, error) {
+								drainAttempted = true
+								if tc.waitForDeadline {
+									<-r.Context().Done()
+									return 0, r.Context().Err()
+								}
+								return tail.Read(p)
+							})),
+							onClose: func() {
+								closeCalls++
+								if tc.cancelOnClose {
+									cancel()
+								}
+							},
+						},
+					}, nil
+				})}
+
+				hs, err := client.HandshakeContext(ctx)
+				if !drainAttempted || closeCalls != 1 {
+					t.Errorf("response cleanup: drain attempted=%t, close calls=%d", drainAttempted, closeCalls)
+				}
+				if !tc.waitForDeadline && tail.Len() != 1 {
+					t.Errorf("trailing bytes remaining=%d, want 1 after bounded cleanup", tail.Len())
+				}
+				if tc.wantErr != nil {
+					if hs != nil || !errors.Is(err, tc.wantErr) {
+						t.Fatalf("snapshot present=%t, error=%v, want nil snapshot and %v", hs != nil, err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil || hs == nil || hs.Settings.PushInterval != 17 {
+					t.Fatalf("handshake response=%+v, error=%v, want push interval 17", hs, err)
+				}
+			})
+		})
+	}
+}
+
+type handshakeDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c handshakeDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func TestHandshakeContextDeadlineClock(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offset  time.Duration
+		wantErr error
+	}{
+		{name: "before_deadline", offset: -time.Nanosecond},
+		{name: "at_deadline", wantErr: context.DeadlineExceeded},
+		{name: "after_deadline", offset: time.Nanosecond, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Model a deadline whose cancellation callback has not run yet.
+				parent, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				deadline := time.Now().Add(time.Second)
+				ctx := handshakeDeadlineContext{Context: parent, deadline: deadline}
+
+				client := NewClient(ClientConfig{URL: "https://panel.invalid", MachineID: 7})
+				client.httpClient = &http.Client{Transport: machineRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body: handshakeCleanupBody{
+							Reader: strings.NewReader(`{"settings":{"push_interval":17}}`),
+							onClose: func() {
+								time.Sleep(time.Until(deadline.Add(tc.offset)))
+							},
+						},
+					}, nil
+				})}
+
+				hs, err := client.HandshakeContext(ctx)
+				if got := time.Since(deadline); got != tc.offset {
+					t.Fatalf("offset from deadline after cleanup=%v, want %v", got, tc.offset)
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("context signaled cancellation before the handshake returned")
+				default:
+				}
+				if tc.wantErr != nil {
+					if hs != nil || !errors.Is(err, tc.wantErr) {
+						t.Fatalf("snapshot present=%t, error=%v, want nil snapshot and %v", hs != nil, err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil || hs == nil || hs.Settings.PushInterval != 17 {
+					t.Fatalf("handshake response=%+v, error=%v, want push interval 17", hs, err)
+				}
+			})
+		})
+	}
+}
 
 func TestGetMachineNodesRejectsReadErrorWithCompleteJSON(t *testing.T) {
 	const body = `{"nodes":[]}`

@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -68,10 +69,20 @@ func TestOrchestrator_StopAllCancelsWS(t *testing.T) {
 func TestStopNodeTimeoutDoesNotBlock(t *testing.T) {
 	o := New(&config.Config{Machine: &config.MachineConfig{}})
 	o.nodeStopTimeout = 20 * time.Millisecond
-	o.nodes[1] = &nodeHandle{cancel: func() {}, done: make(chan struct{})}
+	h := &nodeHandle{
+		mailbox: controlplane.NewNodeMailbox(),
+		status:  make(chan controlplane.StatusChange, 1),
+		done:    make(chan struct{}),
+		cancel: func() {
+			if len(o.nodes) != 0 || len(o.mailboxes) != 0 || len(o.statuses) != 0 {
+				t.Error("stopNode must detach the handle, mailbox and status before cancelling")
+			}
+		},
+	}
+	o.nodes[1], o.mailboxes[1], o.statuses[1] = h, h.mailbox, h.status
 
 	start := time.Now()
-	o.stopNode(1)
+	o.stopNode(context.Background(), 1, h)
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("stopNode blocked for %s, want ~20ms timeout", elapsed)
 	}
@@ -92,33 +103,20 @@ func TestUnregisterNodeOnlyRemovesMatchingHandle(t *testing.T) {
 		mailbox: controlplane.NewNodeMailbox(),
 		status:  make(chan controlplane.StatusChange, 1),
 	}
-	newMailbox := controlplane.NewNodeMailbox()
-	var newStatus chan<- controlplane.StatusChange = make(chan controlplane.StatusChange, 1)
-	o.mailboxes[1] = newMailbox
-	o.statuses[1] = newStatus
+	current := &nodeHandle{
+		mailbox: controlplane.NewNodeMailbox(),
+		status:  make(chan controlplane.StatusChange, 1),
+	}
+	o.nodes[1], o.mailboxes[1], o.statuses[1] = current, current.mailbox, current.status
 
 	o.unregisterNode(1, oldHandle)
-
-	o.eventsMu.RLock()
-	gotMailbox := o.mailboxes[1]
-	gotStatus := o.statuses[1]
-	o.eventsMu.RUnlock()
-	if gotMailbox != newMailbox {
-		t.Fatal("stale handle unregistered the new node's mailbox")
-	}
-	if gotStatus != newStatus {
-		t.Fatal("stale handle unregistered the new node's status channel")
+	if o.nodes[1] != current || o.mailboxes[1] != current.mailbox || o.statuses[1] != current.status {
+		t.Fatal("stale handle unregistered the replacement's slots")
 	}
 
-	// The current owner may still remove its own registration.
-	current := &nodeHandle{mailbox: newMailbox, status: newStatus}
 	o.unregisterNode(1, current)
-	o.eventsMu.RLock()
-	_, mailboxExists := o.mailboxes[1]
-	_, statusExists := o.statuses[1]
-	o.eventsMu.RUnlock()
-	if mailboxExists || statusExists {
-		t.Fatal("current handle must unregister its own slots")
+	if len(o.nodes) != 0 || len(o.mailboxes) != 0 || len(o.statuses) != 0 {
+		t.Fatal("current handle must unregister all of its slots")
 	}
 }
 

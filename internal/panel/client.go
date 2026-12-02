@@ -88,12 +88,24 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 }
 
 // HandshakeContext is Handshake bound to ctx.
-func (c *Client) HandshakeContext(ctx context.Context) (*HandshakeResponse, error) {
+func (c *Client) HandshakeContext(ctx context.Context) (snapshot *HandshakeResponse, err error) {
 	resp, err := c.doRequestWithHeadersContext(ctx, "POST", "/api/v2/server/handshake", nil, "", nil)
 	if err != nil {
 		return nil, fmt.Errorf("handshake: %w", err)
 	}
-	defer drainAndClose(resp.Body)
+	defer func() {
+		drainAndClose(resp.Body)
+		if err != nil {
+			return
+		}
+		// The request can end during cleanup even after a successful decode.
+		// Check the clock too, in case the deadline callback has not run yet.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			snapshot, err = nil, fmt.Errorf("handshake: %w", ctxErr)
+		} else if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
+			snapshot, err = nil, fmt.Errorf("handshake: %w", context.DeadlineExceeded)
+		}
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
