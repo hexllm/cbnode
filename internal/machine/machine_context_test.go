@@ -54,16 +54,25 @@ func unexpectedMachineRequest(t *testing.T, w http.ResponseWriter, r *http.Reque
 
 func blockingMachinePanel(t *testing.T, path string, other, lateReply http.HandlerFunc) (o *Orchestrator, started, canceled <-chan struct{}) {
 	t.Helper()
+	return blockingMachinePanelAfter(t, path, 0, other, lateReply)
+}
+
+func blockingMachinePanelAfter(t *testing.T, path string, before int32, other, lateReply http.HandlerFunc) (o *Orchestrator, started, canceled <-chan struct{}) {
+	t.Helper()
 	arrived := make(chan struct{})
 	requestCanceled := make(chan struct{})
 	release := make(chan struct{})
-	var seen atomic.Bool
+	var reads atomic.Int32
 	o = newTestMachine(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != path && other != nil {
+		var read int32
+		if r.URL.Path == path {
+			read = reads.Add(1)
+		}
+		if read <= before && other != nil {
 			other(w, r)
 			return
 		}
-		if r.URL.Path != path || seen.Swap(true) {
+		if read != before+1 {
 			unexpectedMachineRequest(t, w, r)
 			return
 		}
@@ -154,28 +163,39 @@ func TestOrchestratorRunCancelsBlockedMachineHandshake(t *testing.T) {
 	}
 }
 
-func TestOrchestratorRediscoverCancelsBlockedInventory(t *testing.T) {
-	o, started, canceled := blockingMachinePanel(t, machineNodesPath, nil, serveTestMachineInventory)
+func TestOrchestratorRunCancelsBlockedInventoryRefresh(t *testing.T) {
+	o, started, canceled := blockingMachinePanelAfter(t, machineNodesPath, 1, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case machineNodesPath:
+			serveTestMachineInventory(w, r)
+		case machineHandshakePath:
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			unexpectedMachineRequest(t, w, r)
+		}
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, emptyInventory)
+	})
+	old, _ := publishInertInventoryNode(t, o, 1)
+	_, ready := publishInertInventoryNode(t, o, 2)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// A failed or canceled read cannot act on a fabricated empty inventory.
-	old := &nodeHandle{done: make(chan struct{}), cancel: func() {
-		t.Error("canceled rediscovery stopped an existing handle")
-	}}
-	close(old.done)
-	o.nodes[2] = old
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		o.rediscover(ctx)
-	}()
+	done := make(chan error, 1)
+	go func() { done <- o.Run(ctx) }()
 
-	awaitMachine(t, started, "the rediscovery request")
+	awaitMachine(t, ready, "Run to commit the startup inventory")
+	syncInventory(o)
+	awaitMachine(t, started, "the WS-triggered inventory refresh")
 	cancel()
-	awaitMachine(t, canceled, "the server to observe rediscovery cancellation")
-	awaitMachine(t, done, "rediscover to return after cancellation")
-	if len(o.nodes) != 1 || o.nodes[2] != old || o.getWS() != nil {
-		t.Fatal("canceled rediscovery changed the inventory or published a WS client")
+	awaitMachine(t, canceled, "the server to observe inventory refresh cancellation")
+	if err := awaitMachine(t, done, "Run to exit after canceling the refresh"); err != nil {
+		t.Fatalf("Run returned an error on cancellation: %v", err)
+	}
+	// The inert handle remains published after stopAll cancels it, so a
+	// canceled refresh detaching its slots would be visible here.
+	assertInventoryNode(t, o, 1, old)
+	if len(o.nodes) != 1 || o.getWS() != nil {
+		t.Fatal("canceled refresh changed the inventory or published a WS client")
 	}
 }
 

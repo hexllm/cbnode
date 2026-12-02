@@ -31,7 +31,10 @@ always `singbox`.
   `probe` / `sys_upgrade` / `upgrade` / `reboot` / `uninstall`) over the machine
   WS connection, with SHA256-verified self-upgrade on bare metal
 - **Deployment**: one process = one panel machine (Machine mode); nodes bound to
-  the machine are discovered dynamically and managed automatically
+  the machine are discovered dynamically and managed automatically.
+  Startup, periodic refresh, and `sync.nodes` share the same REST inventory
+  request path, coalescing refresh hints and discarding responses superseded by
+  newer hints.
 - **ACME certificates** via certmagic: HTTP-01 and DNS-01 (Cloudflare)
 
 ## Install

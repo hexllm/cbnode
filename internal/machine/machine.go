@@ -23,6 +23,8 @@ import (
 // Bound each machine HTTP request below the outer 15s shutdown budget.
 const machineRequestTimeout = 10 * time.Second
 
+const defaultNodeStopTimeout = 15 * time.Second
+
 // nodeHandle tracks a running node service.
 type nodeHandle struct {
 	cancel  context.CancelFunc
@@ -33,6 +35,13 @@ type nodeHandle struct {
 	status chan<- controlplane.StatusChange
 }
 
+type machinePanelClient interface {
+	GetMachineNodesContext(context.Context) (*panel.MachineNodesResponse, error)
+	HandshakeContext(context.Context) (*panel.HandshakeResponse, error)
+	ForNode(int) *panel.Client
+	ReportMachineStatusContext(context.Context, float64, [2]uint64, [2]uint64, [2]uint64, float64, float64) error
+}
+
 // Orchestrator manages all nodes bound to a panel machine. It:
 //   - discovers nodes via POST /machine/nodes
 //   - starts / stops Service instances as nodes are added / removed
@@ -40,13 +49,17 @@ type nodeHandle struct {
 //   - reports machine-level load via POST /machine/status
 type Orchestrator struct {
 	cfg    *config.Config
-	client *panel.Client // machine-level client (no node_id)
+	client machinePanelClient // machine-level client (no node_id)
 
-	// mu guards shutdown and node/WS publication. Acquire it before eventsMu
-	// when both locks are needed.
+	// mu guards shutdown, inventory revision, node lifecycles and WS publication.
+	// Acquire it before eventsMu when both locks are needed.
 	mu       sync.RWMutex
 	stopping bool
 	nodes    map[int]*nodeHandle // node_id → handle
+	retiring map[*nodeHandle]int // detached handles awaiting service exit → node_id
+
+	inventoryRevision uint64
+	inventoryWake     chan struct{} // coalesces sync.nodes wakeups to Run
 
 	// Shared WS session (nil client when WS is disabled), guarded by mu.
 	ws       *panel.WSClient
@@ -54,21 +67,11 @@ type Orchestrator struct {
 	wsDone   chan struct{}
 	agentOps *AgentOps
 
-	// rediscoverMu serializes node discovery so a sync.nodes-triggered
-	// rediscover can never race the periodic ticker and stop a node that the
-	// other pass just started.
-	rediscoverMu sync.Mutex
-
 	// Per-node mailbox keyed by node_id. Shared WS events are aggregated here
 	// and each node service drains the latest state when ready.
 	eventsMu  sync.RWMutex
 	mailboxes map[int]*controlplane.NodeMailbox
 	statuses  map[int]chan<- controlplane.StatusChange
-
-	// runCtx is stored from Run() so that onWSEvent can trigger rediscover
-	// for sync.nodes events without blocking the main loop.
-	runCtx    context.Context
-	runCancel context.CancelFunc
 
 	pullInterval time.Duration
 	pushInterval time.Duration
@@ -110,45 +113,29 @@ func New(cfg *config.Config) *Orchestrator {
 	}
 	o.client = panel.NewClient(panelCfg)
 	o.nodes = make(map[int]*nodeHandle)
+	o.retiring = make(map[*nodeHandle]int)
+	o.inventoryWake = make(chan struct{}, 1)
 	o.mailboxes = make(map[int]*controlplane.NodeMailbox)
 	o.statuses = make(map[int]chan<- controlplane.StatusChange)
-	o.nodeStopTimeout = 15 * time.Second
+	o.nodeStopTimeout = defaultNodeStopTimeout
 	return o
 }
 
 // Run is the main loop. It blocks until ctx is cancelled.
 func (o *Orchestrator) Run(ctx context.Context) error {
-	o.runCtx, o.runCancel = context.WithCancel(ctx)
-	defer o.runCancel()
-	ctx = o.runCtx
-	nodesResp, err := o.fetchMachineNodes(ctx)
-	if ctx.Err() != nil {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("initial node discovery: %w", err)
-	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	o.applyIntervals(nodesResp.BaseConfig)
-	nlog.Core().Info(fmt.Sprintf("machine %d: discovered %d nodes",
-		o.machineID(), len(nodesResp.Nodes)))
-
-	// Start machine-level WS as early as possible so sync.nodes can reach an
-	// empty machine before the first node is attached.
-	o.tryStartWS(ctx)
-	if ctx.Err() != nil {
-		// WS may have been published just before cancellation.
-		o.stopAll()
-		return nil
-	}
-
-	// Start initial nodes.
-	for _, n := range nodesResp.Nodes {
-		if ctx.Err() != nil {
-			break
+	// Run owns inventory reads and commits for startup and both refresh triggers.
+	ready, err := o.refreshInventory(ctx, true)
+	if !ready {
+		// Startup can publish WS while the first inventory is still pending.
+		if o.getWS() != nil {
+			o.stopAll()
 		}
-		o.startNode(ctx, n)
+		return err
 	}
+	defer o.stopAll()
 
 	discoveryTicker := time.NewTicker(o.pullInterval)
 	statusTicker := time.NewTicker(o.pushInterval)
@@ -158,7 +145,6 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			o.stopAll()
 			return nil
 
 		case <-discoveryTicker.C:
@@ -167,7 +153,10 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			if o.getWS() == nil {
 				o.tryStartWS(ctx)
 			}
-			o.rediscover(ctx)
+			o.refreshInventory(ctx, false)
+
+		case <-o.inventoryWake:
+			o.refreshInventory(ctx, false)
 
 		case <-statusTicker.C:
 			if ctx.Err() == nil {
@@ -230,8 +219,13 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 		mn.ID, mn.Type, mn.Name))
 
 	go func() {
-		defer close(done)
-		defer o.unregisterNode(nodeID, h)
+		defer func() {
+			o.unregisterNode(nodeID, h)
+			close(done)
+			o.mu.Lock()
+			delete(o.retiring, h)
+			o.mu.Unlock()
+		}()
 		defer cancel() // release nodeCtx even when the service exits on its own
 		if nodeCtx.Err() != nil {
 			return
@@ -248,6 +242,9 @@ func (o *Orchestrator) stopNode(ctx context.Context, nodeID int, h *nodeHandle) 
 	o.eventsMu.Lock()
 	removed := !o.stopping && ctx.Err() == nil && o.detachNodeLocked(nodeID, h)
 	o.eventsMu.Unlock()
+	if removed {
+		o.retiring[h] = nodeID
+	}
 	o.mu.Unlock()
 	if !removed {
 		return
@@ -258,10 +255,11 @@ func (o *Orchestrator) stopNode(ctx context.Context, nodeID int, h *nodeHandle) 
 
 	timeout := o.nodeStopTimeout
 	if timeout <= 0 {
-		timeout = 15 * time.Second
+		timeout = defaultNodeStopTimeout
 	}
 	select {
 	case <-h.done:
+	case <-ctx.Done(): // stopAll owns the remaining wait on shutdown
 	case <-time.After(timeout):
 		nlog.Core().Warn(fmt.Sprintf("machine: node %d did not stop within %s, abandoning wait", nodeID, timeout))
 	}
@@ -275,25 +273,35 @@ func (o *Orchestrator) stopNodesOnly() {
 	o.mu.RLock()
 	handles := maps.Clone(o.nodes)
 	o.mu.RUnlock()
-	stopNodes(handles)
+	stopNodes(handles, nil)
 }
 
-func stopNodes(handles map[int]*nodeHandle) {
-	// Cancel all nodes first so their shutdowns overlap instead of running
-	// serially (N nodes must not cost N × kernel-stop timeout).
+func stopNodes(handles map[int]*nodeHandle, retiring map[*nodeHandle]int) {
+	// Cancel all still-published nodes first so their shutdowns overlap.
+	// stopNode owns cancellation of the detached handles.
 	for id, h := range handles {
 		nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", id))
 		h.cancel()
 	}
-	// Wait with a single overall deadline so one stuck node cannot block the
-	// whole shutdown forever.
-	timeout := time.NewTimer(15 * time.Second)
-	defer timeout.Stop()
-	for id, h := range handles {
+	// Published and retiring handles share one overall wait deadline.
+	timer := time.NewTimer(defaultNodeStopTimeout)
+	defer timer.Stop()
+	wait := func(id int, h *nodeHandle) bool {
 		select {
 		case <-h.done:
-		case <-timeout.C:
-			nlog.Core().Warn(fmt.Sprintf("machine: node %d did not stop within 15s, abandoning wait", id))
+			return true
+		case <-timer.C:
+			nlog.Core().Warn(fmt.Sprintf("machine: node %d did not stop within %s, abandoning wait", id, defaultNodeStopTimeout))
+			return false
+		}
+	}
+	for id, h := range handles {
+		if !wait(id, h) {
+			return
+		}
+	}
+	for h, id := range retiring {
+		if !wait(id, h) {
 			return
 		}
 	}
@@ -304,10 +312,11 @@ func (o *Orchestrator) stopAll() {
 	o.mu.Lock()
 	o.stopping = true
 	handles := maps.Clone(o.nodes)
+	retiring := maps.Clone(o.retiring)
 	wsCancel, wsDone := o.wsCancel, o.wsDone
 	o.mu.Unlock()
 
-	stopNodes(handles)
+	stopNodes(handles, retiring)
 	if wsCancel != nil {
 		wsCancel()
 	}
@@ -320,65 +329,6 @@ func (o *Orchestrator) stopAll() {
 		case <-time.After(3 * time.Second):
 			nlog.Core().Warn("machine: ws client did not exit within 3s")
 		}
-	}
-}
-
-// ─── Node discovery ──────────────────────────────────────────────────────
-
-func (o *Orchestrator) fetchMachineNodes(ctx context.Context) (*panel.MachineNodesResponse, error) {
-	requestCtx, cancel := context.WithTimeout(ctx, machineRequestTimeout)
-	defer cancel()
-	return o.client.GetMachineNodesContext(requestCtx)
-}
-
-func (o *Orchestrator) rediscover(ctx context.Context) {
-	// Serialize with the sync.nodes-triggered pass; the node list is fetched
-	// under the lock so a queued pass always sees the latest state.
-	o.rediscoverMu.Lock()
-	defer o.rediscoverMu.Unlock()
-
-	if ctx.Err() != nil {
-		return
-	}
-	nodesResp, err := o.fetchMachineNodes(ctx)
-	if ctx.Err() != nil {
-		return
-	}
-	if err != nil {
-		nlog.Core().Warn("machine node discovery failed", "error", err)
-		return
-	}
-
-	wanted := make(map[int]panel.MachineNode, len(nodesResp.Nodes))
-	for _, n := range nodesResp.Nodes {
-		wanted[n.ID] = n
-	}
-
-	type removal struct {
-		id int
-		h  *nodeHandle
-	}
-	o.mu.Lock()
-	var toRemove []removal
-	for id, h := range o.nodes {
-		if _, ok := wanted[id]; !ok {
-			toRemove = append(toRemove, removal{id, h})
-		}
-	}
-	o.mu.Unlock()
-
-	for _, node := range toRemove {
-		if ctx.Err() != nil {
-			return
-		}
-		o.stopNode(ctx, node.id, node.h)
-	}
-
-	for _, n := range nodesResp.Nodes {
-		if ctx.Err() != nil {
-			return
-		}
-		o.startNode(ctx, n) // no-op if already running
 	}
 }
 
@@ -485,7 +435,7 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 }
 
 // onWSEvent routes a WS event to the correct node's channel.
-// sync.nodes is a machine-level event that triggers immediate rediscovery.
+// sync.nodes queues an inventory refresh for Run.
 func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 	// Machine-level agent operations (not per-node). agent.upgrade is the
 	// legacy alias mapped onto the unified "upgrade" action by the WS layer.
@@ -506,8 +456,7 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 
 	// sync.nodes is a machine-level event, not per-node
 	if event.Type == panel.WSEventSyncNodes {
-		nlog.Core().Info("machine received sync.nodes, triggering immediate rediscovery")
-		go o.rediscover(o.runCtx)
+		o.notifyInventory()
 		return
 	}
 
