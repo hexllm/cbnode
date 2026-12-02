@@ -3,6 +3,8 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -497,6 +499,196 @@ func TestWSClient_AgentAckDisconnected(t *testing.T) {
 	ws := NewWSClient("ws://127.0.0.1:19999", "offline-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, nil)
 	if ws.SendAgentAck(AgentAck{RequestID: "req-x", Action: "reboot", Status: "accepted"}, 100*time.Millisecond) {
 		t.Fatal("SendAgentAck must return false while disconnected")
+	}
+}
+
+func awaitWS[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+func TestWSClient_ConnectSetupWaitHonorsBudget(t *testing.T) {
+	const short = time.Second
+	const long = 10 * time.Second
+	for _, tt := range []struct {
+		name          string
+		upgrade       bool
+		upgradeDelay  time.Duration
+		setupTimeout  time.Duration
+		parentTimeout time.Duration
+		want          error
+	}{
+		{"upgrade/cancel", false, 0, long, 0, context.Canceled},
+		{"upgrade/parent-deadline", false, 0, long, short, context.DeadlineExceeded},
+		{"first-reply/cancel", true, 0, long, 0, context.Canceled},
+		{"first-reply/parent-deadline", true, 0, long, short, context.DeadlineExceeded},
+		{"first-reply/shared-deadline", true, short, 2 * short, 0, context.DeadlineExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			waiting := make(chan net.Conn, 1)
+			peerRead := make(chan error, 1)
+			upgrader := websocket.Upgrader{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !tt.upgrade {
+					conn, rw, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						peerRead <- err
+						return
+					}
+					defer conn.Close()
+					_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+					waiting <- conn // HTTP request arrived. Hold the 101 response.
+					_, err = rw.ReadByte()
+					peerRead <- err
+					return
+				}
+
+				if tt.upgradeDelay > 0 {
+					time.Sleep(tt.upgradeDelay)
+				}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					peerRead <- err
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				// A normal pong confirms the client is already reading frames.
+				// Never send the first application reply in these cases.
+				conn.SetPongHandler(func(data string) error {
+					if data == "setup" {
+						waiting <- conn.UnderlyingConn()
+					}
+					return nil
+				})
+				writeDeadline := time.Now().Add(time.Second)
+				if err := conn.WriteControl(websocket.PongMessage, nil, writeDeadline); err != nil {
+					peerRead <- err
+					return
+				}
+				if err := conn.WriteControl(websocket.PingMessage, []byte("setup"), writeDeadline); err != nil {
+					peerRead <- err
+					return
+				}
+				_, _, err = conn.ReadMessage()
+				peerRead <- err
+			}))
+			defer server.Close()
+
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tt.parentTimeout > 0 {
+				ctx, cancel = context.WithTimeout(t.Context(), tt.parentTimeout)
+			} else {
+				ctx, cancel = context.WithCancel(t.Context())
+			}
+			defer cancel()
+			published := false
+			ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "test-token", 0,
+				WSClientConfig{MachineID: 7, HandshakeTimeout: tt.setupTimeout}, nil,
+				func(s WSStatusChange) { published = published || s.Connected }, nil)
+			done := make(chan error, 1)
+			started := time.Now()
+			go func() { done <- ws.connect(ctx) }()
+
+			peer := awaitWS(t, waiting, "the client to reach the setup wait")
+			defer peer.Close()
+			if tt.want == context.Canceled {
+				cancel()
+			}
+			if err := awaitWS(t, done, "connect to exit during setup"); !errors.Is(err, tt.want) {
+				t.Errorf("connect returned %v, want %v", err, tt.want)
+			}
+			// Allow scheduling slack, but catch a full new budget after 101.
+			if tt.upgradeDelay > 0 {
+				if elapsed := time.Since(started); elapsed >= tt.setupTimeout+tt.upgradeDelay/2 {
+					t.Errorf("connect waited %s from dial, want one %s budget", elapsed, tt.setupTimeout)
+				}
+			}
+			if published || ws.IsConnected() || ws.writeCh != nil {
+				t.Error("an interrupted setup published a session")
+			}
+			var netErr net.Error
+			if err := awaitWS(t, peerRead, "the peer to observe disconnect"); err == nil ||
+				(errors.As(err, &netErr) && netErr.Timeout()) {
+				t.Errorf("peer read returned %v, want a closed connection", err)
+			}
+		})
+	}
+}
+
+func TestWSClient_SessionOutlivesSetupBudget(t *testing.T) {
+	const budget = time.Second
+	peers := make(chan *websocket.Conn)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		select {
+		case peers <- conn:
+		case <-t.Context().Done():
+			conn.Close()
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	connected := make(chan struct{})
+	events := make(chan WSEvent, 1)
+	ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "test-token", 0,
+		WSClientConfig{MachineID: 7, HandshakeTimeout: budget}, func(e WSEvent) { events <- e },
+		func(s WSStatusChange) {
+			if s.Connected {
+				close(connected)
+			}
+		}, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- ws.connect(ctx) }()
+
+	peer := awaitWS(t, peers, "the loopback upgrade")
+	defer peer.Close()
+	peer.SetWriteDeadline(time.Now().Add(time.Second))
+	if err := peer.WriteJSON(wsMessage{Event: "auth.success"}); err != nil {
+		t.Fatal(err)
+	}
+	awaitWS(t, connected, "the authenticated session")
+
+	// Wait past the original setup deadline, then exercise reads and writes.
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		t.Fatalf("authenticated session exited during handoff: %v", err)
+	case <-timer.C:
+	}
+	peer.SetWriteDeadline(time.Now().Add(time.Second))
+	if err := peer.WriteJSON(wsMessage{Event: WSEventSyncNodes}); err != nil {
+		t.Fatal(err)
+	}
+	if e := awaitWS(t, events, "an event after the setup deadline"); e.Type != WSEventSyncNodes {
+		t.Errorf("got event %q, want %q", e.Type, WSEventSyncNodes)
+	}
+	if !ws.SendAgentAck(AgentAck{RequestID: "test-request"}, time.Second) {
+		t.Fatal("session could not flush an ACK after the setup deadline")
+	}
+	peer.SetReadDeadline(time.Now().Add(time.Second))
+	var ack wsMessage
+	if err := peer.ReadJSON(&ack); err != nil || ack.Event != WSEventAgentAck {
+		t.Fatalf("peer read event %q (%v), want %q", ack.Event, err, WSEventAgentAck)
+	}
+	cancel()
+	if err := awaitWS(t, done, "the authenticated session to exit on cancel"); err != nil || ws.IsConnected() {
+		t.Fatalf("session did not shut down cleanly: %v", err)
 	}
 }
 

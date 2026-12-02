@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net"
 	"net/url"
 	"strconv"
 	"sync"
@@ -248,6 +249,32 @@ func (w *WSClient) Run(ctx context.Context) {
 	}
 }
 
+// wsSetupConn caps control writes during setup, including close replies sent by Gorilla.
+type wsSetupConn struct {
+	net.Conn
+	setupDeadline time.Time
+}
+
+func (c *wsSetupConn) capWriteDeadline(deadline time.Time) time.Time {
+	if !c.setupDeadline.IsZero() && (deadline.IsZero() || c.setupDeadline.Before(deadline)) {
+		return c.setupDeadline
+	}
+	return deadline
+}
+
+func (c *wsSetupConn) SetWriteDeadline(deadline time.Time) error {
+	return c.Conn.SetWriteDeadline(c.capWriteDeadline(deadline))
+}
+
+func (c *wsSetupConn) closeOnExit(accepted bool, closeSession func() error) {
+	if accepted {
+		_ = closeSession()
+		return
+	}
+	// Close the transport directly to avoid TLS close writes during setup cleanup.
+	_ = c.Conn.Close()
+}
+
 func (w *WSClient) connect(ctx context.Context) error {
 	u, err := url.Parse(w.wsURL)
 	if err != nil {
@@ -271,38 +298,78 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	nlog.Core().Debug("ws connecting", "url", logU.String())
 
+	setupCtx, cancelSetup := context.WithTimeout(ctx, w.cfg.HandshakeTimeout)
+	defer cancelSetup()
+	setupDeadline, _ := setupCtx.Deadline()
+	setupErr := func(err error) error {
+		if ctxErr := setupCtx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		// A socket deadline can fire before the context timer callback runs.
+		if !time.Now().Before(setupDeadline) {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+
+	var tcpDialer net.Dialer
+	var setupConn *wsSetupConn
+	var stopSetupClose func() bool
 	dialer := websocket.Dialer{
-		HandshakeTimeout: w.cfg.HandshakeTimeout,
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := tcpDialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			// The HTTP upgrade may still be blocked on this socket after cancellation.
+			stopSetupClose = context.AfterFunc(setupCtx, func() { _ = conn.Close() })
+			setupConn = &wsSetupConn{Conn: conn, setupDeadline: setupDeadline}
+			return setupConn, nil
+		},
 	}
-	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
+	conn, _, err := dialer.DialContext(setupCtx, u.String(), nil)
+	if stopSetupClose != nil {
+		defer stopSetupClose()
+	}
+	accepted := false
+	if conn != nil {
+		defer func() { setupConn.closeOnExit(accepted, conn.Close) }()
+	}
 	if err != nil {
-		return fmt.Errorf("dial: %w", redactURLError(err))
+		err = redactURLError(err)
 	}
-	defer conn.Close()
+	if err := setupErr(err); err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
 
 	conn.SetReadLimit(10 << 20) // 10MB max message size
 
-	// Read watchdog: bound the auth read and every subsequent read so a
-	// silent/half-open peer cannot block the connection forever.
-	conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+	// Gorilla clears the socket deadline after the upgrade. Keep the original
+	// absolute deadline through the first application reply.
+	if err := conn.SetReadDeadline(setupDeadline); err != nil {
+		return fmt.Errorf("set auth read deadline: %w", setupErr(err))
+	}
 
-	// Control-frame heartbeats are consumed inside ReadJSON and never reach
-	// the message loop, so refresh the watchdog from the handlers as well.
-	// Reply to pings explicitly to keep compatibility with peers that expect
-	// an immediate control-frame pong.
+	// Control frames are consumed inside ReadJSON. Reply to pings throughout,
+	// refreshing the read watchdog only after the session starts.
+	refreshWatchdog := func() error {
+		if !setupConn.setupDeadline.IsZero() {
+			return nil
+		}
+		return conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+	}
 	conn.SetPingHandler(func(appData string) error {
-		if err := conn.SetReadDeadline(time.Now().Add(wsReadTimeout)); err != nil {
+		if err := refreshWatchdog(); err != nil {
 			return err
 		}
-		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second))
+		deadline := setupConn.capWriteDeadline(time.Now().Add(5 * time.Second))
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), deadline)
 	})
-	conn.SetPongHandler(func(string) error {
-		return conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
-	})
+	conn.SetPongHandler(func(string) error { return refreshWatchdog() })
 
 	// Read first message — expect auth.success or error
 	var firstMsg wsMessage
-	if err := conn.ReadJSON(&firstMsg); err != nil {
+	if err := setupErr(conn.ReadJSON(&firstMsg)); err != nil {
 		return fmt.Errorf("read auth response: %w", err)
 	}
 	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "data", wsRecvLogData(firstMsg.Event, firstMsg.Data))
@@ -317,12 +384,38 @@ func (w *WSClient) connect(ctx context.Context) error {
 		return fmt.Errorf("auth failed: %s", errData.Message)
 	}
 
+	// The write cap is removed before the session starts any concurrent I/O.
+	setupConn.setupDeadline = time.Time{}
+	if err := setupConn.SetWriteDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear setup write deadline: %w", setupErr(err))
+	}
+	if err := refreshWatchdog(); err != nil {
+		return fmt.Errorf("start read watchdog: %w", setupErr(err))
+	}
+
+	// Disarm the setup close before publishing a session. A close callback
+	// that has started already owns the socket, even if Close has yet to run.
+	if !stopSetupClose() {
+		return fmt.Errorf("finish ws setup: %w", setupCtx.Err())
+	}
+
 	// writeCh decouples data collection from network I/O. Publish it before
 	// marking the client connected so senders never see connected == true
 	// with a nil channel. On exit, mark disconnected first, then clear it.
 	writeCh := make(chan wsMessage, 16)
 	w.writeMu.Lock()
+	// The parent's cancellation may not have reached setupCtx at handoff.
+	handoffErr := ctx.Err()
+	if handoffErr == nil {
+		handoffErr = setupErr(nil)
+	}
+	if handoffErr != nil {
+		w.writeMu.Unlock()
+		return fmt.Errorf("finish ws setup: %w", handoffErr)
+	}
 	w.writeCh = writeCh
+	w.connected.Store(true)
+	accepted = true
 	w.writeMu.Unlock()
 	defer func() {
 		w.connected.Store(false)
@@ -330,16 +423,13 @@ func (w *WSClient) connect(ctx context.Context) error {
 		w.writeCh = nil
 		w.writeMu.Unlock()
 	}()
+	cancelSetup()
 
+	w.notifyStatus(true)
 	if firstMsg.Event != "auth.success" {
 		// It might be a data event already (server pushed sync before auth.success)
 		// Process it and continue
-		w.connected.Store(true)
-		w.notifyStatus(true)
 		w.handleMessage(firstMsg)
-	} else {
-		w.connected.Store(true)
-		w.notifyStatus(true)
 	}
 
 	// Ping interval: send pong responses to server pings.

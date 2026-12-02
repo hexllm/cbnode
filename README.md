@@ -20,7 +20,8 @@ always `singbox`.
   disconnected. While connected, an independent one-minute REST poll reconciles
   users. Accepted node configuration can update the fallback polling interval
   (`base_config.pull_interval`) and traffic reporting interval
-  (`base_config.push_interval`).
+  (`base_config.push_interval`). The WebSocket setup budget covers both the HTTP
+  upgrade and the first application reply.
 - **User controls**: speed limit, device limit, alive-IP tracking, hot update
 - **DNS unlock split** (`action = dns`) and **remote plain-text domain lists** with
   hot reload (see below)
