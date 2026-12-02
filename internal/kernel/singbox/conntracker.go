@@ -68,6 +68,65 @@ func (u *userStats) aliveIPList() map[string]bool {
 
 // ─── ConnTracker ────────────────────────────────────────────────────────────
 
+// globalDeviceSnapshot is shared by tracker generations belonging to one node.
+// Replacements are copied and immutable after publication.
+type globalDeviceSnapshot struct {
+	mu         sync.RWMutex
+	devices    map[int]map[string]bool
+	receivedAt time.Time
+	now        func() time.Time
+}
+
+func newGlobalDeviceSnapshot(now func() time.Time) *globalDeviceSnapshot {
+	if now == nil {
+		now = time.Now
+	}
+	return &globalDeviceSnapshot{devices: make(map[int]map[string]bool), now: now}
+}
+
+func (s *globalDeviceSnapshot) update(users map[int][]string) {
+	if users == nil {
+		return
+	}
+	devices := make(map[int]map[string]bool, len(users))
+	for uid, ips := range users {
+		ipSet := make(map[string]bool, len(ips))
+		for _, ip := range ips {
+			ipSet[ip] = true
+		}
+		devices[uid] = ipSet
+	}
+
+	s.mu.Lock()
+	s.devices = devices
+	s.receivedAt = s.now()
+	s.mu.Unlock()
+	nlog.Core().Debug("global device state updated", "users", len(users))
+}
+
+func (s *globalDeviceSnapshot) clear() {
+	s.mu.Lock()
+	s.devices = make(map[int]map[string]bool)
+	s.receivedAt = time.Time{}
+	s.mu.Unlock()
+	nlog.Core().Debug("global device state cleared")
+}
+
+func (s *globalDeviceSnapshot) read(userID int) (map[string]bool, time.Time, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var ips map[string]bool
+	if src := s.devices[userID]; src != nil {
+		ips = make(map[string]bool, len(src))
+		for ip := range src {
+			ips[ip] = true
+		}
+	}
+	fresh := !s.receivedAt.IsZero() && s.now().Sub(s.receivedAt) <= 60*time.Second
+	return ips, s.receivedAt, fresh
+}
+
 // ConnTracker provides per-user traffic counting, alive IP tracking, device
 // limit gate-keeping, and per-user speed limiting for the sing-box kernel.
 //
@@ -94,18 +153,23 @@ type ConnTracker struct {
 	// deviceLimitFunc resolves a user UUID to their device limit.
 	deviceLimitFunc atomic.Pointer[func(uuid string) (int, bool)]
 
-	// Multi-node device state from panel
-	globalDevices    map[int]map[string]bool // userID → IP → exists
-	globalMu         sync.RWMutex
-	globalLastUpdate time.Time
+	// globalDevices is owned by the logical node and shared across tracker generations.
+	globalDevices *globalDeviceSnapshot
 }
 
-// NewConnTracker creates a tracker.
+// NewConnTracker creates a tracker with private device state for standalone users.
 func NewConnTracker() *ConnTracker {
+	return newConnTracker(newGlobalDeviceSnapshot(time.Now))
+}
+
+func newConnTracker(devices *globalDeviceSnapshot) *ConnTracker {
+	if devices == nil {
+		devices = newGlobalDeviceSnapshot(time.Now)
+	}
 	return &ConnTracker{
 		users:         make(map[int]*userStats),
 		uuidMap:       make(map[string]int),
-		globalDevices: make(map[int]map[string]bool),
+		globalDevices: devices,
 	}
 }
 
@@ -153,27 +217,12 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 
 // UpdateGlobalDevices syncs global device state from panel.
 func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string) {
-	t.globalMu.Lock()
-	t.globalDevices = make(map[int]map[string]bool, len(users))
-	for uid, ips := range users {
-		m := make(map[string]bool, len(ips))
-		for _, ip := range ips {
-			m[ip] = true
-		}
-		t.globalDevices[uid] = m
-	}
-	t.globalLastUpdate = time.Now()
-	t.globalMu.Unlock()
-	nlog.Core().Debug("global device state updated", "users", len(users))
+	t.globalDevices.update(users)
 }
 
 // ClearGlobalDevices resets global device state (on WS disconnect).
 func (t *ConnTracker) ClearGlobalDevices() {
-	t.globalMu.Lock()
-	t.globalDevices = make(map[int]map[string]bool)
-	t.globalLastUpdate = time.Time{}
-	t.globalMu.Unlock()
-	nlog.Core().Debug("global device state cleared")
+	t.globalDevices.clear()
 }
 
 // ─── adapter.ConnectionTracker ──────────────────────────────────────────────
@@ -306,18 +355,9 @@ func (t *ConnTracker) deviceLimitExceededLocked(us *userStats, userID int, sourc
 	}
 	localCount := len(us.ips)
 
-	// Check global state freshness and copy it while holding globalMu so a
-	// concurrent UpdateGlobalDevices cannot replace the map under us.
-	t.globalMu.RLock()
-	globalStale := time.Since(t.globalLastUpdate) > 60*time.Second
-	var globalIPs map[string]bool
-	if src := t.globalDevices[userID]; src != nil {
-		globalIPs = make(map[string]bool, len(src))
-		for ip := range src {
-			globalIPs[ip] = true
-		}
-	}
-	t.globalMu.RUnlock()
+	// Read an immutable snapshot copy and its receive-side freshness together.
+	globalIPs, _, globalFresh := t.globalDevices.read(userID)
+	globalStale := !globalFresh
 
 	// Stale or missing global state → local-only check. Local state is the
 	// complete truth in this case, so enforce a strict cap (no lexicographic

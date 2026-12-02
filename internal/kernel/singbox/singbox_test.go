@@ -360,3 +360,128 @@ func TestStartLockedRejectsEmptyUsers(t *testing.T) {
 		t.Fatal("kernel must not be running after a rejected empty start")
 	}
 }
+
+type testDeviceClock struct {
+	mu  sync.RWMutex
+	now time.Time
+}
+
+func (c *testDeviceClock) Now() time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.now
+}
+
+func (c *testDeviceClock) Set(now time.Time) {
+	c.mu.Lock()
+	c.now = now
+	c.mu.Unlock()
+}
+
+func TestGlobalDevicesSurviveZeroUsersAndKernelReplacement(t *testing.T) {
+	clock := &testDeviceClock{now: time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)}
+	s := New(config.KernelConfig{})
+	s.deviceSnapshot = newGlobalDeviceSnapshot(clock.Now)
+	input := map[int][]string{7: {"198.51.100.7"}}
+	s.UpdateGlobalDevices(input)
+	acceptedAt := clock.Now()
+	input[7][0] = "203.0.113.9"
+
+	clock.Set(acceptedAt.Add(10 * time.Second))
+	first := s.initializeConnTracker(nil)
+	s.connTracker = first
+	ips, firstAcceptedAt, fresh := first.globalDevices.read(7)
+	if !fresh || !ips["198.51.100.7"] || firstAcceptedAt != acceptedAt {
+		t.Fatalf("first tracker snapshot = (%v, %v, %v), want copied devices at %v", ips, firstAcceptedAt, fresh, acceptedAt)
+	}
+	ips["192.0.2.7"] = true
+	if stored, _, _ := first.globalDevices.read(7); stored["192.0.2.7"] {
+		t.Fatal("reading device state must not expose the stored snapshot map")
+	}
+	// A short Stop ends the tracker generation, not the logical node snapshot.
+	s.Stop()
+	clock.Set(acceptedAt.Add(20 * time.Second))
+	second := s.initializeConnTracker(nil)
+	s.connTracker = second
+	ips, secondAcceptedAt, fresh := second.globalDevices.read(7)
+	if !fresh || !ips["198.51.100.7"] || secondAcceptedAt != acceptedAt {
+		t.Fatalf("replacement tracker snapshot = (%v, %v, %v), want unchanged snapshot at %v", ips, secondAcceptedAt, fresh, acceptedAt)
+	}
+	if first.globalDevices != second.globalDevices {
+		t.Fatal("tracker generations must share the logical node device snapshot")
+	}
+}
+
+func TestGlobalDevicesFreshnessAndClear(t *testing.T) {
+	clock := &testDeviceClock{now: time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)}
+	s := New(config.KernelConfig{})
+	s.deviceSnapshot = newGlobalDeviceSnapshot(clock.Now)
+	first := s.initializeConnTracker(nil)
+	second := s.initializeConnTracker(nil)
+	s.UpdateGlobalDevices(map[int][]string{7: {"198.51.100.7"}})
+	acceptedAt := clock.Now()
+	_, snapshotAcceptedAt, fresh := first.globalDevices.read(7)
+	if !fresh || snapshotAcceptedAt != acceptedAt {
+		t.Fatalf("initial device state freshness = (%v, %v), want fresh at %v", snapshotAcceptedAt, fresh, acceptedAt)
+	}
+
+	clock.Set(acceptedAt.Add(5 * time.Second))
+	second.UpdateGlobalDevices(nil)
+	ips, stillAcceptedAt, fresh := first.globalDevices.read(7)
+	if !fresh || !ips["198.51.100.7"] || stillAcceptedAt != acceptedAt {
+		t.Fatalf("unknown update changed snapshot: (%v, %v, %v)", ips, stillAcceptedAt, fresh)
+	}
+
+	second.SetUserMap(map[string]int{"uuid-7": 7})
+	state := second.users[7]
+	state.mu.Lock()
+	state.ips["203.0.113.7"] = 1
+	state.connCount = 1
+	state.mu.Unlock()
+
+	clock.Set(acceptedAt.Add(60 * time.Second))
+	if _, readAcceptedAt, readFresh := second.globalDevices.read(7); !readFresh || readAcceptedAt != acceptedAt {
+		t.Fatalf("snapshot at exactly 60 seconds = (%v, %v), want fresh at %v", readAcceptedAt, readFresh, acceptedAt)
+	}
+	state.mu.Lock()
+	freshRejected := second.deviceLimitExceededLocked(state, 7, "198.51.100.7", 1)
+	state.mu.Unlock()
+	if freshRejected {
+		t.Fatal("fresh global state at exactly 60 seconds must permit a globally known device")
+	}
+
+	clock.Set(acceptedAt.Add(60*time.Second + time.Nanosecond))
+	if _, _, fresh = second.globalDevices.read(7); fresh {
+		t.Fatal("device snapshot must be stale after 60 seconds")
+	}
+	state.mu.Lock()
+	staleRejected := second.deviceLimitExceededLocked(state, 7, "198.51.100.7", 1)
+	state.mu.Unlock()
+	if !staleRejected {
+		t.Fatal("stale global state must fall back to the strict local device limit")
+	}
+
+	clock.Set(acceptedAt.Add(61 * time.Second))
+	emptyUpdateAt := clock.Now()
+	s.UpdateGlobalDevices(map[int][]string{})
+	ips, emptyAcceptedAt, fresh := first.globalDevices.read(7)
+	if len(ips) != 0 || !fresh || emptyAcceptedAt != emptyUpdateAt {
+		t.Fatalf("explicit empty update = (%v, %v, %v), want empty fresh snapshot at %v", ips, emptyAcceptedAt, fresh, emptyUpdateAt)
+	}
+	if _, secondAcceptedAt, secondFresh := second.globalDevices.read(7); secondAcceptedAt != emptyUpdateAt || !secondFresh {
+		t.Fatalf("second generation did not observe empty snapshot: (%v, %v)", secondAcceptedAt, secondFresh)
+	}
+
+	other := New(config.KernelConfig{})
+	otherClock := &testDeviceClock{now: clock.Now()}
+	other.deviceSnapshot = newGlobalDeviceSnapshot(otherClock.Now)
+	other.UpdateGlobalDevices(map[int][]string{8: {"203.0.113.8"}})
+	otherTracker := other.initializeConnTracker(nil)
+	s.ClearGlobalDevices()
+	if _, clearedAt, fresh := second.globalDevices.read(7); clearedAt != (time.Time{}) || fresh {
+		t.Fatalf("clearing one generation did not clear shared state: (%v, %v)", clearedAt, fresh)
+	}
+	if ips, _, fresh := otherTracker.globalDevices.read(8); !fresh || !ips["203.0.113.8"] {
+		t.Fatalf("clearing one node affected another node: (%v, fresh=%v)", ips, fresh)
+	}
+}

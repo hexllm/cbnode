@@ -52,6 +52,9 @@ type SingBox struct {
 	// Created fresh on every full (re)start; a no-change Reload keeps it.
 	connTracker *ConnTracker
 
+	// Device snapshots belong to this logical node, not to a tracker generation.
+	deviceSnapshot *globalDeviceSnapshot
+
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	// Set once by SetSpeedLimitFunc and forwarded to every new ConnTracker.
 	speedLimitFunc func(string) *rate.Limiter
@@ -76,12 +79,10 @@ type SingBox struct {
 }
 
 func New(cfg config.KernelConfig) *SingBox {
-	return &SingBox{cfg: cfg}
+	return &SingBox{cfg: cfg, deviceSnapshot: newGlobalDeviceSnapshot(time.Now)}
 }
 
 var _ kernel.Kernel = (*SingBox)(nil)
-
-
 
 func (s *SingBox) Protocols() []string {
 	return []string{"shadowsocks", "trojan", "anytls", "snell"}
@@ -219,15 +220,8 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	s.tls = tls
 	s.customHash = s.customFingerprint(cfgMap)
 
-	// Fresh tracker on full restart.
-	s.connTracker = NewConnTracker()
-	s.connTracker.SetUserMap(buildUserMap(users))
-	if s.speedLimitFunc != nil {
-		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
-	}
-	if s.deviceLimitFunc != nil {
-		s.connTracker.SetDeviceLimitFunc(s.deviceLimitFunc)
-	}
+	// Fresh tracker on full restart, sharing only the node's device snapshot.
+	s.connTracker = s.initializeConnTracker(users)
 
 	s.trackerRegistered = false
 	s.registerTracker(ctx)
@@ -339,6 +333,22 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	return nil
 }
 
+// initializeConnTracker builds one tracker generation with node-wide device state.
+func (s *SingBox) initializeConnTracker(users []model.UserSpec) *ConnTracker {
+	if s.deviceSnapshot == nil {
+		s.deviceSnapshot = newGlobalDeviceSnapshot(time.Now)
+	}
+	tracker := newConnTracker(s.deviceSnapshot)
+	tracker.SetUserMap(buildUserMap(users))
+	if s.speedLimitFunc != nil {
+		tracker.SetSpeedLimitFunc(s.speedLimitFunc)
+	}
+	if s.deviceLimitFunc != nil {
+		tracker.SetDeviceLimitFunc(s.deviceLimitFunc)
+	}
+	return tracker
+}
+
 // registerTracker wires the ConnTracker to the current Router exactly once.
 // The ConnTracker handles both byte counting and optional rate limiting
 // in a single wrapper, so no additional trackers are needed.
@@ -445,17 +455,18 @@ func (s *SingBox) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 func (s *SingBox) UpdateGlobalDevices(users map[int][]string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.connTracker != nil {
-		s.connTracker.UpdateGlobalDevices(users)
+	if s.deviceSnapshot == nil {
+		return
 	}
+	s.deviceSnapshot.update(users)
 }
 
 // ClearGlobalDevices clears the global device state (on WS disconnect).
 func (s *SingBox) ClearGlobalDevices() {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.connTracker != nil {
-		s.connTracker.ClearGlobalDevices()
+	if s.deviceSnapshot != nil {
+		s.deviceSnapshot.clear()
 	}
 }
 
