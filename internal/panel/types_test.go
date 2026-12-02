@@ -228,31 +228,46 @@ func TestDecodeWeakRaw_CertConfigLegacyKeys(t *testing.T) {
 	}
 }
 
-// The panel may serialize an unset base_config as [] or null; both must decode
-// to the zero value instead of failing the whole machine-nodes response.
-func TestMachineNodesResponseToleratesEmptyBaseConfig(t *testing.T) {
-	for _, payload := range []string{
-		`{"nodes":[{"id":1,"type":"vmess"}],"base_config":[]}`,
-		`{"nodes":[{"id":1,"type":"vmess"}],"base_config":null}`,
+func TestMachineNodesResponseBaseConfigPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		want         MachineBaseConfig
+	}{
+		{"missing", ``, MachineBaseConfig{}},
+		{"null", `,"base_config":null`, MachineBaseConfig{}},
+		{"empty object", `,"base_config":{}`, MachineBaseConfig{}},
+		{"PHP empty array", `,"base_config":[]`, MachineBaseConfig{}},
+		{"null members", `,"base_config":{"push_interval":null,"pull_interval":null}`, MachineBaseConfig{}},
+		{"push only", `,"base_config":{"push_interval":30}`, MachineBaseConfig{PushInterval: 30, HasPushInterval: true}},
+		{"explicit push zero", `,"base_config":{"push_interval":0}`, MachineBaseConfig{HasPushInterval: true}},
+		{"explicit pull zero", `,"base_config":{"pull_interval":0}`, MachineBaseConfig{HasPullInterval: true}},
+		{"negative pull and null push", `,"base_config":{"push_interval":null,"pull_interval":-5}`, MachineBaseConfig{PullInterval: -5, HasPullInterval: true}},
+		{"both", `,"base_config":{"push_interval":30,"pull_interval":60}`, MachineBaseConfig{PushInterval: 30, PullInterval: 60, HasPushInterval: true, HasPullInterval: true}},
 	} {
-		var out MachineNodesResponse
-		if err := json.Unmarshal([]byte(payload), &out); err != nil {
-			t.Fatalf("unmarshal %s: %v", payload, err)
-		}
-		if len(out.Nodes) != 1 || out.Nodes[0].ID != 1 {
-			t.Fatalf("nodes lost for %s: %#v", payload, out.Nodes)
-		}
-		if out.BaseConfig.PushInterval != 0 || out.BaseConfig.PullInterval != 0 {
-			t.Fatalf("base_config must be zero for %s, got %#v", payload, out.BaseConfig)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			payload := `{"nodes":[{"id":1,"type":"trojan","name":"node"}]` + tc.config + `}`
+			var out MachineNodesResponse
+			if err := json.Unmarshal([]byte(payload), &out); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if len(out.Nodes) != 1 || out.Nodes[0].ID != 1 {
+				t.Fatalf("nodes lost: %#v", out.Nodes)
+			}
+			if out.BaseConfig != tc.want {
+				t.Fatalf("base_config = %+v, want %+v", out.BaseConfig, tc.want)
+			}
+		})
 	}
+}
 
-	var out MachineNodesResponse
-	if err := json.Unmarshal([]byte(`{"base_config":{"push_interval":30,"pull_interval":60}}`), &out); err != nil {
-		t.Fatalf("object base_config: %v", err)
+func TestMachineBaseConfigPresenceIsNotOnWire(t *testing.T) {
+	cfg := MachineBaseConfig{PullInterval: -5, HasPushInterval: true, HasPullInterval: true}
+	got, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal base_config: %v", err)
 	}
-	if out.BaseConfig.PushInterval != 30 || out.BaseConfig.PullInterval != 60 {
-		t.Fatalf("object base_config lost: %#v", out.BaseConfig)
+	if want := `{"push_interval":0,"pull_interval":-5}`; string(got) != want {
+		t.Fatalf("base_config JSON = %s, want %s", got, want)
 	}
 }
 

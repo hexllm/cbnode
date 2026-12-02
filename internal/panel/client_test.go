@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -262,6 +267,321 @@ func TestGetUsers_NotModified(t *testing.T) {
 	}
 	if users != nil {
 		t.Error("expected nil for 304")
+	}
+}
+
+func TestGetMachineNodes_ValidInventory(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       []MachineNode
+		baseConfig MachineBaseConfig
+	}{
+		{name: "empty", body: `{"nodes":[]}`, want: []MachineNode{}},
+		{name: "surrounding whitespace", body: " \t\r\n{\"nodes\":[]}\n\t ", want: []MachineNode{}},
+		{
+			name: "populated",
+			body: `{
+				"nodes": [
+					{"id":9,"type":"shadowsocks","name":"north"},
+					{"id":2,"type":"trojan","name":"south"},
+					{"id":5,"type":"anytls","name":""},
+					{"id":1,"type":"snell","name":"west"}
+				],
+				"base_config":{"push_interval":30,"pull_interval":60}
+			}`,
+			want: []MachineNode{
+				{ID: 9, Type: "shadowsocks", Name: "north"},
+				{ID: 2, Type: "trojan", Name: "south"},
+				{ID: 5, Type: "anytls", Name: ""},
+				{ID: 1, Type: "snell", Name: "west"},
+			},
+			baseConfig: MachineBaseConfig{PushInterval: 30, PullInterval: 60, HasPushInterval: true, HasPullInterval: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v2/server/machine/nodes" || r.URL.RawQuery != "" {
+					t.Error("expected POST to the machine nodes path without a query")
+				}
+				var auth map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&auth); err != nil {
+					t.Errorf("decode request body: %v", err)
+				} else if len(auth) != 3 || auth["token"] != "test-token" || auth["machine_id"] != float64(7) || auth["node_id"] != float64(1) {
+					t.Error("expected only token, machine_id and node_id in the request body")
+				}
+				_, _ = w.Write([]byte(tc.body))
+			})
+			defer ts.Close()
+
+			got, err := client.GetMachineNodes()
+			if err != nil || got == nil {
+				t.Fatalf("GetMachineNodes: response=%+v, err=%v", got, err)
+			}
+			if got.Nodes == nil || !slices.Equal(got.Nodes, tc.want) {
+				t.Fatalf("nodes = %#v, want %#v", got.Nodes, tc.want)
+			}
+			if got.BaseConfig != tc.baseConfig {
+				t.Fatalf("base_config = %+v, want %+v", got.BaseConfig, tc.baseConfig)
+			}
+		})
+	}
+}
+
+func TestGetMachineNodes_RejectsInvalidInventory(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"missing nodes", `{}`},
+		{"null nodes", `{"nodes":null}`},
+		{"non-array nodes", `{"nodes":{}}`},
+		{"null entry", `{"nodes":[null]}`},
+		{"missing id", `{"nodes":[{"type":"trojan","name":"node"}]}`},
+		{"null id", `{"nodes":[{"id":null,"type":"trojan","name":"node"}]}`},
+		{"zero id", `{"nodes":[{"id":0,"type":"trojan","name":"node"}]}`},
+		{"negative id", `{"nodes":[{"id":-2,"type":"trojan","name":"node"}]}`},
+		{"string id", `{"nodes":[{"id":"2","type":"trojan","name":"node"}]}`},
+		{"decimal id", `{"nodes":[{"id":2.0,"type":"trojan","name":"node"}]}`},
+		{"exponent id", `{"nodes":[{"id":2e0,"type":"trojan","name":"node"}]}`},
+		{"missing type", `{"nodes":[{"id":2,"name":"node"}]}`},
+		{"missing name", `{"nodes":[{"id":2,"type":"trojan"}]}`},
+		{"null name", `{"nodes":[{"id":2,"type":"trojan","name":null}]}`},
+		{"unsupported type after valid entry", `{"nodes":[{"id":1,"type":"trojan","name":"first"},{"id":2,"type":"synthetic-inventory-marker","name":"second"}]}`},
+		{"duplicate id across types", `{"nodes":[{"id":1,"type":"trojan","name":"first"},{"id":1,"type":"snell","name":"second"}]}`},
+		{"incomplete response", `{"nodes":[]`},
+		{"trailing response data", `{"nodes":[]} {}`},
+		{"invalid base config", `{"nodes":[],"base_config":"synthetic-inventory-marker"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			})
+			defer ts.Close()
+
+			got, err := client.GetMachineNodes()
+			if err == nil || got != nil {
+				t.Fatalf("invalid inventory must return an error and no response (error=%t, response=%t)", err != nil, got != nil)
+			}
+			if msg := err.Error(); strings.Contains(msg, "test-token") || strings.Contains(msg, "synthetic-inventory-marker") || strings.Contains(msg, tc.body) {
+				t.Fatal("inventory error echoed request credentials or response data")
+			}
+		})
+	}
+}
+
+func TestReportMachineStatus_RequestShape(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		netOut float64
+	}{
+		{"with net", 12.5},
+		{"without net", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := map[string]any{
+				"token":      "test-token",
+				"machine_id": float64(7),
+				"node_id":    float64(1),
+				"cpu":        10.5,
+				"mem":        map[string]any{"total": float64(100), "used": float64(50)},
+				"swap":       map[string]any{"total": float64(20), "used": float64(2)},
+				"disk":       map[string]any{"total": float64(200), "used": float64(80)},
+			}
+			if tc.netOut >= 0 {
+				want["net"] = map[string]any{"in_speed": float64(0), "out_speed": tc.netOut}
+			}
+			ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v2/server/machine/status" || r.URL.RawQuery != "" {
+					t.Error("expected POST to the machine status path without a query")
+				}
+				var payload map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode request body: %v", err)
+				} else if !reflect.DeepEqual(payload, want) {
+					t.Error("unexpected machine status request payload")
+				}
+				w.WriteHeader(http.StatusOK)
+			})
+			defer ts.Close()
+
+			if err := client.ReportMachineStatus(10.5, [2]uint64{100, 50}, [2]uint64{20, 2}, [2]uint64{200, 80}, 0, tc.netOut); err != nil {
+				t.Fatalf("ReportMachineStatus: %v", err)
+			}
+		})
+	}
+}
+
+type machineRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f machineRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
+	return f(r)
+}
+
+func TestMachineRESTContextsHonorCancel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*Client, context.Context) error
+	}{
+		{"nodes", func(c *Client, ctx context.Context) error {
+			_, err := c.GetMachineNodesContext(ctx)
+			return err
+		}},
+		{"status", func(c *Client, ctx context.Context) error {
+			return c.ReportMachineStatusContext(ctx, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, -1, -1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			called := false
+			client := NewClient(ClientConfig{URL: "https://panel.invalid", Token: "test-token", MachineID: 7})
+			client.httpClient = &http.Client{Transport: machineRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				called = true
+				if r.Context() != ctx {
+					t.Error("transport did not receive the caller's context")
+				}
+				cancel()
+				if err := r.Context().Err(); err != nil {
+					return nil, err
+				}
+				return nil, errors.New("transport did not receive cancellation")
+			})}
+			if err := tc.call(client, ctx); !called || !errors.Is(err, context.Canceled) {
+				t.Fatalf("transport called=%t, request error=%v, want context.Canceled", called, err)
+			}
+		})
+	}
+}
+
+func TestMachineRESTStatusReadInterrupted(t *testing.T) {
+	for _, endpoint := range []struct {
+		name string
+		call func(*testing.T, *Client) error
+	}{
+		{"nodes", func(t *testing.T, c *Client) error {
+			got, err := c.GetMachineNodesContext(context.Background())
+			if got != nil {
+				t.Error("interrupted response returned an inventory")
+			}
+			return err
+		}},
+		{"status", func(_ *testing.T, c *Client) error {
+			return c.ReportMachineStatusContext(context.Background(), 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, -1, -1)
+		}},
+	} {
+		for _, tc := range []struct {
+			name  string
+			cause error
+		}{
+			{"cancel", context.Canceled},
+			{"deadline", context.DeadlineExceeded},
+		} {
+			t.Run(endpoint.name+"/"+tc.name, func(t *testing.T) {
+				const partial = "synthetic-partial-body"
+				const readDetail = "synthetic-read-detail"
+				readErr := fmt.Errorf("%s: %w", readDetail, tc.cause)
+				client := NewClient(ClientConfig{URL: "https://panel.invalid", Token: "test-token", MachineID: 7})
+				client.httpClient = &http.Client{Transport: machineRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Body:       io.NopCloser(io.MultiReader(strings.NewReader(partial), iotest.ErrReader(readErr))),
+					}, nil
+				})}
+
+				err := endpoint.call(t, client)
+				if err == nil || !strings.Contains(err.Error(), "status 503") {
+					t.Fatal("response error must preserve HTTP status 503")
+				}
+				if !errors.Is(err, tc.cause) {
+					t.Errorf("response error must preserve %v", tc.cause)
+				}
+				if strings.Contains(err.Error(), partial) || strings.Contains(err.Error(), readDetail) {
+					t.Error("response error echoed body data or read-error details")
+				}
+			})
+		}
+	}
+}
+
+func TestGetMachineNodesContextCanceledWhileReading(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := NewClient(ClientConfig{URL: "https://panel.invalid", Token: "test-token", MachineID: 7})
+	client.httpClient = &http.Client{Transport: machineRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		readErr := r.Context().Err()
+		if readErr == nil {
+			return nil, errors.New("transport did not receive cancellation")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(iotest.ErrReader(readErr)),
+		}, nil
+	})}
+
+	got, err := client.GetMachineNodesContext(ctx)
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("response=%+v, error=%v, want nil response and context.Canceled", got, err)
+	}
+}
+
+func TestReadMachineNodesBody(t *testing.T) {
+	const limit = 4
+	for _, tc := range []struct {
+		name, input string
+		unread      int
+	}{
+		{"EOF before limit", "abc", 0},
+		{"exact limit", "abcd", 0},
+		{"one byte over limit", "abcde", 0},
+		{"stop at limit plus one", "abcdef", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := strings.NewReader(tc.input)
+			got, err := readMachineNodesBody(r, limit)
+			if len(tc.input) > limit {
+				if got != nil || err == nil || !strings.Contains(err.Error(), "exceeds 4 bytes") {
+					t.Fatal("oversize body must return a size error and no bytes")
+				}
+			} else if err != nil || string(got) != tc.input {
+				t.Fatal("body ending at or before the limit must be read completely")
+			}
+			if r.Len() != tc.unread {
+				t.Errorf("unread bytes = %d, want %d", r.Len(), tc.unread)
+			}
+		})
+	}
+
+	t.Run("read error", func(t *testing.T) {
+		r := io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(context.DeadlineExceeded))
+		if got, err := readMachineNodesBody(r, limit); got != nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("interrupted read must preserve the deadline error and discard bytes")
+		}
+	})
+}
+
+type machineReadFunc func([]byte) (int, error)
+
+func (f machineReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestGetMachineNodesRejectsReadErrorWithCompleteJSON(t *testing.T) {
+	const body = `{"nodes":[]}`
+	reader := strings.NewReader(body)
+	client := NewClient(ClientConfig{URL: "https://panel.invalid", Token: "test-token", MachineID: 7})
+	client.httpClient = &http.Client{Transport: machineRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(machineReadFunc(func(p []byte) (int, error) {
+				n, err := reader.Read(p)
+				if n > 0 && reader.Len() == 0 {
+					return n, io.ErrUnexpectedEOF
+				}
+				return n, err
+			})),
+		}, nil
+	})}
+	if got, err := client.GetMachineNodes(); got != nil || err == nil {
+		t.Fatal("a complete JSON prefix with a read error must not yield an inventory")
 	}
 }
 

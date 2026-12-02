@@ -469,29 +469,90 @@ func fetchSnapshot[T any](ctx context.Context, c *Client, path string, validator
 	return value, func() { validator.accept(seq, tag) }, nil
 }
 
+// maxMachineNodesResponseBytes is the response body limit for the machine nodes endpoint.
+const maxMachineNodesResponseBytes = 10 << 20
+
 // GetMachineNodes fetches the list of active nodes bound to this machine.
 func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
-	resp, err := c.doRequest("POST", "/api/v2/server/machine/nodes", nil, "")
+	return c.GetMachineNodesContext(context.Background())
+}
+
+// GetMachineNodesContext is GetMachineNodes bound to ctx.
+func (c *Client) GetMachineNodesContext(ctx context.Context) (*MachineNodesResponse, error) {
+	resp, err := c.doRequestWithHeadersContext(ctx, "POST", "/api/v2/server/machine/nodes", nil, "", nil)
 	if err != nil {
 		return nil, fmt.Errorf("get machine nodes: %w", err)
 	}
-	defer drainAndClose(resp.Body)
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("machine nodes status %d: %s", resp.StatusCode, body)
+		return nil, readHTTPStatusError(resp, "machine nodes status")
 	}
 
-	var out MachineNodesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode machine nodes: %w", err)
+	body, err := readMachineNodesBody(resp.Body, maxMachineNodesResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read machine nodes: %w", err)
 	}
-	return &out, nil
+	var wire struct {
+		Nodes []struct {
+			ID   *int    `json:"id"`
+			Type *string `json:"type"`
+			Name *string `json:"name"`
+		} `json:"nodes"`
+		BaseConfig MachineBaseConfig `json:"base_config"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		// Decoder errors can contain response data.
+		return nil, errors.New("decode machine nodes: invalid response")
+	}
+	if wire.Nodes == nil {
+		return nil, errors.New("invalid machine nodes: expected nodes array")
+	}
+
+	nodes := make([]MachineNode, len(wire.Nodes))
+	seen := make(map[int]struct{}, len(wire.Nodes))
+	for i, entry := range wire.Nodes {
+		if entry.ID == nil || entry.Type == nil || entry.Name == nil {
+			return nil, fmt.Errorf("invalid machine nodes: entry %d requires id, type and name", i)
+		}
+		id, nodeType := *entry.ID, *entry.Type
+		if id <= 0 {
+			return nil, fmt.Errorf("invalid machine nodes: entry %d has a non-positive id", i)
+		}
+		if _, exists := seen[id]; exists {
+			return nil, fmt.Errorf("invalid machine nodes: entry %d has a duplicate id", i)
+		}
+		switch nodeType {
+		case "shadowsocks", "trojan", "anytls", "snell":
+		default:
+			return nil, fmt.Errorf("invalid machine nodes: entry %d has an unsupported type", i)
+		}
+		seen[id] = struct{}{}
+		nodes[i] = MachineNode{ID: id, Type: nodeType, Name: *entry.Name}
+	}
+	return &MachineNodesResponse{Nodes: nodes, BaseConfig: wire.BaseConfig}, nil
+}
+
+func readMachineNodesBody(r io.Reader, maxBytes int64) ([]byte, error) {
+	// Read one extra byte to distinguish a body at the limit from a truncated one.
+	body, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, safeBodyReadError(err)
+	}
+	if int64(len(body)) > maxBytes {
+		return nil, fmt.Errorf("response body exceeds %d bytes", maxBytes)
+	}
+	return body, nil
 }
 
 // ReportMachineStatus sends machine-level load metrics to the panel.
 // netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
 func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
+	return c.ReportMachineStatusContext(context.Background(), cpu, mem, swap, disk, netIn, netOut)
+}
+
+// ReportMachineStatusContext is ReportMachineStatus bound to ctx.
+func (c *Client) ReportMachineStatusContext(ctx context.Context, cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
 	payload := map[string]interface{}{
 		"cpu":  cpu,
 		"mem":  map[string]interface{}{"total": mem[0], "used": mem[1]},
@@ -501,7 +562,7 @@ func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, net
 	if netIn >= 0 && netOut >= 0 {
 		payload["net"] = map[string]interface{}{"in_speed": netIn, "out_speed": netOut}
 	}
-	return c.postJSON("/api/v2/server/machine/status", payload)
+	return c.postJSONWithHeadersContext(ctx, "/api/v2/server/machine/status", payload, nil)
 }
 
 // injectAuth writes machine authentication fields into a payload map.
@@ -524,15 +585,7 @@ func (c *Client) authQuery() url.Values {
 	return q
 }
 
-// postJSON marshals a map payload (with auth fields injected) and POSTs it.
-func (c *Client) postJSON(path string, payload map[string]interface{}) error {
-	return c.postJSONWithHeaders(path, payload, nil)
-}
-
-func (c *Client) postJSONWithHeaders(path string, payload map[string]interface{}, headers map[string]string) error {
-	return c.postJSONWithHeadersContext(context.Background(), path, payload, headers)
-}
-
+// postJSONWithHeadersContext injects auth, marshals the payload and POSTs it.
 func (c *Client) postJSONWithHeadersContext(ctx context.Context, path string, payload map[string]interface{}, headers map[string]string) error {
 	c.injectAuth(payload)
 
@@ -545,22 +598,33 @@ func (c *Client) postJSONWithHeadersContext(ctx context.Context, path string, pa
 	if err != nil {
 		return fmt.Errorf("post %s: %w", path, err)
 	}
-	defer drainAndClose(resp.Body)
-
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
+		defer resp.Body.Close()
+		return readHTTPStatusError(resp, "status")
 	}
-	// apiSuccess is already counted by doRequest for 2xx/3xx responses.
+	defer drainAndClose(resp.Body)
+	// doRequestWithHeadersContext already counted this response in apiSuccess.
 	return nil
 }
 
-func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
-	return c.doRequestWithHeaders(method, path, body, ifNoneMatch, nil)
+func readHTTPStatusError(resp *http.Response, prefix string) error {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return fmt.Errorf("%s %d: %w", prefix, resp.StatusCode, safeBodyReadError(err))
+	}
+	return fmt.Errorf("%s %d: %s", prefix, resp.StatusCode, body)
 }
 
-func (c *Client) doRequestWithHeaders(method, path string, body []byte, ifNoneMatch string, headers map[string]string) (*http.Response, error) {
-	return c.doRequestWithHeadersContext(context.Background(), method, path, body, ifNoneMatch, headers)
+// safeBodyReadError preserves context errors without exposing read-error text.
+func safeBodyReadError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return errors.New("could not read response body")
+	}
 }
 
 func (c *Client) doRequestWithHeadersContext(ctx context.Context, method, path string, body []byte, ifNoneMatch string, headers map[string]string) (*http.Response, error) {

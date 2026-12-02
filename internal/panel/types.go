@@ -95,26 +95,36 @@ type MachineNodesResponse struct {
 type MachineBaseConfig struct {
 	PushInterval int `json:"push_interval"`
 	PullInterval int `json:"pull_interval"`
+
+	// Presence flags track non-null integers, including zero and negative values.
+	HasPushInterval bool `json:"-"`
+	HasPullInterval bool `json:"-"`
 }
 
 // UnmarshalJSON tolerates panels that serialize an unset base_config as [] or
-// null instead of an object. Those are treated as the zero value rather than
-// failing the whole machine-nodes response.
+// null and records which interval fields have non-null values.
 func (b *MachineBaseConfig) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] == '[' {
 		*b = MachineBaseConfig{}
 		return nil
 	}
-	if trimmed[0] != '{' {
-		return fmt.Errorf("MachineBaseConfig: expected object, null or array, got %s", string(trimmed))
+	var wire struct {
+		PushInterval *int `json:"push_interval"`
+		PullInterval *int `json:"pull_interval"`
 	}
-	type alias MachineBaseConfig
-	var aux alias
-	if err := json.Unmarshal(trimmed, &aux); err != nil {
+	if err := json.Unmarshal(trimmed, &wire); err != nil {
 		return err
 	}
-	*b = MachineBaseConfig(aux)
+	*b = MachineBaseConfig{}
+	if wire.PushInterval != nil {
+		b.PushInterval = *wire.PushInterval
+		b.HasPushInterval = true
+	}
+	if wire.PullInterval != nil {
+		b.PullInterval = *wire.PullInterval
+		b.HasPullInterval = true
+	}
 	return nil
 }
 
