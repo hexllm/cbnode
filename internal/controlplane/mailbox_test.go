@@ -99,7 +99,7 @@ func TestNodeMailboxReconcileNotifies(t *testing.T) {
 
 func TestNodeMailboxSeedBaselineEnablesDelta(t *testing.T) {
 	mb := NewNodeMailbox()
-	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "u1"}, {ID: 2, UUID: "u2"}}, nil)
+	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "u1"}, {ID: 2, UUID: "u2"}})
 	mb.MarkReady()
 
 	// Drain MarkReady notify
@@ -135,7 +135,7 @@ func TestNodeMailboxSeedBaselineEnablesDelta(t *testing.T) {
 
 func TestNodeMailboxRemoveAllUsersKeepsEmptySlice(t *testing.T) {
 	mb := NewNodeMailbox()
-	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "u1"}, {ID: 2, UUID: "u2"}}, nil)
+	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "u1"}, {ID: 2, UUID: "u2"}})
 	mb.MarkReady()
 
 	// Drain MarkReady notify
@@ -166,9 +166,27 @@ func TestNodeMailboxRemoveAllUsersKeepsEmptySlice(t *testing.T) {
 	}
 }
 
+func TestNodeMailboxUserBaselineDistinguishesUnknownFromEmpty(t *testing.T) {
+	mb := NewNodeMailbox()
+	mb.MarkReady()
+	mb.SeedBaseline(nil)
+	if mb.HasUserBaseline() {
+		t.Fatal("a nil seed is not a baseline")
+	}
+	mb.Apply(Event{Type: EventSyncUsers, Users: []model.UserSpec{}})
+	state := mb.DrainIfReady()
+	if !mb.HasUserBaseline() {
+		t.Fatal("an explicit empty list is a baseline")
+	}
+	mb.RejectUsers(state.Version.Users)
+	if mb.HasUserBaseline() || !mb.DrainIfReady().NeedsReconcile {
+		t.Fatal("a rejected baseline requires a new snapshot")
+	}
+}
+
 func TestNodeMailboxFullSyncEmptyUsers(t *testing.T) {
 	mb := NewNodeMailbox()
-	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "u1"}}, nil)
+	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "u1"}})
 	mb.MarkReady()
 
 	// Explicit empty full sync must also drain as non-nil empty.
@@ -184,7 +202,7 @@ func TestNodeMailboxFullSyncEmptyUsers(t *testing.T) {
 
 func TestNodeMailboxDeltaFailedApplyNotifies(t *testing.T) {
 	mb := NewNodeMailbox()
-	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "u1"}}, nil)
+	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "u1"}})
 	mb.MarkReady()
 
 	// Drain MarkReady notify

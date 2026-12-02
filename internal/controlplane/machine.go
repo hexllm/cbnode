@@ -66,14 +66,14 @@ func (p *MachinePanelControlPlane) Initial(
 		bootstrap.PullInterval = hs.Settings.PullInterval
 	}
 
-	configSnapshot, err := p.client.GetConfigContext(ctx)
+	configSnapshot, acceptConfig, err := p.client.FetchConfig(ctx, true)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config: %w", err)
 	}
 	if configSnapshot == nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config is nil")
 	}
-	users, err := p.client.GetUsersContext(ctx)
+	users, acceptUsers, err := p.client.FetchUsers(ctx, true)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial users: %w", err)
 	}
@@ -84,6 +84,8 @@ func (p *MachinePanelControlPlane) Initial(
 	bootstrap.ConfigPushInterval = configSnapshot.BaseConfig.PushInterval
 	bootstrap.ConfigPullInterval = configSnapshot.BaseConfig.PullInterval
 	bootstrap.Users = model.UserSpecsFromPanel(users)
+	bootstrap.AcceptConfig = acceptConfig
+	bootstrap.AcceptUsers = acceptUsers
 
 	// Register mailbox access after the initial snapshot is prepared, so the
 	// Service can start the kernel immediately and only then drain coalesced WS
@@ -100,26 +102,28 @@ func (p *MachinePanelControlPlane) Initial(
 	return bootstrap, nil
 }
 
-func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
-	configSnapshot, err := p.client.GetConfigContext(ctx)
+func (p *MachinePanelControlPlane) PollConfig(ctx context.Context) (ConfigSnapshot, error) {
+	cfg, accept, err := p.client.FetchConfig(ctx, false)
+	if err != nil || cfg == nil {
+		return ConfigSnapshot{}, err
+	}
+	spec, err := model.NodeSpecFromPanelValidated(cfg, p.kcfg)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("machine poll config: %w", err)
+		return ConfigSnapshot{}, fmt.Errorf("machine poll normalize: %w", err)
 	}
-	users, err := p.client.GetUsersContext(ctx)
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("machine poll users: %w", err)
-	}
-	select {
-	case <-ctx.Done():
-		return Snapshot{}, ctx.Err()
-	default:
-	}
-	nodeSpec, err := model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("machine poll normalize: %w", err)
-	}
-	return Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}, nil
+	return ConfigSnapshot{Spec: spec, Accept: accept}, nil
 }
+
+func (p *MachinePanelControlPlane) PollUsers(ctx context.Context, full bool) (UserSnapshot, error) {
+	users, accept, err := p.client.FetchUsers(ctx, full)
+	if err != nil {
+		return UserSnapshot{}, err
+	}
+	return UserSnapshot{Users: model.UserSpecsFromPanel(users), Accept: accept}, nil
+}
+
+func (p *MachinePanelControlPlane) InvalidateConfigETag() { p.client.InvalidateConfigETag() }
+func (p *MachinePanelControlPlane) InvalidateUsersETag()  { p.client.InvalidateUsersETag() }
 
 func (p *MachinePanelControlPlane) Report(payload ReportPayload) error {
 	return p.ReportWithContext(context.Background(), payload)

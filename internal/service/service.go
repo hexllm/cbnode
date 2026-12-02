@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -57,12 +58,17 @@ type Service struct {
 
 	lastUserHash   string     // hash of user list for change detection
 	lastConfigHash string     // hash of full config for change detection
-	pullBackoff    apiBackoff // backoff for panel pull failures
 	pushBackoff    apiBackoff // backoff for panel push failures
+	pushActive     atomic.Bool
 
-	// pushActive prevents overlapping push/pull goroutines.
-	pushActive atomic.Bool
-	pullActive atomic.Bool
+	// Poll scheduling and application are owned by the service loop. A slow
+	// config request does not occupy the user request slot.
+	configReconcile  reconcileState
+	userReconcile    reconcileState
+	fullPoll         *pollRound
+	userPullActive   bool
+	configBlocked    bool // the last relevant config candidate could not be installed
+	userBaselineLost bool // used without a mailbox when an apply leaves no trusted baseline
 	// userVersion increments whenever a WS or REST user snapshot is applied.
 	// An async REST pull that started before a newer WS user event must not
 	// overwrite the fresher state when it completes. Only the service's main
@@ -71,12 +77,10 @@ type Service struct {
 	// configVersion is the symmetric guard for config snapshots: every WS
 	// sync.config bump invalidates an in-flight REST poll captured earlier.
 	configVersion uint64
-	// pullResults delivers async pullViaAPI results back to the main goroutine.
-	pullResults chan pullResult
+	pullResults   chan pullResult
 
 	wsClient         controlplane.PushClient        // Push client (nil if push is not enabled)
 	wsStatusCh       chan controlplane.StatusChange // receives push connectivity notifications
-	wsResyncPending  atomic.Bool
 	machineMailbox   *controlplane.NodeMailbox
 	machineMailboxCh <-chan struct{}
 
@@ -84,15 +88,29 @@ type Service struct {
 	metricsMu sync.RWMutex
 }
 
-// pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
+// pullResult carries one REST resource candidate back to the service loop.
 type pullResult struct {
 	config         *model.NodeSpec
 	users          []model.UserSpec
 	configHash     string
 	userHash       string
-	certChanged    bool
 	startUserVer   uint64
 	startConfigVer uint64
+	mailboxVersion controlplane.MailboxVersion
+	acceptConfig   func()
+	acceptUsers    func()
+	configErr      error
+	usersErr       error
+	round          *pollRound
+	usersResult    bool
+	revokedOnly    bool // a mixed candidate has already applied its safe subset
+	request        uint64
+}
+
+// A full poll associates the config and users candidates for grant gating.
+// A user response can commit revocations before the config response arrives.
+type pollRound struct {
+	users *pullResult
 }
 
 // apiBackoff implements simple exponential backoff for API failures.
@@ -180,33 +198,37 @@ func (s *Service) Run(ctx context.Context) error {
 	pullInterval := tickerInterval(s.pullInterval, 1)
 	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
+	onlineUserTicker := time.NewTicker(onlineUserReconcileInterval)
 	deviceReportTicker := time.NewTicker(tickerInterval(s.cfg.Node.DeviceReportInterval, 1))
+	retry := time.NewTimer(time.Hour)
+	retry.Stop()
 
 	defer trackTicker.Stop()
 	defer reportTicker.Stop()
 	defer pullTicker.Stop()
+	defer onlineUserTicker.Stop()
 	defer deviceReportTicker.Stop()
+	defer retry.Stop()
 
 	s.startWSClient(ctx)
 
 	for {
+		now := time.Now()
+		s.startDueReconcile(ctx, now)
+		var retryCh <-chan time.Time
+		if delay, ok := s.nextReconcile(now); ok {
+			retry.Reset(delay)
+			retryCh = retry.C
+		} else {
+			retry.Stop()
+		}
 		select {
 		case <-ctx.Done():
 			s.pushReportSync()
 			return nil
 
 		case <-trackTicker.C:
-			s.trackAndEnforce(ctx)
-			// Consume cert renewal here too: when WS stays connected the REST
-			// pull (which also checks CertRenewed) is skipped entirely, so
-			// without this a renewed certificate would never be loaded.
-			if s.cert.CertRenewed() {
-				nlog.Core().Info("certificate renewed, reloading kernel")
-				if !s.applyChanges(ctx, true) {
-					// Re-arm so a later tick/pull can retry the reload.
-					s.cert.MarkRenewed()
-				}
-			}
+			s.onTrackTick(ctx)
 
 		case <-reportTicker.C:
 			s.pushReportAsync()
@@ -215,16 +237,18 @@ func (s *Service) Run(ctx context.Context) error {
 			s.reportDevices()
 
 		case <-pullTicker.C:
-			// When WebSocket is connected, skip REST polling entirely.
-			// Config/user updates arrive via WS push.
-			if s.wsClient != nil && s.wsClient.IsConnected() {
-				continue
+			if s.wsClient == nil || !s.wsClient.IsConnected() {
+				s.requestFullPoll(ctx)
 			}
-			nlog.Core().Debug("polling from API (ws not connected)")
-			s.pullViaAPIAsync(ctx)
+
+		case <-onlineUserTicker.C:
+			s.onOnlineUserReconcileTick(ctx, time.Now())
+
+		case <-retryCh:
+			// The next iteration starts all due resources.
 
 		case result := <-s.pullResults:
-			s.applyPullResult(ctx, result)
+			s.handlePollCompletion(ctx, time.Now(), result)
 
 		case status := <-s.wsStatusCh:
 			s.handleWSStatus(ctx, status)
@@ -283,9 +307,14 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	}
 	if bootstrap.Config == nil {
 		if bootstrap.Push != nil {
-			// In machine mode a shared WS client may be available before the first
-			// per-node snapshot arrives. In that case we wait for subsequent WS/REST
-			// updates instead of failing startup.
+			// If a source starts without a snapshot, allow its mailbox to
+			// deliver the first WS snapshot or request REST reconciliation.
+			s.markMailboxReadyAndDrain(ctx)
+			if s.lastConfig == nil {
+				s.requestFullPoll(ctx)
+			} else if !s.hasUserBaseline() && !s.userReconcile.pending() {
+				s.requestWSResync(ctx, "missing bootstrap users")
+			}
 			return nil
 		}
 		return fmt.Errorf("initial config is nil")
@@ -298,7 +327,9 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	s.lastConfig = bootstrap.Config
 	s.metricsMu.Unlock()
 	s.lastConfigHash = computeConfigHash(bootstrap.Config)
-	s.updateUserState(bootstrap.Users)
+	if bootstrap.Users != nil {
+		s.updateUserState(bootstrap.Users)
+	}
 
 	nlog.Core().Info("initial snapshot ready",
 		"protocol", bootstrap.Config.Protocol,
@@ -316,14 +347,19 @@ func (s *Service) initialSetup(ctx context.Context) error {
 
 	if len(bootstrap.Users) == 0 {
 		nlog.Core().Warn("no users, kernel will not start until users are available")
-		s.markMailboxReadyAndDrain(ctx)
-		return nil
-	}
-
-	if !s.startKernel(bootstrap.Config, bootstrap.Users) {
+	} else if !s.startKernel(bootstrap.Config, bootstrap.Users) {
 		return fmt.Errorf("start kernel")
 	}
+	if bootstrap.AcceptConfig != nil {
+		bootstrap.AcceptConfig()
+	}
+	if bootstrap.Users != nil && bootstrap.AcceptUsers != nil {
+		bootstrap.AcceptUsers()
+	}
 	s.markMailboxReadyAndDrain(ctx)
+	if !s.hasUserBaseline() && !s.userReconcile.pending() {
+		s.requestWSResync(ctx, "missing bootstrap users")
+	}
 	return nil
 }
 
@@ -399,13 +435,8 @@ func (s *Service) markMailboxReadyAndDrain(ctx context.Context) {
 	if s.machineMailbox == nil {
 		return
 	}
-	// Seed mailbox with bootstrap state so delta events can be applied
-	// incrementally instead of always triggering REST reconciliation.
-	s.metricsMu.RLock()
-	users := s.lastUsers
-	config := s.lastConfig
-	s.metricsMu.RUnlock()
-	s.machineMailbox.SeedBaseline(users, config)
+	// nil is unknown; an explicit empty bootstrap remains a valid baseline.
+	s.machineMailbox.SeedBaseline(s.snapshotUsers())
 	s.machineMailbox.MarkReady()
 	s.drainMachineMailbox(ctx)
 }
@@ -418,8 +449,10 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	if state.HasConfig {
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, Config: state.Config})
 	}
-	if state.HasUsers {
-		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUsers, Users: state.Users})
+	if state.HasUsers && !s.applyWSUsers(ctx, state.Users) {
+		// Discard the rejected baseline (including deltas merged into it)
+		// and let the mailbox request REST reconciliation.
+		s.machineMailbox.RejectUsers(state.Version.Users)
 	}
 	if state.HasDevices {
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncDevices, DeviceUsers: state.DeviceUsers})
@@ -429,22 +462,7 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	}
 }
 
-func (s *Service) requestWSResync(ctx context.Context, reason string) {
-	if !s.wsResyncPending.CompareAndSwap(false, true) {
-		return
-	}
-	if s.nodeLog != nil {
-		s.nodeLog.Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
-	} else {
-		nlog.Core().Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
-	}
-	s.pullViaAPIAsync(ctx)
-}
-
-// handleWSStatus reacts to WS connectivity changes.
-
-// - On disconnect: record timestamp, immediately REST poll.
-// - On reconnect: clear disconnect timestamp, REST poll to catch missed events.
+// handleWSStatus requests REST recovery on both disconnect and reconnect.
 func (s *Service) handleWSStatus(ctx context.Context, status controlplane.StatusChange) {
 	if status.Connected {
 		// Use nodeLog if available, otherwise core
@@ -459,17 +477,16 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		if s.tracker != nil {
 			s.tracker.ResetAliveIPsConsumer(tracker.ConsumerWS)
 		}
-		s.pullViaAPIAsync(ctx)
 	} else {
 		if s.nodeLog != nil {
 			s.nodeLog.Info("ws disconnected")
 		} else {
 			nlog.Core().Info("ws disconnected")
 		}
-		// Clear global device state on disconnect
+		// Clear global device state on disconnect.
 		s.kernel.ClearGlobalDevices()
-		s.pullViaAPIAsync(ctx)
 	}
+	s.requestFullPoll(ctx)
 }
 
 // handleWSEvent processes data events received via WebSocket
@@ -479,57 +496,20 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if event.Config == nil {
 			return
 		}
-		newConfigHash := computeConfigHash(event.Config)
-		if newConfigHash == s.lastConfigHash {
-			return
-		}
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, s.cert.TLSCert(), s.snapshotUsers()); err != nil {
-			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
-			return
-		}
-		// Refresh nodeLog whenever protocol/port changes on hot config update.
-		// Apply overrides before committing the config: a cert reconfigure
-		// failure must abort this update and leave the previous config in
-		// place instead of starting the kernel with a missing certificate.
-		if _, err := s.applyRemoteOverrides(ctx, event.Config); err != nil {
-			nlog.Core().Warn("ws config override failed, ignoring update", "error", err)
-			return
-		}
-		// Bump before committing so an in-flight REST poll that captured the
-		// previous version cannot overwrite this newer WS config.
 		s.configVersion++
-		prevNodeLog := s.nodeLog
-		s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
-		s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(event.Users)))
-		s.metricsMu.Lock()
-		prevConfig := s.lastConfig
-		s.lastConfig = event.Config
-		s.metricsMu.Unlock()
-		prevConfigHash := s.lastConfigHash
-		s.lastConfigHash = newConfigHash
-		if !s.applyChanges(ctx, true) {
-			// Roll back so the next push/pull of the same config is not
-			// skipped by the hash check and can retry the apply.
-			nlog.Core().Warn("config apply failed, rolling back config state for retry")
-			s.metricsMu.Lock()
-			s.lastConfig = prevConfig
-			s.metricsMu.Unlock()
-			s.lastConfigHash = prevConfigHash
-			s.nodeLog = prevNodeLog
+		hash := computeConfigHash(event.Config)
+		if hash != s.lastConfigHash {
+			s.invalidateConfigETag()
+		}
+		s.configBlocked = !s.applyConfigSnapshot(ctx, event.Config, hash)
+		if s.configBlocked && s.source != nil && s.source.SupportsPolling() && !s.configReconcile.pending() {
+			s.configReconcile.request()
 		}
 
 	case controlplane.EventSyncUsers:
-		if event.Users == nil {
-			return
+		if !s.applyWSUsers(ctx, event.Users) {
+			s.requestWSResync(ctx, "WS users not applied")
 		}
-		newHash := computeUserHash(event.Users)
-		if newHash == s.lastUserHash {
-			return
-		}
-		if s.nodeLog != nil {
-			s.nodeLog.Info(fmt.Sprintf("users updated, %d users", len(event.Users)))
-		}
-		s.applyUserUpdate(ctx, event.Users, newHash)
 
 	case controlplane.EventSyncUserDelta:
 		if len(event.DeltaUsers) == 0 {
@@ -551,161 +531,39 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	}
 }
 
-// pullViaAPIAsync fetches config/users from the panel API in a background
-// goroutine and sends the result to pullResults for the main goroutine to apply.
-func (s *Service) pullViaAPIAsync(ctx context.Context) {
-	if !s.source.SupportsPolling() {
-		// REST reconciliation is impossible; clear the pending flag so it
-		// cannot block future resync requests forever.
-		s.wsResyncPending.Store(false)
-		return
+func (s *Service) applyWSUsers(ctx context.Context, users []model.UserSpec) bool {
+	if users == nil {
+		return true
 	}
-	// Consume the renewal flag here, but re-arm it on every early return so a
-	// skipped poll cannot lose the renewal notification forever.
-	certChanged := s.cert.CertRenewed()
-	if !s.pullActive.CompareAndSwap(false, true) {
-		nlog.Core().Debug("pull already in progress, skipping")
-		if certChanged {
-			s.cert.MarkRenewed()
-		}
-		// Keep wsResyncPending set: this pull did not run, so a later
-		// successful pull must still be able to clear the pending resync.
-		return
-	}
-	if s.pullBackoff.shouldSkip() {
-		nlog.Core().Debug("skipping pull due to backoff")
-		s.pullActive.Store(false)
-		if certChanged {
-			s.cert.MarkRenewed()
-		}
-		// Keep wsResyncPending set for the same reason: no snapshot was
-		// actually fetched, so the resync is still outstanding.
-		return
-	}
-
-	currentConfigHash := s.lastConfigHash
-	startUserVer := s.userVersion
-	startConfigVer := s.configVersion
-
-	go func() {
-		defer s.pullActive.Store(false)
-		snapshot, err := s.source.Poll(ctx)
-		if err != nil {
-			nlog.Core().Error("poll control plane failed", "error", err)
-			s.pullBackoff.onFailure()
-			if certChanged {
-				s.cert.MarkRenewed()
-			}
-			// Do not clear wsResyncPending here: the pull failed, so the
-			// stale-WS reconciliation is still outstanding. A later
-			// successful pull clears it in applyPullResult.
-			return
-		}
-		s.pullBackoff.onSuccess()
-
-		result := pullResult{certChanged: certChanged, startUserVer: startUserVer, startConfigVer: startConfigVer}
-		if snapshot.Config != nil {
-			result.config = snapshot.Config
-			result.configHash = computeConfigHash(snapshot.Config)
-			if result.configHash == currentConfigHash && !certChanged {
-				result.config = nil
+	s.userVersion++
+	hash := computeUserHash(users)
+	changed := hash != s.lastUserHash
+	if s.configBlocked && changed {
+		// A rejected config cannot authorize new identities or changed limits.
+		// Apply any removals now; anything more needs reconciliation.
+		retained := retainAuthorizedUsers(s.lastUsers, users)
+		retainedHash := computeUserHash(retained)
+		ok := true
+		if len(retained) < len(s.lastUsers) {
+			ok = s.applyUserUpdateWithRollback(ctx, retained, retainedHash, retained)
+			if ok {
+				s.invalidateUsersETag()
 			}
 		}
-		if snapshot.Users != nil {
-			result.users = snapshot.Users
-			result.userHash = computeUserHash(snapshot.Users)
-		}
-
-		select {
-		case s.pullResults <- result:
-		case <-ctx.Done():
-		}
-	}()
-}
-
-// applyPullResult processes the result of an async pullViaAPI on the main goroutine.
-func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
-	s.wsResyncPending.Store(false)
-	if result.users != nil && s.userVersion != result.startUserVer {
-		nlog.Core().Debug("discarding stale REST user snapshot; WS users are newer",
-			"start_version", result.startUserVer, "current_version", s.userVersion)
-		result.users = nil
+		s.userBaselineLost = !ok || hash != retainedHash
+		return !s.userBaselineLost
 	}
-	if result.config != nil && s.configVersion != result.startConfigVer {
-		nlog.Core().Debug("discarding stale REST config snapshot; WS config is newer",
-			"start_version", result.startConfigVer, "current_version", s.configVersion)
-		result.config = nil
-	}
-	configChanged := false
-	s.metricsMu.RLock()
-	prevConfig := s.lastConfig
-	prevUsers := append([]model.UserSpec(nil), s.lastUsers...)
-	s.metricsMu.RUnlock()
-	prevConfigHash := s.lastConfigHash
-	prevUserHash := s.lastUserHash
-	prevConfigVer := s.configVersion
-	prevNodeLog := s.nodeLog
-
-	if result.certChanged {
-		nlog.Core().Info("certificate renewed, kernel restart needed")
-		configChanged = true
-	}
-
-	if result.config != nil {
-		effectiveUsers := result.users
-		if effectiveUsers == nil {
-			effectiveUsers = s.snapshotUsers()
+	if changed || !s.configBlocked && s.needsUserStart(users) {
+		if !s.applyUserUpdate(ctx, users, hash) {
+			s.userBaselineLost = true
+			return false
 		}
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert(), effectiveUsers); err != nil {
-			nlog.Core().Warn("runtime config validation failed", "error", err)
-			result.config = nil
-		} else if _, err := s.applyRemoteOverrides(ctx, result.config); err != nil {
-			// Fail closed: do not commit/restart with a config whose
-			// certificate could not be materialized.
-			nlog.Core().Warn("runtime cert config failed, ignoring pull config", "error", err)
-			result.config = nil
-		} else {
-			configChanged = true
-			s.configVersion++
-			// Initialize or update node logger
-			s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
-			s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
-			s.metricsMu.Lock()
-			s.lastConfig = result.config
-			s.metricsMu.Unlock()
-			s.lastConfigHash = result.configHash
+		if changed {
+			s.invalidateUsersETag()
 		}
 	}
-
-	if result.users != nil {
-		usersChanged := result.userHash != s.lastUserHash
-
-		if usersChanged && !configChanged {
-			s.applyUserUpdate(ctx, result.users, result.userHash)
-		} else if usersChanged {
-			s.updateUserState(result.users)
-		}
-	}
-
-	if configChanged {
-		if !s.applyChanges(ctx, true) {
-			// Roll back so the next pull of the same config is not skipped
-			// by the hash check and can retry the apply. Users and the node
-			// logger may already have been mutated for this attempt, so
-			// restore them alongside the config state.
-			nlog.Core().Warn("config apply failed, rolling back config state for retry")
-			if result.certChanged {
-				s.cert.MarkRenewed()
-			}
-			s.metricsMu.Lock()
-			s.lastConfig = prevConfig
-			s.metricsMu.Unlock()
-			s.lastConfigHash = prevConfigHash
-			s.configVersion = prevConfigVer
-			s.restoreUserState(prevUsers, prevUserHash)
-			s.nodeLog = prevNodeLog
-		}
-	}
+	s.userBaselineLost = false
+	return true
 }
 
 // ─── User state helpers ─────────────────────────────────────────────────────
@@ -714,7 +572,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 func (s *Service) snapshotUsers() []model.UserSpec {
 	s.metricsMu.RLock()
 	defer s.metricsMu.RUnlock()
-	return append([]model.UserSpec(nil), s.lastUsers...)
+	return slices.Clone(s.lastUsers)
 }
 
 func (s *Service) updateUserState(users []model.UserSpec) {
@@ -741,7 +599,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	s.speedTracker.UpdateBuckets()
 
 	s.metricsMu.Lock()
-	s.lastUsers = append([]model.UserSpec(nil), users...)
+	s.lastUsers = slices.Clone(users)
 	s.metricsMu.Unlock()
 	s.lastUserHash = computeUserHash(users)
 	return prevUsers, prevHash
@@ -754,7 +612,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 	s.limiter.UpdateUsers(users)
 	s.speedTracker.UpdateBuckets()
 	s.metricsMu.Lock()
-	s.lastUsers = append([]model.UserSpec(nil), users...)
+	s.lastUsers = slices.Clone(users)
 	s.metricsMu.Unlock()
 	s.lastUserHash = hash
 }
@@ -789,22 +647,31 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 
 // ─── User update entry points ───────────────────────────────────────────────
 
+func (s *Service) needsUserStart(users []model.UserSpec) bool {
+	return len(users) != 0 && s.lastConfig != nil && !s.kernel.IsRunning()
+}
+
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
-// Called from WS sync.users and REST polling.
-func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
+func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) bool {
+	return s.applyUserUpdateWithRollback(ctx, users, newHash, nil)
+}
+
+// A non-nil retained set means the snapshot revoked authorization. It is the
+// only state safe to keep if the kernel cannot apply the requested update.
+func (s *Service) applyUserUpdateWithRollback(_ context.Context, users []model.UserSpec, newHash string, retained []model.UserSpec) bool {
 	if !s.kernel.IsRunning() {
 		// Kernel is not running (e.g. the node bootstrapped with 0 users).
 		// Start it with the incoming user set instead of dropping the push.
 		if len(users) > 0 && s.lastConfig != nil {
 			prevUsers, prevHash := s.prepareUserState(users)
 			if !s.startKernel(s.lastConfig, users) {
-				s.restoreUserState(prevUsers, prevHash)
-				return
+				s.rollbackUserUpdate(prevUsers, prevHash, retained)
+				return false
 			}
 			if newHash != "" {
 				s.lastUserHash = newHash
 			}
-			return
+			return true
 		}
 		// No users or no config yet: persist the user state so that a later
 		// config arrival (applyChanges) can start the kernel directly.
@@ -818,7 +685,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		if newHash != "" {
 			s.lastUserHash = newHash
 		}
-		return
+		return true
 	}
 
 	if len(users) == 0 {
@@ -835,7 +702,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		if s.nodeLog != nil {
 			s.nodeLog.Info("no users left, kernel stopped")
 		}
-		return
+		return true
 	}
 
 	prevUsers, prevHash := s.prepareUserState(users)
@@ -843,9 +710,10 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	if err != nil {
 		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
 		if !s.startKernel(s.lastConfig, users) {
-			s.restoreUserState(prevUsers, prevHash)
+			s.rollbackUserUpdate(prevUsers, prevHash, retained)
+			return false
 		}
-		return
+		return true
 	}
 	if newHash != "" {
 		s.lastUserHash = newHash
@@ -853,6 +721,23 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	if s.nodeLog != nil && (added > 0 || removed > 0) {
 		s.nodeLog.Info(fmt.Sprintf("users updated: +%d -%d", added, removed))
 	}
+	return true
+}
+
+func (s *Service) rollbackUserUpdate(prevUsers []model.UserSpec, prevHash string, retained []model.UserSpec) {
+	if retained == nil {
+		s.restoreUserState(prevUsers, prevHash)
+		return
+	}
+	// The previous kernel may still authorize revoked users. Stop it and
+	// leave only confirmed users for a subsequent config or cert restart.
+	s.kernel.Stop()
+	s.restoreUserState(retained, computeUserHash(retained))
+	if s.tracker != nil {
+		s.tracker.Process(nil, nil, 0)
+	}
+	s.invalidateUsersETag()
+	nlog.Core().Warn("user revocation apply failed, kernel stopped")
 }
 
 // applyUserDelta applies an incremental user change (add or remove) directly
@@ -1079,6 +964,20 @@ func (s *Service) applyChanges(ctx context.Context, configChanged bool) bool {
 		return s.startKernel(s.lastConfig, s.lastUsers)
 	}
 	return true
+}
+
+func (s *Service) onTrackTick(ctx context.Context) {
+	if s.tracker != nil {
+		s.trackAndEnforce(ctx)
+	}
+	// Renewal does not depend on REST or WS activity. Retain a failed reload
+	// for the next track tick.
+	if s.cert.CertRenewed() {
+		nlog.Core().Info("certificate renewed, reloading kernel")
+		if !s.applyChanges(ctx, true) {
+			s.cert.MarkRenewed()
+		}
+	}
 }
 
 func (s *Service) trackAndEnforce(ctx context.Context) {

@@ -8,6 +8,7 @@ import (
 
 // MailboxState is the coalesced snapshot drained from a NodeMailbox.
 type MailboxState struct {
+	Version        MailboxVersion
 	Config         *model.NodeSpec
 	Users          []model.UserSpec
 	DeviceUsers    map[int][]string
@@ -17,21 +18,28 @@ type MailboxState struct {
 	NeedsReconcile bool
 }
 
-// NodeMailbox buffers WS events for a machine-mode node service that is not
-// yet ready to process them. Events are coalesced (latest-wins) and drained
-// as a single snapshot once the service marks the mailbox as ready.
+// MailboxVersion orders WS events against REST requests. It advances even
+// for a same-content WS event, or a delta that needs reconciliation.
+type MailboxVersion struct {
+	Config uint64
+	Users  uint64
+}
+
+// NodeMailbox coalesces WS updates and owns the user baseline shared with
+// REST. The mutex protects ordering, not the service's kernel/HTTP work.
 type NodeMailbox struct {
-	mu               sync.Mutex
-	ready            bool
-	config           *model.NodeSpec
-	users            []model.UserSpec
-	deviceUsers      map[int][]string
-	dirtyConfig      bool
-	dirtyUsers       bool
-	dirtyDevices     bool
-	needsReconcile   bool
-	hasFullUserState bool
-	notifyCh         chan struct{}
+	mu             sync.Mutex
+	ready          bool
+	version        MailboxVersion
+	lastFullUsers  uint64
+	config         *model.NodeSpec
+	users          []model.UserSpec // nil denotes an unknown baseline
+	deviceUsers    map[int][]string
+	dirtyConfig    bool
+	dirtyUsers     bool
+	dirtyDevices   bool
+	needsReconcile bool
+	notifyCh       chan struct{}
 }
 
 func NewNodeMailbox() *NodeMailbox {
@@ -45,19 +53,96 @@ func (m *NodeMailbox) MarkReady() {
 	m.notify()
 }
 
-// SeedBaseline initializes the mailbox with the REST-derived baseline so that
-// subsequent delta events can be applied incrementally instead of triggering
-// a full REST reconciliation.
-func (m *NodeMailbox) SeedBaseline(users []model.UserSpec, config *model.NodeSpec) {
+func (m *NodeMailbox) Version() MailboxVersion {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if users != nil && !m.hasFullUserState {
+	return m.version
+}
+
+// RESTConfigCurrent includes WS arrivals that have not been drained yet.
+func (m *NodeMailbox) RESTConfigCurrent(version uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.version.Config == version && !m.dirtyConfig
+}
+
+// HasUserBaseline reports whether deltas have a snapshot to merge into.
+// An explicit empty snapshot is a valid baseline.
+func (m *NodeMailbox) HasUserBaseline() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.users != nil
+}
+
+// SeedBaseline supplies the bootstrap users only if no WS full state has
+// arrived yet. Deltas received before a baseline still request a fresh read.
+func (m *NodeMailbox) SeedBaseline(users []model.UserSpec) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.users == nil && !m.needsReconcile {
 		m.users = cloneUsers(users)
-		m.hasFullUserState = true
 	}
-	if config != nil && m.config == nil {
-		m.config = cloneNodeSpec(config)
+}
+
+// RESTUsersCurrent also rejects snapshots taken while an unapplied WS
+// update was already queued; accepting such a snapshot could erase it.
+func (m *NodeMailbox) RESTUsersCurrent(version uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.restUsersCurrentLocked(version)
+}
+
+func (m *NodeMailbox) restUsersCurrentLocked(version uint64) bool {
+	return m.version.Users == version && !m.dirtyUsers
+}
+
+// AcceptRESTUsers orders a REST candidate against raw WS arrivals, not just
+// against WS events already drained by the service. The merge baseline is
+// installed here, before calling the kernel and without holding the lock
+// during that call. On apply failure the service rejects this baseline.
+func (m *NodeMailbox) AcceptRESTUsers(version uint64, users []model.UserSpec) (uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if users == nil || !m.restUsersCurrentLocked(version) {
+		return 0, false
 	}
+	m.version.Users++
+	m.users = cloneUsers(users)
+	m.needsReconcile = false
+	return m.version.Users, true
+}
+
+// DiscardRESTUserBaseline reserves an ordered revocation-only apply. Neither
+// the previous users nor the not-yet-installed grants are safe delta bases.
+// The service already owns a pending REST request, so no wakeup is needed.
+func (m *NodeMailbox) DiscardRESTUserBaseline(version uint64) (uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.restUsersCurrentLocked(version) {
+		return 0, false
+	}
+	m.version.Users++
+	m.users = nil
+	m.needsReconcile = false
+	return m.version.Users, true
+}
+
+// RejectUsers discards a failed merge baseline and any deltas derived from
+// it, but never discards a newer independent WS full snapshot.
+func (m *NodeMailbox) RejectUsers(version uint64) {
+	m.mu.Lock()
+	if m.lastFullUsers <= version {
+		m.invalidateUsersLocked()
+	}
+	m.mu.Unlock()
+	m.notify()
+}
+
+func (m *NodeMailbox) invalidateUsersLocked() {
+	m.version.Users++
+	m.users = nil
+	m.dirtyUsers = false
+	m.needsReconcile = true
 }
 
 func (m *NodeMailbox) Apply(event Event) {
@@ -67,15 +152,18 @@ func (m *NodeMailbox) Apply(event Event) {
 	switch event.Type {
 	case EventSyncConfig:
 		if event.Config != nil {
+			m.version.Config++
 			m.config = cloneNodeSpec(event.Config)
 			m.dirtyConfig = true
 			changed = true
 		}
 	case EventSyncUsers:
 		if event.Users != nil {
+			m.version.Users++
+			m.lastFullUsers = m.version.Users
 			m.users = cloneUsers(event.Users)
 			m.dirtyUsers = true
-			m.hasFullUserState = true
+			m.needsReconcile = false
 			changed = true
 		}
 	case EventSyncDevices:
@@ -86,16 +174,13 @@ func (m *NodeMailbox) Apply(event Event) {
 		}
 	case EventSyncUserDelta:
 		if len(event.DeltaUsers) > 0 {
-			if !m.hasFullUserState {
-				m.needsReconcile = true
-				changed = true
-			} else if !applyUserDelta(&m.users, event.DeltaAction, event.DeltaUsers) {
-				m.needsReconcile = true
-				changed = true
+			if m.users == nil || !applyUserDelta(&m.users, event.DeltaAction, event.DeltaUsers) {
+				m.invalidateUsersLocked()
 			} else {
+				m.version.Users++
 				m.dirtyUsers = true
-				changed = true
 			}
+			changed = true
 		}
 	}
 	m.mu.Unlock()
@@ -120,7 +205,7 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 	if !m.ready {
 		return MailboxState{}
 	}
-	state := MailboxState{NeedsReconcile: m.needsReconcile}
+	state := MailboxState{Version: m.version, NeedsReconcile: m.needsReconcile}
 	if m.dirtyConfig && m.config != nil {
 		state.Config = cloneNodeSpec(m.config)
 		state.HasConfig = true

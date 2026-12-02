@@ -37,8 +37,8 @@ type Client struct {
 	machineID  int
 	httpClient *http.Client
 
-	configETag string
-	userETag   string
+	configETag appliedETag
+	userETag   appliedETag
 
 	apiSuccess atomic.Uint64
 	apiFailure atomic.Uint64
@@ -340,85 +340,133 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 	return decoder.Decode(input)
 }
 
-// GetConfig fetches node configuration. Returns nil if not modified (304).
+// appliedETag stores only the validator for the currently installed REST
+// representation. A fetch returns a commit callback, not a new validator.
+// Revisions protect against late accepts and against a WS update changing the
+// representation while the HTTP request is in flight.
+type appliedETag struct {
+	mu       sync.Mutex
+	tag      string
+	issued   uint64
+	accepted uint64
+}
+
+func (e *appliedETag) begin() (string, uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.issued++
+	return e.tag, e.issued
+}
+
+func (e *appliedETag) accept(seq uint64, tag string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if seq > e.accepted {
+		e.tag, e.accepted = tag, seq
+	}
+}
+
+func (e *appliedETag) invalidate() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.issued++
+	e.tag, e.accepted = "", e.issued
+}
+
+// InvalidateConfigETag/InvalidateUsersETag are used when the installed state
+// no longer matches the corresponding REST representation.
+func (c *Client) InvalidateConfigETag() { c.configETag.invalidate() }
+func (c *Client) InvalidateUsersETag()  { c.userETag.invalidate() }
+
+// GetConfig fetches node configuration without accepting its ETag.
 func (c *Client) GetConfig() (*NodeConfig, error) {
 	return c.GetConfigContext(context.Background())
 }
 
-// GetConfigContext is GetConfig bound to ctx.
 func (c *Client) GetConfigContext(ctx context.Context) (*NodeConfig, error) {
-	resp, err := c.doRequestWithHeadersContext(ctx, "GET", "/api/v2/server/config", nil, c.configETag, nil)
-	if err != nil {
-		return nil, fmt.Errorf("get config: %w", err)
-	}
-	defer drainAndClose(resp.Body)
-
-	if resp.StatusCode == http.StatusNotModified {
-		return nil, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
-	}
-
-	var raw map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return nil, fmt.Errorf("decode raw config: %w", err)
-	}
-
-	var cfg NodeConfig
-	// Use mapstructure for weak type conversion (string -> int, bool -> string, etc.)
-	if err := decodeWeakRaw(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("weak decode config: %w", err)
-	}
-
-	// Basic validation
-	if cfg.Protocol == "" {
-		return nil, fmt.Errorf("invalid config: missing protocol")
-	}
-
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.configETag = etag
-	}
-	return &cfg, nil
+	cfg, _, err := c.FetchConfig(ctx, false)
+	return cfg, err
 }
 
-// GetUsers fetches available users. Returns nil if not modified (304).
+// FetchConfig returns a REST candidate and its accept callback. A 304 has no
+// candidate. Full requests are used when the caller needs a fresh snapshot.
+func (c *Client) FetchConfig(ctx context.Context, full bool) (*NodeConfig, func(), error) {
+	cfg, accept, err := fetchSnapshot(ctx, c, "/api/v2/server/config", &c.configETag, full, func(raw map[string]any) (*NodeConfig, error) {
+		var cfg NodeConfig
+		if err := decodeWeakRaw(raw, &cfg); err != nil {
+			return nil, fmt.Errorf("weak decode config: %w", err)
+		}
+		if cfg.Protocol == "" {
+			return nil, errors.New("invalid config: missing protocol")
+		}
+		return &cfg, nil
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("get config: %w", err)
+	}
+	return cfg, accept, nil
+}
+
+// GetUsers fetches available users without accepting their ETag.
 func (c *Client) GetUsers() ([]User, error) {
 	return c.GetUsersContext(context.Background())
 }
 
-// GetUsersContext is GetUsers bound to ctx.
 func (c *Client) GetUsersContext(ctx context.Context) ([]User, error) {
-	resp, err := c.doRequestWithHeadersContext(ctx, "GET", "/api/v2/server/user", nil, c.userETag, nil)
+	users, _, err := c.FetchUsers(ctx, false)
+	return users, err
+}
+
+// FetchUsers is the user equivalent of FetchConfig. Only an explicit empty
+// list is a valid empty snapshot; missing/null users are not a revocation.
+func (c *Client) FetchUsers(ctx context.Context, full bool) ([]User, func(), error) {
+	users, accept, err := fetchSnapshot(ctx, c, "/api/v2/server/user", &c.userETag, full, func(raw map[string]any) ([]User, error) {
+		if _, ok := raw["users"].([]any); !ok {
+			return nil, errors.New("invalid users snapshot: expected users list")
+		}
+		var out UsersResponse
+		// Retain weak conversion of numeric user fields for older panels.
+		if err := decodeWeakRaw(raw, &out); err != nil {
+			return nil, fmt.Errorf("weak decode users: %w", err)
+		}
+		if out.Users == nil {
+			out.Users = []User{}
+		}
+		return out.Users, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("get users: %w", err)
+		return nil, nil, fmt.Errorf("get users: %w", err)
+	}
+	return users, accept, nil
+}
+
+func fetchSnapshot[T any](ctx context.Context, c *Client, path string, validator *appliedETag, full bool, decode func(map[string]any) (T, error)) (T, func(), error) {
+	var zero T
+	etag, seq := validator.begin()
+	if full {
+		etag = ""
+	}
+	resp, err := c.doRequestWithHeadersContext(ctx, "GET", path, nil, etag, nil)
+	if err != nil {
+		return zero, nil, err
 	}
 	defer drainAndClose(resp.Body)
-
-	if resp.StatusCode == http.StatusNotModified {
-		return nil, nil
+	if resp.StatusCode == http.StatusNotModified && etag != "" {
+		return zero, nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
+		return zero, nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
-
-	var raw map[string]interface{}
+	var raw map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return nil, fmt.Errorf("decode raw users: %w", err)
+		return zero, nil, fmt.Errorf("decode response: %w", err)
 	}
-	var usersResp UsersResponse
-	// Use the same weak decoder as the WS sync.users path so panels that send
-	// numbers as strings (id/speed_limit/device_limit) are tolerated.
-	if err := decodeWeakRaw(raw, &usersResp); err != nil {
-		return nil, fmt.Errorf("weak decode users: %w", err)
+	value, err := decode(raw)
+	if err != nil {
+		return zero, nil, err
 	}
-
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.userETag = etag
-	}
-	return usersResp.Users, nil
+	tag := resp.Header.Get("ETag")
+	return value, func() { validator.accept(seq, tag) }, nil
 }
 
 // GetMachineNodes fetches the list of active nodes bound to this machine.

@@ -28,6 +28,7 @@ type fakeKernel struct {
 	removeErr error
 
 	startCalls  int
+	stopCalls   int
 	reloadCalls int
 	updateCalls int
 	addCalls    int
@@ -63,7 +64,10 @@ func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	f.running = true
 	return nil
 }
-func (f *fakeKernel) Stop()           { f.running = false }
+func (f *fakeKernel) Stop() {
+	f.stopCalls++
+	f.running = false
+}
 func (f *fakeKernel) IsRunning() bool { return f.running }
 func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	_, _ = users, tls
@@ -380,44 +384,126 @@ func TestValidateTLSRequirementsTrojanUpstreamTLS(t *testing.T) {
 	}
 }
 
-// TestApplyPullResultDropsStaleUsers simulates a REST poll that started before
-// a newer WS user update: the older snapshot must not overwrite WS state.
-func TestApplyPullResultDropsStaleUsers(t *testing.T) {
+// Start synthetic fetches at the same ordering boundary as the service loop.
+func testConfigPoll(s *Service, cfg *model.NodeSpec) pullResult {
+	s.configReconcile.request()
+	s.fullPoll = &pollRound{}
+	r := pullResult{
+		round: s.fullPoll, request: s.configReconcile.requested,
+		startConfigVer: s.configVersion, config: cfg, configHash: computeConfigHash(cfg),
+	}
+	if s.machineMailbox != nil {
+		r.mailboxVersion = s.machineMailbox.Version()
+	}
+	return r
+}
+
+func testUserPoll(s *Service, users []model.UserSpec) pullResult {
+	s.userReconcile.request()
+	s.userPullActive = true
+	r := pullResult{
+		round: s.fullPoll, request: s.userReconcile.requested, usersResult: true,
+		startUserVer: s.userVersion, users: users, userHash: computeUserHash(users),
+	}
+	if s.machineMailbox != nil {
+		r.mailboxVersion = s.machineMailbox.Version()
+	}
+	return r
+}
+
+func TestRESTUsersBecomeMailboxDeltaBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rest []model.UserSpec
+	}{
+		{"replaced", []model.UserSpec{{ID: 2, UUID: "rest"}}},
+		{"empty", []model.UserSpec{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := newTestService(&fakeKernel{running: true})
+			s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks"}
+			s.machineMailbox = controlplane.NewNodeMailbox()
+			s.updateUserState([]model.UserSpec{{ID: 1, UUID: "revoked"}})
+			s.markMailboxReadyAndDrain(ctx)
+
+			accepts := 0
+			result := testUserPoll(s, tc.rest)
+			result.acceptUsers = func() { accepts++ }
+			s.handlePollCompletion(ctx, time.Now(), result)
+			if accepts != 1 {
+				t.Fatalf("applied snapshot ETag accepts = %d, want 1", accepts)
+			}
+			if got := s.snapshotUsers(); got == nil || !reflect.DeepEqual(got, tc.rest) {
+				t.Errorf("REST snapshot not preserved: got %+v want %+v", got, tc.rest)
+			}
+			delta := []model.UserSpec{{ID: 3, UUID: "ws"}}
+			s.machineMailbox.Apply(controlplane.Event{Type: controlplane.EventSyncUserDelta, DeltaAction: "add", DeltaUsers: delta})
+			s.drainMachineMailbox(ctx)
+			want := append(append([]model.UserSpec{}, tc.rest...), delta...)
+			if got := s.snapshotUsers(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("delta used an obsolete baseline: got %+v want %+v", got, want)
+			}
+		})
+	}
+}
+
+// An older user snapshot must not overwrite a newer WS update or advance its ETag.
+func TestPollCompletionDropsStaleUsers(t *testing.T) {
 	k := &fakeKernel{running: true}
 	s := newTestService(k)
-	ctx := context.Background()
+	s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks"}
+	ctx, now := context.Background(), time.Now()
 
-	oldUsers := []model.UserSpec{{ID: 1, UUID: "old"}}
-	s.updateUserState(oldUsers)
-	startVersion := s.userVersion
-
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "old"}})
+	stale := testUserPoll(s, []model.UserSpec{{ID: 3, UUID: "stale-rest"}})
+	accepts := 0
+	stale.acceptUsers = func() { accepts++ }
 	wsUsers := []model.UserSpec{{ID: 2, UUID: "ws-new"}}
-	s.updateUserState(wsUsers) // newer WS/REST state lands while poll is in flight
-
-	staleUsers := []model.UserSpec{{ID: 3, UUID: "stale-rest"}}
+	s.applyWSUsers(ctx, wsUsers)
 	k.updateCalls = 0
-	s.applyPullResult(ctx, pullResult{
-		users:        staleUsers,
-		userHash:     computeUserHash(staleUsers),
-		startUserVer: startVersion,
-	})
+	s.handlePollCompletion(ctx, now, stale)
 
 	if !reflect.DeepEqual(s.lastUsers, wsUsers) {
 		t.Fatalf("stale REST users overwrote newer WS users: got %+v, want %+v", s.lastUsers, wsUsers)
 	}
-	if k.updateCalls != 0 {
-		t.Fatalf("stale REST users must not reach the kernel, updateCalls=%d", k.updateCalls)
+	if k.updateCalls != 0 || accepts != 0 {
+		t.Fatalf("stale users reached the kernel or ETag: calls=%d accepts=%d", k.updateCalls, accepts)
 	}
 
-	// A fresh pull (version captured after the WS update) is still applied.
 	freshUsers := []model.UserSpec{{ID: 4, UUID: "fresh-rest"}}
-	s.applyPullResult(ctx, pullResult{
-		users:        freshUsers,
-		userHash:     computeUserHash(freshUsers),
-		startUserVer: s.userVersion,
+	fresh := testUserPoll(s, freshUsers)
+	fresh.acceptUsers = func() { accepts++ }
+	s.handlePollCompletion(ctx, now, fresh)
+	if !reflect.DeepEqual(s.lastUsers, freshUsers) || accepts != 1 {
+		t.Fatalf("fresh REST users not applied and accepted: users=%+v accepts=%d", s.lastUsers, accepts)
+	}
+}
+
+func TestRESTUsersCannotOvertakeUndrainedMailboxDelta(t *testing.T) {
+	ctx := context.Background()
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks"}
+	s.machineMailbox = controlplane.NewNodeMailbox()
+	base := []model.UserSpec{{ID: 1, UUID: "keep"}, {ID: 2, UUID: "revoke"}}
+	s.updateUserState(base)
+	s.markMailboxReadyAndDrain(ctx)
+	result := testUserPoll(s, []model.UserSpec{{ID: 3, UUID: "stale"}})
+	result.acceptUsers = func() { t.Fatal("stale REST users advanced the ETag") }
+	// No intervening service drain: select may receive the REST result first.
+	s.machineMailbox.Apply(controlplane.Event{
+		Type: controlplane.EventSyncUserDelta, DeltaAction: "remove", DeltaUsers: base[1:],
 	})
-	if !reflect.DeepEqual(s.lastUsers, freshUsers) {
-		t.Fatalf("fresh REST users were not applied: got %+v", s.lastUsers)
+	k.onUpdateUsers = func(users []model.UserSpec) {
+		if !reflect.DeepEqual(users, base[:1]) {
+			t.Fatalf("stale REST users reached the kernel: %+v", users)
+		}
+	}
+	s.handlePollCompletion(ctx, time.Now(), result)
+	s.drainMachineMailbox(ctx)
+	if got := s.snapshotUsers(); !reflect.DeepEqual(got, base[:1]) {
+		t.Fatalf("queued delta was lost: %+v", got)
 	}
 }
 
@@ -452,43 +538,114 @@ func TestSendDeviceBatchResetsHashOnFailure(t *testing.T) {
 	}
 }
 
-// P1-4: an older REST config snapshot must not overwrite a newer WS config.
-func TestApplyPullResultDropsStaleConfig(t *testing.T) {
-	k := &fakeKernel{running: true}
-	s := newTestService(k)
-	s.cfg = &config.Config{}
-	oldCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 443}
-	s.lastConfig = oldCfg
-	s.lastConfigHash = computeConfigHash(oldCfg)
-	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
-	startVersion := s.configVersion
+// An older REST response must not change the config or its user grant gate.
+func TestPollCompletionDropsStaleConfig(t *testing.T) {
+	readErr := errors.New("config read failed")
+	for _, tc := range []struct {
+		name, wsWhen       string
+		readErr, reloadErr error
+	}{
+		{name: "applied WS", wsWhen: "applied"},
+		{name: "undrained WS", wsWhen: "queued"},
+		{name: "stale read error", wsWhen: "applied", readErr: readErr},
+		{name: "current read failure", readErr: readErr},
+		{name: "WS queued during reload", wsWhen: "reload"},
+		{name: "WS queued during failed reload", wsWhen: "reload", reloadErr: kernel.ErrRolledBack},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, now := context.Background(), time.Now()
+			k := &fakeKernel{running: true, reloadErr: tc.reloadErr}
+			s := newTestService(k)
+			s.cfg = &config.Config{}
+			oldCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 443}
+			s.lastConfig, s.lastConfigHash = oldCfg, computeConfigHash(oldCfg)
+			base := []model.UserSpec{{ID: 1, UUID: "u1"}}
+			s.updateUserState(base)
+			if tc.wsWhen == "queued" || tc.wsWhen == "reload" {
+				s.machineMailbox = controlplane.NewNodeMailbox()
+				s.markMailboxReadyAndDrain(ctx)
+			}
+			var restCfg *model.NodeSpec
+			if tc.readErr == nil {
+				restCfg = &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 9443}
+			}
+			result := testConfigPoll(s, restCfg)
+			result.configErr = tc.readErr
+			result.acceptConfig = func() { t.Fatal("stale or failed config advanced ETag") }
 
-	// A newer WS config lands while the REST poll is in flight.
-	wsCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8443}
-	s.handleWSEvent(context.Background(), controlplane.Event{Type: controlplane.EventSyncConfig, Config: wsCfg})
-	if s.configVersion == startVersion {
-		t.Fatal("WS config update must bump configVersion")
-	}
+			staged := testUserPoll(s, []model.UserSpec{base[0], {ID: 3, UUID: "rest-grant"}})
+			staged.acceptUsers = func() { t.Fatal("staged grant advanced ETag without a current config result") }
+			s.handlePollCompletion(ctx, now, staged)
+			if result.round.users == nil {
+				t.Fatal("REST grant must wait for the config result")
+			}
 
-	staleCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 9443}
-	s.applyPullResult(context.Background(), pullResult{
-		config:         staleCfg,
-		configHash:     computeConfigHash(staleCfg),
-		startConfigVer: startVersion,
-	})
-	if s.lastConfig != wsCfg {
-		t.Fatalf("stale REST config overwrote newer WS config: got %+v, want %+v", s.lastConfig, wsCfg)
-	}
+			wsCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8443}
+			event := controlplane.Event{Type: controlplane.EventSyncConfig, Config: wsCfg}
+			switch tc.wsWhen {
+			case "applied":
+				s.handleWSEvent(ctx, event)
+				if s.configVersion == result.startConfigVer {
+					t.Fatal("WS config update must bump configVersion")
+				}
+			case "queued":
+				s.machineMailbox.Apply(event)
+			case "reload":
+				k.onReload = func() { s.machineMailbox.Apply(event) }
+			}
+			installed, reloads := s.lastConfig, k.reloadCalls
+			s.configReconcile.request() // The in-flight result did not observe this request.
+			s.handlePollCompletion(ctx, now, result)
+			k.onReload, k.reloadErr = nil, nil
+			if tc.wsWhen == "reload" {
+				if k.reloadCalls != reloads+1 {
+					t.Fatal("expected the WS config to be queued during REST reload")
+				}
+			} else if s.lastConfig != installed || k.reloadCalls != reloads {
+				t.Fatal("stale or failed config reached the kernel or displaced the installed config")
+			}
+			wantBlocked := tc.wsWhen == ""
+			if s.configBlocked != wantBlocked {
+				t.Errorf("configBlocked = %v, want %v", s.configBlocked, wantBlocked)
+			}
+			if r := s.configReconcile; r.completed != 0 || !r.pending() ||
+				!r.next.After(now) || r.next.After(now.Add(maxReconcileBackoff)) {
+				t.Errorf("stale or failed config must leave requests pending with bounded backoff: %+v", r)
+			}
+			if got := s.snapshotUsers(); !reflect.DeepEqual(got, base) || k.updateCalls != 0 || !s.userReconcile.pending() {
+				t.Fatalf("staged grant must be retried, not applied: users=%+v updates=%d", got, k.updateCalls)
+			}
+			if s.machineMailbox != nil {
+				s.drainMachineMailbox(ctx)
+			}
+			if tc.wsWhen != "" && s.lastConfig.ServerPort != wsCfg.ServerPort {
+				t.Fatalf("stale REST config displaced newer WS config: %+v", s.lastConfig)
+			}
 
-	// A fresh pull (captured after the WS update) is still applied.
-	freshCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 10443}
-	s.applyPullResult(context.Background(), pullResult{
-		config:         freshCfg,
-		configHash:     computeConfigHash(freshCfg),
-		startConfigVer: s.configVersion,
-	})
-	if s.lastConfig != freshCfg {
-		t.Fatalf("fresh REST config was not applied: got %+v", s.lastConfig)
+			wsUsers := []model.UserSpec{base[0], {ID: 2, UUID: "ws-grant"}}
+			syncUsers := controlplane.Event{Type: controlplane.EventSyncUsers, Users: wsUsers}
+			s.handleWSEvent(ctx, syncUsers)
+			wantUsers := wsUsers
+			if wantBlocked {
+				wantUsers = base
+			}
+			if got := s.snapshotUsers(); !reflect.DeepEqual(got, wantUsers) {
+				t.Errorf("WS sync installed users %+v, want %+v", got, wantUsers)
+			}
+
+			freshCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 10443}
+			fresh := testConfigPoll(s, freshCfg)
+			accepted := false
+			fresh.acceptConfig = func() { accepted = true }
+			s.handlePollCompletion(ctx, s.configReconcile.next, fresh)
+			if s.lastConfig != freshCfg || !accepted || s.configBlocked {
+				t.Fatalf("fresh REST config did not apply and clear the gate: %+v", s.lastConfig)
+			}
+			s.handleWSEvent(ctx, syncUsers)
+			if got := s.snapshotUsers(); !reflect.DeepEqual(got, wsUsers) {
+				t.Fatalf("WS sync did not grant users after config recovery: %+v", got)
+			}
+		})
 	}
 }
 

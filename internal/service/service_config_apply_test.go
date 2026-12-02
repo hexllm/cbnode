@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -23,8 +24,11 @@ type fakeSource struct {
 func (f *fakeSource) Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- controlplane.Event, statuses chan<- controlplane.StatusChange) (controlplane.Bootstrap, error) {
 	return f.bootstrap, nil
 }
-func (f *fakeSource) Poll(ctx context.Context) (controlplane.Snapshot, error) {
-	return controlplane.Snapshot{}, nil
+func (f *fakeSource) PollConfig(context.Context) (controlplane.ConfigSnapshot, error) {
+	return controlplane.ConfigSnapshot{}, nil
+}
+func (f *fakeSource) PollUsers(context.Context, bool) (controlplane.UserSnapshot, error) {
+	return controlplane.UserSnapshot{}, nil
 }
 func (f *fakeSource) Metrics() controlplane.APIMetrics { return controlplane.APIMetrics{} }
 func (f *fakeSource) SupportsPolling() bool            { return false }
@@ -108,7 +112,7 @@ func TestHandleWSEventConfigApplyFailureRollsBackHash(t *testing.T) {
 }
 
 // 3.7: same rollback guarantee for the REST pull path.
-func TestApplyPullResultConfigApplyFailureRollsBackHash(t *testing.T) {
+func TestRESTConfigApplyFailureRollsBackHashAndETag(t *testing.T) {
 	k := &fakeKernel{running: true, reloadErr: errors.New("reload failed"), startErr: errors.New("start failed")}
 	s := newTestService(k)
 	s.cfg = &config.Config{}
@@ -118,19 +122,26 @@ func TestApplyPullResultConfigApplyFailureRollsBackHash(t *testing.T) {
 	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
 
 	newCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 2}
-	s.applyPullResult(context.Background(), pullResult{config: newCfg, configHash: computeConfigHash(newCfg)})
+	ctx, now := context.Background(), time.Now()
+	accepts := 0
+	apply := func() {
+		r := testConfigPoll(s, newCfg)
+		r.acceptConfig = func() { accepts++ }
+		s.handlePollCompletion(ctx, now, r)
+	}
+	apply()
 
 	if s.lastConfig != oldCfg {
 		t.Fatalf("lastConfig must roll back, got %#v", s.lastConfig)
 	}
-	if s.lastConfigHash != computeConfigHash(oldCfg) {
-		t.Fatalf("lastConfigHash must roll back, got %q", s.lastConfigHash)
+	if s.lastConfigHash != computeConfigHash(oldCfg) || accepts != 0 {
+		t.Fatalf("failed config advanced hash or ETag: hash=%q accepts=%d", s.lastConfigHash, accepts)
 	}
 
 	k.reloadErr = nil
-	s.applyPullResult(context.Background(), pullResult{config: newCfg, configHash: computeConfigHash(newCfg)})
-	if s.lastConfigHash != computeConfigHash(newCfg) {
-		t.Fatalf("retry after rollback must apply the config, hash=%q", s.lastConfigHash)
+	apply()
+	if s.lastConfigHash != computeConfigHash(newCfg) || accepts != 1 {
+		t.Fatalf("retry must apply and accept the config: hash=%q accepts=%d", s.lastConfigHash, accepts)
 	}
 }
 
@@ -156,63 +167,295 @@ func TestApplyChangesRolledBackDoesNotRetryBadConfig(t *testing.T) {
 	}
 }
 
-// A resync request must not stay pending forever when the control plane has
-// no polling support (pullViaAPIAsync returns before spawning a poll).
-func TestPullViaAPIAsyncClearsResyncWhenPollingUnsupported(t *testing.T) {
+func TestWSReconcileNotScheduledWhenPollingUnsupported(t *testing.T) {
 	s := newTestService(&fakeKernel{})
-	s.cfg = &config.Config{}
 	s.source = &fakeSource{}
-	s.wsResyncPending.Store(true)
-
-	s.pullViaAPIAsync(context.Background())
-	if s.wsResyncPending.Load() {
-		t.Fatal("wsResyncPending must be cleared on early pull return")
+	s.requestWSResync(context.Background(), "no REST")
+	if s.userReconcile.pending() || s.userPullActive {
+		t.Fatal("polling unsupported: must not retain unreachable work")
 	}
 }
 
-// pollingSource is fakeSource with polling enabled, used to exercise the
-// pullActive / backoff skip paths without spawning a real poll.
 type pollingSource struct{ fakeSource }
 
 func (pollingSource) SupportsPolling() bool { return true }
 
-// A pull skipped because another pull is in flight must leave the resync
-// pending bit set: no snapshot was fetched, so the resync is still needed.
-func TestPullViaAPIAsyncKeepsResyncWhenPullActive(t *testing.T) {
+func TestWSReconcileKeepsRequestWhilePullActive(t *testing.T) {
 	s := newTestService(&fakeKernel{})
-	s.cfg = &config.Config{}
 	s.source = &pollingSource{}
-	s.wsResyncPending.Store(true)
-	s.pullActive.Store(true)
-
-	s.pullViaAPIAsync(context.Background())
-	if !s.wsResyncPending.Load() {
-		t.Fatal("wsResyncPending must stay set when the pull is skipped as active")
+	testUserPoll(s, nil)
+	s.requestWSResync(context.Background(), "while busy")
+	if !s.userReconcile.pending() || !s.userPullActive {
+		t.Fatal("skipping a busy slot must preserve both the request and active pull")
 	}
-	if !s.pullActive.Load() {
-		t.Fatal("a skipped pull must not clear the in-flight pullActive flag")
+	if _, ok := s.nextReconcile(time.Now()); ok {
+		t.Fatal("a busy slot must wait for a result, not a retry timer")
 	}
 }
 
-// A pull skipped due to API backoff must also leave the resync pending bit set.
-func TestPullViaAPIAsyncKeepsResyncDuringBackoff(t *testing.T) {
+func TestWSReconcileKeepsRequestDuringBackoff(t *testing.T) {
 	s := newTestService(&fakeKernel{})
-	s.cfg = &config.Config{}
 	s.source = &pollingSource{}
-	s.wsResyncPending.Store(true)
-	s.pullBackoff.skipRemaining = 1
-
-	s.pullViaAPIAsync(context.Background())
-	if !s.wsResyncPending.Load() {
-		t.Fatal("wsResyncPending must stay set when the pull is skipped by backoff")
+	now := time.Now()
+	s.userReconcile.request()
+	s.userReconcile.finish(now, s.userReconcile.requested, false)
+	s.requestWSResync(context.Background(), "during backoff")
+	if !s.userReconcile.pending() || s.userPullActive {
+		t.Fatal("backoff must preserve the request without starting a pull")
 	}
-	if s.pullActive.Load() {
-		t.Fatal("pullActive must be released after a backoff skip")
+	if d, ok := s.nextReconcile(now); !ok || d != time.Second {
+		t.Fatalf("retry deadline = %v, %v; want 1s, true", d, ok)
 	}
 }
 
-// P2-8: a failed config apply must roll back the user snapshot and node
-// logger too, not just lastConfig/lastConfigHash/configVersion.
+// Explicit reconciliation must not be cleared by an older in-flight result,
+// even while WS is connected and the regular config poll is paused.
+func TestNewerWSReconcileSurvivesOldPull(t *testing.T) {
+	ctx := context.Background()
+	s := newTestService(&fakeKernel{})
+	s.source = &pollingSource{}
+	s.wsClient = &fakePushClient{connected: true}
+	s.updateUserState([]model.UserSpec{})
+	old := testUserPoll(s, nil)
+	s.requestWSResync(ctx, "first")
+	s.requestWSResync(ctx, "second")
+	s.handlePollCompletion(ctx, time.Now(), old)
+	if !s.userReconcile.pending() || s.userReconcile.completed != old.request {
+		t.Fatal("old result cleared a newer reconciliation request")
+	}
+}
+
+func TestPollConfigFailureAllowsOnlyRevocations(t *testing.T) {
+	for _, usersFirst := range []bool{false, true} {
+		name := "config first"
+		if usersFirst {
+			name = "users first"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, now := context.Background(), time.Now()
+			k := &fakeKernel{running: true}
+			s := newTestService(k)
+			s.cfg = &config.Config{}
+			old := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 1}
+			valid := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 2}
+			s.lastConfig, s.lastConfigHash = old, computeConfigHash(old)
+			keep := model.UserSpec{ID: 1, UUID: "keep", DeviceLimit: 2}
+			s.updateUserState([]model.UserSpec{keep, {ID: 2, UUID: "revoked"}, {ID: 3, UUID: "old credential"}})
+			wanted := []model.UserSpec{{ID: 1, UUID: "keep", DeviceLimit: 9}, {ID: 3, UUID: "rotated"}, {ID: 4, UUID: "new"}}
+			userAccepts, configAccepts := 0, 0
+			cfg := testConfigPoll(s, nil)
+			cfg.configErr = errors.New("config handler failed")
+			users := testUserPoll(s, wanted)
+			users.acceptUsers = func() { userAccepts++ }
+			assertRevocations := func() {
+				t.Helper()
+				if !equalUserSets(s.snapshotUsers(), []model.UserSpec{keep}) || s.lastConfig != old || userAccepts != 0 {
+					t.Fatalf("old config must only retain still-valid authorization data: %+v", s.snapshotUsers())
+				}
+				for _, uuid := range []string{"revoked", "old credential", "rotated", "new"} {
+					if _, ok := s.limiter.GetDeviceLimitByUUID(uuid); ok {
+						t.Fatalf("unexpected credential on old config: %q", uuid)
+					}
+				}
+			}
+			if usersFirst {
+				s.handlePollCompletion(ctx, now, users)
+				assertRevocations()
+				if _, ok := s.nextReconcile(now); ok {
+					t.Fatal("staged users must wait for config, not cause a zero-delay retry")
+				}
+				s.handlePollCompletion(ctx, now, cfg)
+			} else {
+				s.handlePollCompletion(ctx, now, cfg)
+				s.handlePollCompletion(ctx, now, users)
+			}
+			assertRevocations()
+
+			cfg = testConfigPoll(s, valid)
+			cfg.acceptConfig = func() { configAccepts++ }
+			users = testUserPoll(s, wanted)
+			users.acceptUsers = func() { userAccepts++ }
+			if usersFirst {
+				s.handlePollCompletion(ctx, now, users)
+				s.handlePollCompletion(ctx, now, cfg)
+			} else {
+				s.handlePollCompletion(ctx, now, cfg)
+				s.handlePollCompletion(ctx, now, users)
+			}
+			if !equalUserSets(s.snapshotUsers(), wanted) || s.lastConfig != valid || userAccepts != 1 || configAccepts != 1 {
+				t.Fatalf("recovery did not install both resources: users=%+v config=%+v accepts=%d/%d", s.snapshotUsers(), s.lastConfig, userAccepts, configAccepts)
+			}
+		})
+	}
+}
+
+type userETagSource struct {
+	fakeSource
+	invalidations int
+}
+
+func (s *userETagSource) InvalidateUsersETag() { s.invalidations++ }
+
+func TestRESTRevocationApplyFailureStopsKernel(t *testing.T) {
+	keep := model.UserSpec{ID: 1, UUID: "keep", SpeedLimit: 4, DeviceLimit: 2}
+	before := []model.UserSpec{keep, {ID: 2, UUID: "revoked", DeviceLimit: 1}, {ID: 3, UUID: "old", DeviceLimit: 1}}
+	mixed := []model.UserSpec{{ID: 1, UUID: "keep", SpeedLimit: 8, DeviceLimit: 9}, {ID: 3, UUID: "rotated", DeviceLimit: 3}, {ID: 4, UUID: "new", DeviceLimit: 2}}
+	for _, tc := range []struct {
+		name        string
+		users       []model.UserSpec
+		configFirst bool
+		configOK    bool
+	}{
+		{"pure", before[:1], false, true},
+		{"mixed_subset", mixed, false, true},
+		{"mixed_full", mixed, true, true},
+		{"config_rejected", mixed, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, now := context.Background(), time.Now()
+			k := &fakeKernel{running: true, updateErr: errors.New("update rejected"), startErr: errors.New("restart rejected")}
+			s := newTestService(k)
+			source := &userETagSource{}
+			s.source = source
+			s.cfg = &config.Config{}
+			s.tracker = tracker.New()
+			s.tracker.Process(nil, map[int]map[string]bool{2: {"192.0.2.2": true}}, 1)
+			s.machineMailbox = controlplane.NewNodeMailbox()
+			oldCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 1}
+			newCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 2}
+			s.lastConfig, s.lastConfigHash = oldCfg, computeConfigHash(oldCfg)
+			s.updateUserState(before)
+			s.markMailboxReadyAndDrain(ctx)
+
+			configAccepts, userAccepts := 0, 0
+			cfg := testConfigPoll(s, newCfg)
+			cfg.acceptConfig = func() { configAccepts++ }
+			if !tc.configOK {
+				cfg.configErr = errors.New("config rejected")
+			}
+			users := testUserPoll(s, tc.users)
+			users.acceptUsers = func() { userAccepts++ }
+			if tc.configFirst {
+				s.handlePollCompletion(ctx, now, cfg)
+			}
+			s.handlePollCompletion(ctx, now, users)
+
+			if k.IsRunning() || k.stopCalls != 1 || k.updateCalls != 1 || k.startCalls != 1 {
+				t.Fatalf("failed revocation: running=%v stops=%d updates=%d starts=%d", k.IsRunning(), k.stopCalls, k.updateCalls, k.startCalls)
+			}
+			if got := s.snapshotUsers(); !slices.Equal(got, before[:1]) || s.lastUserHash != computeUserHash(before[:1]) {
+				t.Fatalf("retained users = %+v, want only the old kept record %+v", got, keep)
+			}
+			if limit, ok := s.limiter.GetDeviceLimitByUUID(keep.UUID); !ok || limit != keep.DeviceLimit {
+				t.Fatalf("retained device limit = %d, %v; want %d", limit, ok, keep.DeviceLimit)
+			}
+			for _, uuid := range []string{"revoked", "old", "rotated", "new"} {
+				if _, ok := s.limiter.GetDeviceLimitByUUID(uuid); ok {
+					t.Fatalf("ineligible identity %q remains in the limiter", uuid)
+				}
+			}
+			if len(s.tracker.CurrentOnline()) != 0 || s.tracker.ActiveConnections() != 0 {
+				t.Fatal("stopped kernel left stale online users or connections")
+			}
+			if userAccepts != 0 || source.invalidations != 1 || !s.userReconcile.pending() || s.hasUserBaseline() {
+				t.Fatalf("failed users must retry without an ETag or delta baseline: accepts=%d invalidations=%d pending=%v baseline=%v", userAccepts, source.invalidations, s.userReconcile.pending(), s.hasUserBaseline())
+			}
+
+			k.startErr = nil
+			if !tc.configFirst {
+				// Config completes independently while the failed user fetch is pending.
+				s.handlePollCompletion(ctx, now, cfg)
+			} else {
+				// Even a certificate-triggered restart must not restore old grants.
+				s.cert.MarkRenewed()
+				s.onTrackTick(ctx)
+			}
+			if !k.IsRunning() || !slices.Equal(k.startUsers, before[:1]) || userAccepts != 0 || !s.userReconcile.pending() {
+				t.Fatalf("restart did not use only verified users: running=%v users=%+v accepts=%d", k.IsRunning(), k.startUsers, userAccepts)
+			}
+			if tc.configOK {
+				if s.lastConfig != newCfg || configAccepts != 1 || s.configReconcile.pending() {
+					t.Fatal("user failure must not block a successful config candidate")
+				}
+			} else if s.lastConfig != oldCfg || configAccepts != 0 || !s.configReconcile.pending() {
+				t.Fatal("failed config must also remain pending without advancing its ETag")
+			}
+
+			if !tc.configOK {
+				s.handlePollCompletion(ctx, now, testConfigPoll(s, newCfg))
+			}
+			k.updateErr = nil
+			retry := testUserPoll(s, tc.users)
+			retry.acceptUsers = users.acceptUsers
+			s.handlePollCompletion(ctx, now, retry)
+			if got := s.snapshotUsers(); !slices.Equal(got, tc.users) || userAccepts != 1 || s.userReconcile.pending() || !s.hasUserBaseline() {
+				t.Fatalf("fresh users did not recover: users=%+v accepts=%d", got, userAccepts)
+			}
+		})
+	}
+}
+
+func TestMailboxConfigRejectionAllowsOnlyRevocations(t *testing.T) {
+	ctx, now := context.Background(), time.Now()
+	k := &fakeKernel{running: true, reloadErr: kernel.ErrRolledBack}
+	s := newTestService(k)
+	s.cfg = &config.Config{}
+	s.source = &pollingSource{}
+	// Drive synthetic poll completions below instead of starting fetch goroutines.
+	s.configReconcile.next, s.userReconcile.next = now.Add(time.Hour), now.Add(time.Hour)
+	s.machineMailbox = controlplane.NewNodeMailbox()
+	oldCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 1}
+	newCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 2}
+	s.lastConfig, s.lastConfigHash = oldCfg, computeConfigHash(oldCfg)
+	keep := model.UserSpec{ID: 1, UUID: "keep", SpeedLimit: 4, DeviceLimit: 2}
+	s.updateUserState([]model.UserSpec{keep, {ID: 2, UUID: "revoked"}, {ID: 3, UUID: "old"}})
+	s.markMailboxReadyAndDrain(ctx)
+
+	wanted := []model.UserSpec{{ID: 1, UUID: "keep", SpeedLimit: 8, DeviceLimit: 9}, {ID: 3, UUID: "rotated"}, {ID: 4, UUID: "new"}}
+	k.onUpdateUsers = func(users []model.UserSpec) {
+		if !slices.Equal(users, []model.UserSpec{keep}) {
+			t.Fatalf("kernel received more than the verified intersection: %+v", users)
+		}
+	}
+	s.machineMailbox.Apply(controlplane.Event{Type: controlplane.EventSyncConfig, Config: newCfg})
+	s.machineMailbox.Apply(controlplane.Event{Type: controlplane.EventSyncUsers, Users: wanted})
+	s.drainMachineMailbox(ctx)
+	if !s.configBlocked || s.lastConfig != oldCfg || !s.configReconcile.pending() || k.reloadCalls != 1 {
+		t.Fatal("mailbox config was not rejected and queued for reconciliation")
+	}
+	if got := s.snapshotUsers(); !slices.Equal(got, []model.UserSpec{keep}) || k.updateCalls != 1 || s.hasUserBaseline() {
+		t.Fatalf("after rejection: users=%+v updates=%d baseline=%v", got, k.updateCalls, s.hasUserBaseline())
+	}
+	// RejectUsers wakes the mailbox to request reconciliation.
+	s.drainMachineMailbox(ctx)
+	if !s.userReconcile.pending() {
+		t.Fatal("rejected WS user candidate did not request reconciliation")
+	}
+
+	k.reloadErr = nil
+	s.handlePollCompletion(ctx, now, testConfigPoll(s, newCfg))
+	if s.configBlocked || s.lastConfig != newCfg {
+		t.Fatal("valid config did not recover")
+	}
+	// Even with usable config, a delta cannot build on rejected full users.
+	s.machineMailbox.Apply(controlplane.Event{Type: controlplane.EventSyncUserDelta,
+		DeltaAction: "add", DeltaUsers: []model.UserSpec{{ID: 5, UUID: "delta"}}})
+	s.drainMachineMailbox(ctx)
+	if k.updateCalls != 1 || s.hasUserBaseline() {
+		t.Fatal("delta used the rejected baseline after config recovery")
+	}
+
+	k.onUpdateUsers = nil
+	users := testUserPoll(s, wanted)
+	accepted := false
+	users.acceptUsers = func() { accepted = true }
+	s.handlePollCompletion(ctx, now, users)
+	if got := s.snapshotUsers(); !slices.Equal(got, wanted) || k.updateCalls != 2 || !s.hasUserBaseline() || !accepted || s.userReconcile.pending() {
+		t.Fatalf("full snapshot did not restore normal grants: users=%+v updates=%d accepted=%v", got, k.updateCalls, accepted)
+	}
+}
+
+// A failed config apply must not commit candidate grants or a new node logger.
 func TestApplyPullResultConfigApplyFailureRollsBackUsersAndNodeLog(t *testing.T) {
 	k := &fakeKernel{running: true, reloadErr: errors.New("reload failed"), startErr: errors.New("start failed")}
 	s := newTestService(k)
@@ -227,13 +470,12 @@ func TestApplyPullResultConfigApplyFailureRollsBackUsersAndNodeLog(t *testing.T)
 	s.nodeLog = oldNodeLog
 
 	newCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 2}
-	newUsers := []model.UserSpec{{ID: 2, UUID: "u2"}}
-	s.applyPullResult(context.Background(), pullResult{
-		config:     newCfg,
-		configHash: computeConfigHash(newCfg),
-		users:      newUsers,
-		userHash:   computeUserHash(newUsers),
-	})
+	newUsers := []model.UserSpec{oldUsers[0], {ID: 2, UUID: "u2"}}
+	cfg := testConfigPoll(s, newCfg)
+	users := testUserPoll(s, newUsers)
+	ctx, now := context.Background(), time.Now()
+	s.handlePollCompletion(ctx, now, users)
+	s.handlePollCompletion(ctx, now, cfg)
 
 	if s.lastConfig != oldCfg || s.lastConfigHash != computeConfigHash(oldCfg) {
 		t.Fatalf("config state must roll back: cfg=%#v hash=%q", s.lastConfig, s.lastConfigHash)
@@ -249,8 +491,8 @@ func TestApplyPullResultConfigApplyFailureRollsBackUsersAndNodeLog(t *testing.T)
 	}
 }
 
-// A failed cert-triggered apply must re-arm CertRenewed for a later retry.
-func TestApplyPullResultRearmsCertOnApplyFailure(t *testing.T) {
+// A failed cert-triggered apply must re-arm CertRenewed for a later track tick.
+func TestTrackTickRearmsCertOnApplyFailure(t *testing.T) {
 	k := &fakeKernel{running: true, reloadErr: errors.New("reload failed"), startErr: errors.New("start failed")}
 	s := newTestService(k)
 	s.cfg = &config.Config{}
@@ -261,13 +503,21 @@ func TestApplyPullResultRearmsCertOnApplyFailure(t *testing.T) {
 	if !s.cert.CertRenewed() {
 		t.Fatal("test setup: renewed flag should be set")
 	}
-	s.applyPullResult(context.Background(), pullResult{certChanged: true})
+	s.cert.MarkRenewed()
+	ctx := context.Background()
+	s.onTrackTick(ctx)
 	if !s.cert.CertRenewed() {
 		t.Fatal("failed cert apply must re-arm CertRenewed")
 	}
+	k.reloadErr = nil
+	s.cert.MarkRenewed()
+	s.onTrackTick(ctx)
+	if k.reloadCalls != 2 || s.cert.CertRenewed() {
+		t.Fatalf("later track tick must successfully retry renewal, reload calls=%d", k.reloadCalls)
+	}
 }
 
-// 3.7: with WS online the REST pull is skipped, so the track ticker must
+// 3.7: with WS online the track ticker must
 // consume CertRenewed and reload the kernel with the new certificate.
 func TestTrackTickerConsumesCertRenewed(t *testing.T) {
 	k := &fakeKernel{}

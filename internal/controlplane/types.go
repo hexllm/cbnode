@@ -43,12 +43,21 @@ type Bootstrap struct {
 	Push               PushClient
 	Config             *model.NodeSpec
 	Users              []model.UserSpec
+	AcceptConfig       func()
+	AcceptUsers        func()
 	Mailbox            *NodeMailbox
 }
 
-type Snapshot struct {
-	Config *model.NodeSpec
-	Users  []model.UserSpec
+// A successful REST fetch yields a candidate, not applied state. Accept is
+// called only after the service installs the corresponding representation.
+type ConfigSnapshot struct {
+	Spec   *model.NodeSpec
+	Accept func()
+}
+
+type UserSnapshot struct {
+	Users  []model.UserSpec // nil = unchanged (304); non-nil empty = revoke all
+	Accept func()
 }
 
 type ReportPayload struct {
@@ -71,7 +80,8 @@ type PushClient interface {
 
 type Source interface {
 	Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (Bootstrap, error)
-	Poll(ctx context.Context) (Snapshot, error)
+	PollConfig(ctx context.Context) (ConfigSnapshot, error)
+	PollUsers(ctx context.Context, full bool) (UserSnapshot, error)
 	Metrics() APIMetrics
 	SupportsPolling() bool
 }

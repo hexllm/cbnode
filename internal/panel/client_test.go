@@ -77,11 +77,12 @@ func TestGetConfig_NotModified(t *testing.T) {
 	})
 	defer ts.Close()
 
-	// First call — get config
-	cfg, err := client.GetConfig()
-	if err != nil || cfg == nil {
-		t.Fatalf("first GetConfig: err=%v cfg=%v", err, cfg)
+	// Only application of the first response enables a conditional fetch.
+	cfg, accept, err := client.FetchConfig(context.Background(), false)
+	if err != nil || cfg == nil || accept == nil {
+		t.Fatalf("first FetchConfig: err=%v cfg=%v", err, cfg)
 	}
+	accept()
 
 	// Second call — should be 304
 	cfg, err = client.GetConfig()
@@ -90,6 +91,107 @@ func TestGetConfig_NotModified(t *testing.T) {
 	}
 	if cfg != nil {
 		t.Error("expected nil config for 304")
+	}
+}
+
+func TestGetSnapshotsDoNotAdvanceUnacceptedETags(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		get        func(*Client) (bool, error)
+	}{
+		{"config", `{"protocol":"shadowsocks"}`, func(c *Client) (bool, error) {
+			cfg, err := c.GetConfig()
+			return cfg != nil, err
+		}},
+		{"users", `{"users":[]}`, func(c *Client) (bool, error) {
+			users, err := c.GetUsers()
+			return users != nil && len(users) == 0, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("If-None-Match") == `"candidate"` {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("ETag", `"candidate"`)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			defer ts.Close()
+			for i := 0; i < 2; i++ {
+				if got, err := tc.get(client); err != nil || !got {
+					t.Fatalf("fetch %d must return the unaccepted snapshot again (including an empty list): present=%v err=%v", i+1, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSnapshotETagsCommitIndependently(t *testing.T) {
+	ctx := context.Background()
+	steps := []struct {
+		path, match, tag, body string
+	}{
+		{"config", "", `"c1"`, `{"protocol":"shadowsocks"}`},
+		{"user", "", `"u1"`, `{"users":[{"id":1,"uuid":"u1"}]}`},
+		{"config", `"c1"`, `"bad-config"`, `{"protocol":`},
+		{"user", `"u1"`, `"bad-users"`, `{"users":null}`},
+		{"config", `"c1"`, `"c2"`, `{"protocol":"shadowsocks","server_port":123}`},
+		{"user", `"u1"`, `"u2"`, `{"users":[]}`},
+		{"user", `"u1"`, `"u2"`, `{"users":[]}`},
+		{"config", `"c1"`, `"c3"`, `{"protocol":"shadowsocks","server_port":124}`},
+		{"user", `"u2"`, "", ""},
+		{"config", `"c3"`, "", ""},
+	}
+	i := 0
+	ts, c := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		s := steps[i]
+		i++
+		if r.URL.Path != "/api/v2/server/"+s.path || r.Header.Get("If-None-Match") != s.match {
+			t.Errorf("step %d: unexpected path/validator: %s %q", i, r.URL.Path, r.Header.Get("If-None-Match"))
+		}
+		if s.body == "" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", s.tag)
+		_, _ = w.Write([]byte(s.body))
+	})
+	defer ts.Close()
+	getConfig := func() func() {
+		t.Helper()
+		_, accept, err := c.FetchConfig(ctx, false)
+		if err != nil || accept == nil {
+			t.Fatalf("config candidate: %v", err)
+		}
+		return accept
+	}
+	getUsers := func(want int) func() {
+		t.Helper()
+		users, accept, err := c.FetchUsers(ctx, false)
+		if err != nil || accept == nil || users == nil || len(users) != want {
+			t.Fatalf("user candidate: got %+v, want %d users, err=%v", users, want, err)
+		}
+		return accept
+	}
+	getConfig()()
+	getUsers(1)()
+	if _, accept, err := c.FetchConfig(ctx, false); err == nil || accept != nil {
+		t.Fatal("bad config must not be accepted")
+	}
+	if _, accept, err := c.FetchUsers(ctx, false); err == nil || accept != nil {
+		t.Fatal("null users must not be accepted as an empty list")
+	}
+	old := getConfig()
+	_ = getUsers(0) // First application fails; the same empty list must be fetched again.
+	getUsers(0)()
+	getConfig()()
+	old() // A late acknowledgement cannot replace a newer one.
+	if users, accept, err := c.FetchUsers(ctx, false); users != nil || accept != nil || err != nil {
+		t.Fatal("applied empty user snapshot should support 304")
+	}
+	if cfg, accept, err := c.FetchConfig(ctx, false); cfg != nil || accept != nil || err != nil {
+		t.Fatal("latest applied config should support 304")
 	}
 }
 
@@ -142,15 +244,19 @@ func TestGetUsers_NotModified(t *testing.T) {
 			json.NewEncoder(w).Encode(UsersResponse{Users: []User{{ID: 1, UUID: "u1"}}})
 			return
 		}
+		if got := r.Header.Get("If-None-Match"); got != `"u-etag"` {
+			t.Errorf("user validator = %q, want accepted ETag", got)
+		}
 		w.WriteHeader(http.StatusNotModified)
 	})
 	defer ts.Close()
 
-	users, _ := client.GetUsers()
-	if len(users) != 1 {
-		t.Fatalf("first call: got %d users", len(users))
+	users, accept, err := client.FetchUsers(context.Background(), false)
+	if err != nil || len(users) != 1 || accept == nil {
+		t.Fatalf("first FetchUsers: got %d users, err=%v", len(users), err)
 	}
-	users, err := client.GetUsers()
+	accept()
+	users, err = client.GetUsers()
 	if err != nil {
 		t.Fatalf("second GetUsers: %v", err)
 	}
