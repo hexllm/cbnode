@@ -49,14 +49,15 @@ func (o *Orchestrator) fetchMachineNodes(ctx context.Context) (*panel.MachineNod
 	return o.client.GetMachineNodesContext(requestCtx)
 }
 
-// refreshInventory is called only by Run. At startup, retry a superseded
-// result before starting the tickers. In steady state, leave the wakeup for Run.
-func (o *Orchestrator) refreshInventory(ctx context.Context, initial bool) (bool, error) {
+// refreshInventory returns the accepted base config to Run after reconciling
+// nodes. At startup, retry a superseded result before starting the tickers.
+// In steady state, leave the wakeup for Run.
+func (o *Orchestrator) refreshInventory(ctx context.Context, initial bool) (*panel.MachineBaseConfig, error) {
 	handshakePending := initial
 	for {
 		revision, active := o.beginInventory(ctx)
 		if !active {
-			return false, nil
+			return nil, nil
 		}
 		resp, err := o.fetchMachineNodes(ctx)
 
@@ -74,15 +75,15 @@ func (o *Orchestrator) refreshInventory(ctx context.Context, initial bool) (bool
 			if initial {
 				continue
 			}
-			return false, nil
+			return nil, nil
 		}
 		if err != nil {
 			o.mu.RUnlock()
 			if initial {
-				return false, fmt.Errorf("initial node discovery: %w", err)
+				return nil, fmt.Errorf("initial node discovery: %w", err)
 			}
 			nlog.Core().Warn("machine node discovery failed", "error", err)
-			return false, nil
+			return nil, nil
 		}
 		// Accept the revision and snapshot its reconciliation base under one
 		// lock. New hints queue another read, even while nodes are stopping.
@@ -90,12 +91,11 @@ func (o *Orchestrator) refreshInventory(ctx context.Context, initial bool) (bool
 		o.mu.RUnlock()
 
 		if initial {
-			o.applyIntervals(resp.BaseConfig)
 			nlog.Core().Info(fmt.Sprintf("machine %d: discovered %d nodes",
 				o.machineID(), len(resp.Nodes)))
 		}
 		o.applyInventory(ctx, previous, resp.Nodes)
-		return true, nil
+		return &resp.BaseConfig, nil
 	}
 }
 

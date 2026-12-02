@@ -34,7 +34,13 @@ always `singbox`.
   the machine are discovered dynamically and managed automatically.
   Startup, periodic refresh, and `sync.nodes` share the same REST inventory
   request path, coalescing refresh hints and discarding responses superseded by
-  newer hints.
+  newer hints. Accepted inventories, including empty ones, can update machine
+  discovery (`base_config.pull_interval`) and host status reporting
+  (`base_config.push_interval`). Both default to 60 seconds at startup. An
+  omitted or `null` field keeps its current interval. Explicit values below
+  30 seconds for pull or 10 seconds for push fall back to 60 seconds. Values
+  above 86400 seconds are capped at 86400 seconds. Machine intervals are
+  independent of logical node intervals.
 - **ACME certificates** via certmagic: HTTP-01 and DNS-01 (Cloudflare)
 
 ## Install

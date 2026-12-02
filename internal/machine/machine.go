@@ -25,6 +25,11 @@ const machineRequestTimeout = 10 * time.Second
 
 const defaultNodeStopTimeout = 15 * time.Second
 
+const (
+	defaultMachineInterval    = time.Minute
+	maxMachineIntervalSeconds = 86400
+)
+
 // nodeHandle tracks a running node service.
 type nodeHandle struct {
 	cancel  context.CancelFunc
@@ -73,6 +78,7 @@ type Orchestrator struct {
 	mailboxes map[int]*controlplane.NodeMailbox
 	statuses  map[int]chan<- controlplane.StatusChange
 
+	// Machine cadence is updated by Run under mu.
 	pullInterval time.Duration
 	pushInterval time.Duration
 
@@ -105,7 +111,11 @@ func (o *Orchestrator) machineToken() string {
 
 // New creates a machine orchestrator from the given config.
 func New(cfg *config.Config) *Orchestrator {
-	o := &Orchestrator{cfg: cfg}
+	o := &Orchestrator{
+		cfg:          cfg,
+		pullInterval: defaultMachineInterval,
+		pushInterval: defaultMachineInterval,
+	}
 	panelCfg := panel.ClientConfig{
 		URL:       cfg.Panel.URL,
 		Token:     o.machineToken(),
@@ -127,8 +137,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	defer cancel()
 
 	// Run owns inventory reads and commits for startup and both refresh triggers.
-	ready, err := o.refreshInventory(ctx, true)
-	if !ready {
+	base, err := o.refreshInventory(ctx, true)
+	if base == nil {
 		// Startup can publish WS while the first inventory is still pending.
 		if o.getWS() != nil {
 			o.stopAll()
@@ -137,10 +147,39 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 	defer o.stopAll()
 
+	o.mu.Lock()
+	if o.stopping || ctx.Err() != nil {
+		o.mu.Unlock()
+		return nil
+	}
+	o.applyIntervals(*base)
 	discoveryTicker := time.NewTicker(o.pullInterval)
 	statusTicker := time.NewTicker(o.pushInterval)
+	o.mu.Unlock()
 	defer discoveryTicker.Stop()
 	defer statusTicker.Stop()
+
+	refresh := func() {
+		base, _ := o.refreshInventory(ctx, false)
+		if base == nil {
+			return
+		}
+		// Reconciliation may have waited for node shutdown. Serialize cadence
+		// changes with stopAll, using the revision already accepted for the nodes.
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.stopping || ctx.Err() != nil {
+			return
+		}
+		previousPull, previousPush := o.pullInterval, o.pushInterval
+		o.applyIntervals(*base)
+		if o.pullInterval != previousPull {
+			discoveryTicker.Reset(o.pullInterval)
+		}
+		if o.pushInterval != previousPush {
+			statusTicker.Reset(o.pushInterval)
+		}
+	}
 
 	for {
 		select {
@@ -153,10 +192,10 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			if o.getWS() == nil {
 				o.tryStartWS(ctx)
 			}
-			o.refreshInventory(ctx, false)
+			refresh()
 
 		case <-o.inventoryWake:
-			o.refreshInventory(ctx, false)
+			refresh()
 
 		case <-statusTicker.C:
 			if ctx.Err() == nil {
@@ -536,15 +575,21 @@ func (o *Orchestrator) unregisterNode(nodeID int, h *nodeHandle) {
 	o.mu.Unlock()
 }
 
+// applyIntervals requires mu to be held by Run.
 func (o *Orchestrator) applyIntervals(bc panel.MachineBaseConfig) {
-	o.pullInterval = time.Duration(bc.PullInterval) * time.Second
-	if o.pullInterval < 30*time.Second {
-		o.pullInterval = 60 * time.Second
+	if bc.HasPullInterval {
+		o.pullInterval = machineInterval(bc.PullInterval, 30)
 	}
-	o.pushInterval = time.Duration(bc.PushInterval) * time.Second
-	if o.pushInterval < 10*time.Second {
-		o.pushInterval = 60 * time.Second
+	if bc.HasPushInterval {
+		o.pushInterval = machineInterval(bc.PushInterval, 10)
 	}
+}
+
+func machineInterval(seconds, minimum int) time.Duration {
+	if seconds < minimum {
+		return defaultMachineInterval
+	}
+	return time.Duration(min(seconds, maxMachineIntervalSeconds)) * time.Second
 }
 
 // ─── Virtual PushClient ─────────────────────────────────────────────────

@@ -186,6 +186,7 @@ func TestOrchestratorRunShutsDownDuringInventoryRetirement(t *testing.T) {
 func TestOrchestratorInventorySupersededDuringStartupHandshake(t *testing.T) {
 	handshake, releaseHandshake := make(chan struct{}), make(chan struct{})
 	refetch, releaseRefetch := make(chan struct{}), make(chan struct{})
+	afterStartup := make(chan struct{})
 	var reads atomic.Int32
 	o := newTestMachine(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -203,6 +204,9 @@ func TestOrchestratorInventorySupersededDuringStartupHandshake(t *testing.T) {
 				if waitInventoryReply(r, releaseRefetch) {
 					_, _ = io.WriteString(w, `{"nodes":[{"id":1,"type":"shadowsocks","name":"test"}],"base_config":{"pull_interval":46,"push_interval":18}}`)
 				}
+			case 3:
+				close(afterStartup)
+				serveTestMachineInventory(w, r)
 			default:
 				unexpectedMachineRequest(t, w, r)
 			}
@@ -229,8 +233,15 @@ func TestOrchestratorInventorySupersededDuringStartupHandshake(t *testing.T) {
 		t.Fatal("the superseded startup inventory canceled a retained node")
 	default:
 	}
-	if o.pullInterval != 46*time.Second || o.pushInterval != 18*time.Second {
-		t.Fatalf("startup used intervals from the superseded inventory: pull=%s push=%s", o.pullInterval, o.pushInterval)
+	// Retirement happens before the cadence update. Observe Run handling a
+	// subsequent hint to ensure the startup cadence has been applied.
+	syncInventory(o)
+	awaitMachine(t, afterStartup, "the first refresh after startup")
+	o.mu.RLock()
+	pull, push := o.pullInterval, o.pushInterval
+	o.mu.RUnlock()
+	if pull != 46*time.Second || push != 18*time.Second {
+		t.Fatalf("startup used intervals from the superseded inventory: pull=%s push=%s", pull, push)
 	}
 }
 
