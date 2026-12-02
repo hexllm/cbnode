@@ -302,7 +302,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
 	s.kernel.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 
-	bootstrap, err := s.source.Initial(ctx, nil, nil, s.wsStatusCh)
+	bootstrap, err := s.source.Initial(ctx, s.wsStatusCh)
 	if err != nil {
 		return err
 	}
@@ -553,15 +553,6 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			s.requestWSResync(ctx, "WS users not applied")
 		}
 
-	case controlplane.EventSyncUserDelta:
-		if len(event.DeltaUsers) == 0 {
-			return
-		}
-		if s.nodeLog != nil {
-			s.nodeLog.Info(fmt.Sprintf("users delta: %s, %d users", event.DeltaAction, len(event.DeltaUsers)))
-		}
-		s.applyUserDelta(ctx, event.DeltaAction, event.DeltaUsers)
-
 	case controlplane.EventSyncDevices:
 		// Sync global device state
 		if event.DeviceUsers != nil {
@@ -782,180 +773,8 @@ func (s *Service) rollbackUserUpdate(prevUsers []model.UserSpec, prevHash string
 	nlog.Core().Warn("user revocation apply failed, kernel stopped")
 }
 
-// applyUserDelta applies an incremental user change (add or remove) directly
-// via the kernel's atomic user API. Kernel updates run before updateUserState.
-func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers []model.UserSpec) {
-	switch action {
-	case "add":
-		// Defensive check for empty or nil deltaUsers
-		if deltaUsers == nil || len(deltaUsers) == 0 {
-			return
-		}
-		merged := mergeUsers(s.lastUsers, deltaUsers)
-
-		if !s.kernel.IsRunning() {
-			// First users on a freshly bootstrapped 0-user node: start the
-			// kernel with the merged set instead of dropping the delta.
-			if len(merged) > 0 && s.lastConfig != nil {
-				prevUsers, prevHash := s.prepareUserState(merged)
-				if !s.startKernel(s.lastConfig, merged) {
-					s.restoreUserState(prevUsers, prevHash)
-					return
-				}
-				if s.nodeLog != nil {
-					s.nodeLog.Info(fmt.Sprintf("users added: +%d (kernel started)", len(deltaUsers)))
-				}
-				return
-			}
-			// No config yet: persist the merged users; applyChanges starts
-			// the kernel once the config arrives.
-			s.updateUserState(merged)
-			return
-		}
-
-		// UUID changed for an existing ID: drop the old identity first. If
-		// RemoveUsers fails, fall back to a full UpdateUsers(merged) so the
-		// stale UUID cannot linger in the kernel (P2-6: never swallow the
-		// error).
-		fallbackDone := false
-		for _, delta := range deltaUsers {
-			if fallbackDone {
-				break
-			}
-			for _, old := range s.lastUsers {
-				if old.ID == delta.ID && old.UUID != delta.UUID {
-					if _, err := s.kernel.RemoveUsers([]model.UserSpec{old}); err != nil {
-						nlog.Core().Warn(fmt.Sprintf("RemoveUsers failed on UUID change: %v, falling back to UpdateUsers", err))
-						if _, _, err := s.kernel.UpdateUsers(merged); err != nil {
-							nlog.Core().Error(fmt.Sprintf("UpdateUsers fallback failed: %v", err))
-							return
-						}
-						fallbackDone = true
-					}
-					break
-				}
-			}
-		}
-
-		prevUsers, prevHash := s.prepareUserState(merged)
-		if fallbackDone {
-			// Kernel already holds the merged set via the fallback.
-			if s.nodeLog != nil {
-				s.nodeLog.Info(fmt.Sprintf("users added: +%d (full update fallback)", len(deltaUsers)))
-			}
-			return
-		}
-		added, err := s.kernel.AddUsers(deltaUsers)
-		if err != nil {
-			nlog.Core().Warn(fmt.Sprintf("AddUsers failed: %v, falling back to UpdateUsers", err))
-			if _, _, err := s.kernel.UpdateUsers(merged); err != nil {
-				nlog.Core().Error(fmt.Sprintf("UpdateUsers fallback failed: %v", err))
-				s.restoreUserState(prevUsers, prevHash)
-				return
-			}
-		}
-		if s.nodeLog != nil && added > 0 {
-			s.nodeLog.Info(fmt.Sprintf("users added: +%d", added))
-		}
-
-	case "remove":
-		// Defensive check for empty or nil deltaUsers
-		if deltaUsers == nil || len(deltaUsers) == 0 {
-			return
-		}
-		filtered := subtractUsers(s.lastUsers, deltaUsers)
-
-		if !s.kernel.IsRunning() {
-			// Kernel not running: still keep the persisted user state
-			// consistent so a later start uses the correct user set.
-			s.updateUserState(filtered)
-			if len(filtered) == 0 && s.tracker != nil {
-				s.tracker.Process(nil, nil, 0)
-			}
-			return
-		}
-
-		if len(filtered) == 0 {
-			// Removing the last user must stop the kernel, not restart it with
-			// an empty inbound (see applyUserUpdate).
-			s.prepareUserState(filtered)
-			s.kernel.Stop()
-			if s.tracker != nil {
-				s.tracker.Process(nil, nil, 0)
-			}
-			if s.nodeLog != nil {
-				s.nodeLog.Info("no users left, kernel stopped")
-			}
-			return
-		}
-
-		prevUsers, prevHash := s.prepareUserState(filtered)
-		removed, err := s.kernel.RemoveUsers(deltaUsers)
-		if err != nil {
-			nlog.Core().Warn(fmt.Sprintf("RemoveUsers failed: %v, falling back to UpdateUsers", err))
-			if _, _, err := s.kernel.UpdateUsers(filtered); err != nil {
-				nlog.Core().Error(fmt.Sprintf("UpdateUsers fallback failed: %v", err))
-				s.restoreUserState(prevUsers, prevHash)
-				return
-			}
-		}
-		if s.nodeLog != nil && removed > 0 {
-			s.nodeLog.Info(fmt.Sprintf("users removed: -%d", removed))
-		}
-
-	default:
-		nlog.Core().Warn(fmt.Sprintf("unknown user delta action: %s", action))
-	}
-}
-
-// mergeUsers overlays deltaUsers onto base (keyed by ID). New users are
-// appended, existing users have their properties overwritten.
-func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
-	// Handle nil slices
-	if base == nil {
-		base = []model.UserSpec{}
-	}
-	if delta == nil {
-		return base
-	}
-
-	m := make(map[int]model.UserSpec, len(base))
-	for _, u := range base {
-		m[u.ID] = u
-	}
-	for _, u := range delta {
-		m[u.ID] = u
-	}
-	out := make([]model.UserSpec, 0, len(m))
-	for _, u := range m {
-		out = append(out, u)
-	}
-	return out
-}
-
-// subtractUsers returns base with all users in delta removed.
-func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
-	if base == nil {
-		return nil
-	}
-	if delta == nil || len(delta) == 0 {
-		return base
-	}
-	removeSet := make(map[int]struct{}, len(delta))
-	for _, u := range delta {
-		removeSet[u.ID] = struct{}{}
-	}
-	out := make([]model.UserSpec, 0, len(base))
-	for _, u := range base {
-		if _, ok := removeSet[u.ID]; !ok {
-			out = append(out, u)
-		}
-	}
-	return out
-}
-
 // applyChanges applies config changes to the kernel. User-only changes are
-// handled by applyUserUpdate/applyUserDelta directly via the atomic user API.
+// handled by the full user update path.
 // It reports whether the apply succeeded (Reload, or the restart fallback /
 // startKernel); callers roll back lastConfig/lastConfigHash on failure so the
 // next push/pull can retry instead of being skipped as "same hash".

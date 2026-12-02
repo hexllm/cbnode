@@ -114,8 +114,12 @@ func TestMachineBootstrapConfigOrdering(t *testing.T) {
 			client := panel.NewClient(panel.ClientConfig{URL: server.URL, MachineID: 7, NodeID: 1})
 			s.source = controlplane.NewMachinePanelControlPlane(client, s.cfg.Kernel, nil, mb, registerStatus)
 			err := s.initialSetup(ctx)
-			if mb != nil && !tc.invalidConfig && statusRegistrations != 1 {
-				t.Errorf("status registrations=%d, want 1", statusRegistrations)
+			wantRegistrations := 0
+			if mb != nil && !tc.invalidConfig {
+				wantRegistrations = 1
+			}
+			if statusRegistrations != wantRegistrations {
+				t.Errorf("status registrations=%d, want %d", statusRegistrations, wantRegistrations)
 			}
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {

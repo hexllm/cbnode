@@ -24,8 +24,6 @@ type fakeKernel struct {
 	startErr  error
 	reloadErr error
 	updateErr error
-	addErr    error
-	removeErr error
 
 	startCalls  int
 	stopCalls   int
@@ -41,8 +39,6 @@ type fakeKernel struct {
 	reloadConfig *model.NodeSpec
 
 	onUpdateUsers func([]model.UserSpec)
-	onAddUsers    func([]model.UserSpec)
-	onRemoveUsers func([]model.UserSpec)
 	onReload      func()
 
 	speedLimitFunc  func(string) *rate.Limiter
@@ -80,22 +76,10 @@ func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, 
 }
 func (f *fakeKernel) AddUsers(users []model.UserSpec) (int, error) {
 	f.addCalls++
-	if f.onAddUsers != nil {
-		f.onAddUsers(users)
-	}
-	if f.addErr != nil {
-		return 0, f.addErr
-	}
 	return len(users), nil
 }
 func (f *fakeKernel) RemoveUsers(users []model.UserSpec) (int, error) {
 	f.removeCalls++
-	if f.onRemoveUsers != nil {
-		f.onRemoveUsers(users)
-	}
-	if f.removeErr != nil {
-		return 0, f.removeErr
-	}
 	return len(users), nil
 }
 func (f *fakeKernel) UpdateUsers(users []model.UserSpec) (int, int, error) {
@@ -129,6 +113,24 @@ func newTestService(k *fakeKernel) *Service {
 	k.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
 	k.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 	return s
+}
+
+func assertKernelUserLimits(t *testing.T, k *fakeKernel, uuid string, speedMbps, deviceLimit int) {
+	t.Helper()
+	bucket := k.speedLimitFunc(uuid)
+	if speedMbps == 0 {
+		if bucket != nil {
+			t.Errorf("unexpected speed limit for %s", uuid)
+		}
+	} else {
+		want := rate.Limit(speedMbps * 1_000_000 / 8)
+		if bucket == nil || bucket.Limit() != want {
+			t.Errorf("expected speed limit of %v bytes/s for %s", want, uuid)
+		}
+	}
+	if limit, ok := k.deviceLimitFunc(uuid); limit != deviceLimit || ok != (deviceLimit > 0) {
+		t.Errorf("device limit for %s = %d, %v; want %d, %v", uuid, limit, ok, deviceLimit, deviceLimit > 0)
+	}
 }
 
 func TestApplyUserUpdatePreparesLimiterBeforeKernelUpdate(t *testing.T) {
@@ -193,31 +195,32 @@ func TestApplyUserUpdateRestoresStateWhenKernelAndRestartFail(t *testing.T) {
 	}
 }
 
-func TestApplyUserDeltaAddPreparesLimiterBeforeKernelUpdate(t *testing.T) {
+func TestMailboxDeltaAddPreparesLimitsBeforeKernelUpdate(t *testing.T) {
+	ctx := context.Background()
 	k := &fakeKernel{running: true}
 	s := newTestService(k)
 	s.lastConfig = &model.NodeSpec{Protocol: "trojan"}
-	oldUsers := []model.UserSpec{{ID: 1, UUID: "uuid-old", SpeedLimit: 4}}
-	s.updateUserState(oldUsers)
+	s.machineMailbox = controlplane.NewNodeMailbox()
+	oldUser := model.UserSpec{ID: 1, UUID: "uuid-old", SpeedLimit: 4, DeviceLimit: 2}
+	s.updateUserState([]model.UserSpec{oldUser})
+	s.markMailboxReadyAndDrain(ctx)
 
-	delta := []model.UserSpec{{ID: 2, UUID: "uuid-new", SpeedLimit: 8}}
-	k.onAddUsers = func(users []model.UserSpec) {
-		if len(users) != 1 || users[0].UUID != "uuid-new" {
-			t.Fatalf("unexpected users passed to AddUsers: %#v", users)
+	newUser := model.UserSpec{ID: 2, UUID: "uuid-new", SpeedLimit: 8, DeviceLimit: 3}
+	want := []model.UserSpec{oldUser, newUser}
+	k.onUpdateUsers = func(users []model.UserSpec) {
+		if !reflect.DeepEqual(users, want) {
+			t.Fatal("kernel UpdateUsers must receive the complete merged snapshot")
 		}
-		if got := k.speedLimitFunc("uuid-new"); got == nil {
-			t.Fatal("expected delta user's limiter to be visible before kernel AddUsers")
-		}
+		assertKernelUserLimits(t, k, "uuid-new", 8, 3)
 	}
 
-	s.applyUserDelta(context.Background(), "add", delta)
+	applyMailboxUserDelta(ctx, s, "add", []model.UserSpec{newUser})
 
-	if got := k.addCalls; got != 1 {
-		t.Fatalf("AddUsers call count = %d, want 1", got)
+	if k.updateCalls != 1 || !reflect.DeepEqual(s.snapshotUsers(), want) {
+		t.Fatal("running kernel and service must apply the merged snapshot once")
 	}
-	if s.speedTracker.GetLimiter("uuid-new") == nil {
-		t.Fatal("expected limiter for delta-added user after successful update")
-	}
+	assertKernelUserLimits(t, k, "uuid-old", 4, 2)
+	assertKernelUserLimits(t, k, "uuid-new", 8, 3)
 }
 
 // P2-21: snell unsafe-raw with multiple users cannot attribute connections per
@@ -822,9 +825,12 @@ func TestStoppedKernelEmptyUsersResetsTracker(t *testing.T) {
 			},
 		},
 		{
-			name: "remove last user",
+			name: "mailbox removes last user",
 			run: func(s *Service) {
-				s.applyUserDelta(context.Background(), "remove", []model.UserSpec{{ID: 1, UUID: "u1"}})
+				ctx := context.Background()
+				s.machineMailbox = controlplane.NewNodeMailbox()
+				s.markMailboxReadyAndDrain(ctx)
+				applyMailboxUserDelta(ctx, s, "remove", []model.UserSpec{{ID: 1, UUID: "u1"}})
 			},
 		},
 	}
@@ -833,7 +839,7 @@ func TestStoppedKernelEmptyUsersResetsTracker(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			k := &fakeKernel{running: false}
 			s := newTestService(k)
-			s.lastUsers = []model.UserSpec{{ID: 1, UUID: "u1"}}
+			s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
 			tr := tracker.New()
 			tr.Process(
 				map[int][2]int64{1: {10, 20}},

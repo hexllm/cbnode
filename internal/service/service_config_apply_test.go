@@ -22,7 +22,7 @@ type fakeSource struct {
 	bootstrap controlplane.Bootstrap
 }
 
-func (f *fakeSource) Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- controlplane.Event, statuses chan<- controlplane.StatusChange) (controlplane.Bootstrap, error) {
+func (f *fakeSource) Initial(context.Context, chan<- controlplane.StatusChange) (controlplane.Bootstrap, error) {
 	return f.bootstrap, nil
 }
 func (f *fakeSource) PollConfig(context.Context) (controlplane.ConfigSnapshot, error) {
@@ -685,49 +685,87 @@ func TestTrackTickerConsumesCertRenewed(t *testing.T) {
 	}
 }
 
-// 3.7 (P2-6): a UUID change whose RemoveUsers fails must fall back to a full
-// UpdateUsers(merged) instead of silently keeping the stale identity.
-func TestApplyUserDeltaUUIDChangeRemoveFailureFallsBack(t *testing.T) {
-	k := &fakeKernel{running: true, removeErr: errors.New("remove failed")}
+func TestMailboxDeltaWithoutBaselineRequestsReconcile(t *testing.T) {
+	ctx := context.Background()
+	k := &fakeKernel{}
 	s := newTestService(k)
-	s.cfg = &config.Config{}
-	s.lastConfig = &model.NodeSpec{Protocol: "trojan"}
-	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "old-uuid"}})
+	s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8388}
+	s.machineMailbox = controlplane.NewNodeMailbox()
+	s.source = &pollingSource{}
+	s.userReconcile.next = time.Now().Add(time.Hour)
+	s.markMailboxReadyAndDrain(ctx)
 
-	delta := []model.UserSpec{{ID: 1, UUID: "new-uuid"}}
-	s.applyUserDelta(context.Background(), "add", delta)
+	applyMailboxUserDelta(ctx, s, "add", []model.UserSpec{{ID: 1, UUID: "new-user"}})
 
-	if k.removeCalls != 1 {
-		t.Fatalf("removeCalls=%d, want 1", k.removeCalls)
+	if s.hasUserBaseline() || s.snapshotUsers() != nil || k.startCalls != 0 || k.updateCalls != 0 {
+		t.Fatal("a delta with no baseline must leave the service and kernel without users")
 	}
-	if k.updateCalls != 1 {
-		t.Fatalf("UpdateUsers fallback must run once, updateCalls=%d", k.updateCalls)
-	}
-	if k.addCalls != 0 {
-		t.Fatalf("AddUsers must be skipped after full-update fallback, addCalls=%d", k.addCalls)
-	}
-	if len(s.lastUsers) != 1 || s.lastUsers[0].UUID != "new-uuid" {
-		t.Fatalf("lastUsers must hold the merged set, got %#v", s.lastUsers)
+	if !s.userReconcile.pending() {
+		t.Fatal("a delta with no baseline must queue REST reconciliation")
 	}
 }
 
-// When both RemoveUsers and the UpdateUsers fallback fail, the persisted user
-// state must stay unchanged (no half-applied delta).
-func TestApplyUserDeltaUUIDChangeFallbackFailureKeepsState(t *testing.T) {
-	k := &fakeKernel{running: true, removeErr: errors.New("remove failed"), updateErr: errors.New("update failed")}
-	s := newTestService(k)
-	s.cfg = &config.Config{}
-	s.lastConfig = &model.NodeSpec{Protocol: "trojan"}
-	old := []model.UserSpec{{ID: 1, UUID: "old-uuid"}}
-	s.updateUserState(old)
+func TestMailboxDeltaUUIDChange(t *testing.T) {
+	updateErr := errors.New("update failed")
+	for _, tc := range []struct {
+		name                string
+		updateErr, startErr error
+		wantStarts          int
+	}{
+		{name: "full update"},
+		{name: "restart fallback", updateErr: updateErr, wantStarts: 1},
+		{name: "rollback and reconcile", updateErr: updateErr, startErr: errors.New("restart failed"), wantStarts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			k := &fakeKernel{running: true, updateErr: tc.updateErr, startErr: tc.startErr}
+			s := newTestService(k)
+			s.lastConfig = &model.NodeSpec{Protocol: "trojan"}
+			s.machineMailbox = controlplane.NewNodeMailbox()
+			s.source = &pollingSource{}
+			s.userReconcile.next = time.Now().Add(time.Hour) // Inspect the queued request without starting a fetch.
+			old := model.UserSpec{ID: 1, UUID: "old-uuid", SpeedLimit: 4, DeviceLimit: 2}
+			rotated := model.UserSpec{ID: 1, UUID: "new-uuid", SpeedLimit: 8, DeviceLimit: 3}
+			other := model.UserSpec{ID: 2, UUID: "keep"}
+			base := []model.UserSpec{old, other}
+			s.updateUserState(base)
+			s.markMailboxReadyAndDrain(ctx)
 
-	s.applyUserDelta(context.Background(), "add", []model.UserSpec{{ID: 1, UUID: "new-uuid"}})
+			want := []model.UserSpec{rotated, other}
+			k.onUpdateUsers = func(users []model.UserSpec) {
+				if !slices.Equal(users, want) {
+					t.Fatal("kernel update must replace the old credential and keep the other user")
+				}
+			}
+			applyMailboxUserDelta(ctx, s, "add", []model.UserSpec{rotated})
 
-	if k.addCalls != 0 {
-		t.Fatalf("AddUsers must not run after failed fallback, addCalls=%d", k.addCalls)
-	}
-	if len(s.lastUsers) != 1 || s.lastUsers[0].UUID != "old-uuid" {
-		t.Fatalf("user state must stay unchanged, got %#v", s.lastUsers)
+			if k.updateCalls != 1 || k.startCalls != tc.wantStarts {
+				t.Fatalf("kernel updates=%d starts=%d, want 1/%d", k.updateCalls, k.startCalls, tc.wantStarts)
+			}
+			if tc.wantStarts != 0 && (k.startConfig != s.lastConfig || !slices.Equal(k.startUsers, want)) {
+				t.Fatal("restart fallback must use the current config and merged snapshot")
+			}
+			if tc.startErr != nil {
+				if !slices.Equal(s.snapshotUsers(), base) || s.lastUserHash != computeUserHash(base) {
+					t.Fatal("failed update and restart must restore the previous service snapshot and hash")
+				}
+				assertKernelUserLimits(t, k, old.UUID, old.SpeedLimit, old.DeviceLimit)
+				assertKernelUserLimits(t, k, rotated.UUID, 0, 0)
+				if s.hasUserBaseline() {
+					t.Fatal("failed update must discard the mailbox candidate baseline")
+				}
+				s.drainMachineMailbox(ctx)
+				if !s.userReconcile.pending() {
+					t.Fatal("failed update must queue REST reconciliation")
+				}
+				return
+			}
+			if !k.IsRunning() || !slices.Equal(s.snapshotUsers(), want) || s.lastUserHash != computeUserHash(want) || !s.hasUserBaseline() {
+				t.Fatal("successful apply must leave the kernel running with the rotated user snapshot")
+			}
+			assertKernelUserLimits(t, k, old.UUID, 0, 0)
+			assertKernelUserLimits(t, k, rotated.UUID, rotated.SpeedLimit, rotated.DeviceLimit)
+		})
 	}
 }
 

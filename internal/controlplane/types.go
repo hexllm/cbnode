@@ -88,7 +88,7 @@ type PushClient interface {
 }
 
 type Source interface {
-	Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (Bootstrap, error)
+	Initial(ctx context.Context, statuses chan<- StatusChange) (Bootstrap, error)
 	PollConfig(ctx context.Context) (ConfigSnapshot, error)
 	PollUsers(ctx context.Context, full bool) (UserSnapshot, error)
 	Metrics() APIMetrics

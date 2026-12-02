@@ -45,12 +45,7 @@ func NewMachinePanelControlPlane(
 func (p *MachinePanelControlPlane) SupportsPolling() bool   { return true }
 func (p *MachinePanelControlPlane) SupportsReporting() bool { return true }
 
-func (p *MachinePanelControlPlane) Initial(
-	ctx context.Context,
-	metricsFn func() map[string]interface{},
-	events chan<- Event,
-	statuses chan<- StatusChange,
-) (Bootstrap, error) {
+func (p *MachinePanelControlPlane) Initial(ctx context.Context, statuses chan<- StatusChange) (Bootstrap, error) {
 	// In machine mode the orchestrator handles the shared WS handshake, but each
 	// node service still needs one initial REST snapshot so newly discovered nodes
 	// can start immediately instead of waiting for a subsequent WS full-sync.
