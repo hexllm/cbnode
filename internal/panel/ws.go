@@ -612,8 +612,29 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 
 	case WSEventSyncDevices:
 		nlog.Core().Debug("ws sync devices event received")
+		var raw map[string]interface{}
+		if err := json.Unmarshal(msg.Data, &raw); err != nil {
+			nlog.Core().Warn("ws: cannot decode devices payload", "error", err)
+			return
+		}
+		if usersRaw, ok := raw["users"]; ok {
+			switch users := usersRaw.(type) {
+			case nil, map[string]interface{}:
+				// Missing and null snapshots retain their existing no-update behavior.
+			case []interface{}:
+				if len(users) != 0 {
+					nlog.Core().Warn("ws: cannot decode devices payload", "error", "users must be an object or empty array")
+					return
+				}
+				// Older PHP senders encode an empty associative array as [].
+				raw["users"] = map[string]interface{}{}
+			default:
+				nlog.Core().Warn("ws: cannot decode devices payload", "error", "users must be an object or empty array")
+				return
+			}
+		}
 		var p syncDevicesPayload
-		if err := decodeData(msg.Data, &p); err != nil {
+		if err := decodeWeakRaw(raw, &p); err != nil {
 			nlog.Core().Warn("ws: cannot decode devices payload", "error", err)
 			return
 		}

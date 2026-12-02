@@ -270,6 +270,70 @@ func TestWSClient_SyncUsersEmptyList(t *testing.T) {
 	}
 }
 
+func TestWSClient_SyncDevicesSnapshotPresence(t *testing.T) {
+	var received []WSEvent
+	w := &WSClient{onEvent: func(e WSEvent) { received = append(received, e) }}
+
+	for _, data := range []string{
+		`{"users":{"7":["192.0.2.7","2001:db8::7"]},"node_id":42}`,
+		`{"users":{},"node_id":42}`,
+		`{"users":[],"node_id":42}`,
+		`{"node_id":42}`,
+		`{"users":null,"node_id":42}`,
+		`{"users":["not-a-device-map"],"node_id":42}`,
+		`{"users":"not-a-device-map","node_id":42}`,
+		`{"users":{"7":{"not":"an IP list"}},"node_id":42}`,
+	} {
+		w.handleMessage(wsMessage{Event: WSEventSyncDevices, Data: []byte(data)})
+	}
+
+	if len(received) != 5 {
+		t.Fatalf("expected 5 valid device events, got %d: %+v", len(received), received)
+	}
+
+	for i, event := range received {
+		if event.Type != WSEventSyncDevices {
+			t.Errorf("event[%d].Type = %q, want %q", i, event.Type, WSEventSyncDevices)
+		}
+		if event.NodeID != 42 {
+			t.Errorf("event[%d].NodeID = %d, want logical node ID 42", i, event.NodeID)
+		}
+	}
+
+	wantDevices := []map[int][]string{
+		{7: {"192.0.2.7", "2001:db8::7"}},
+		{},
+		{},
+		nil,
+		nil,
+	}
+	for i, want := range wantDevices {
+		got := received[i].DeviceUsers
+		if want == nil {
+			if got != nil {
+				t.Errorf("event[%d].DeviceUsers = %v, want nil to preserve the current snapshot", i, got)
+			}
+			continue
+		}
+		if got == nil || len(got) != len(want) {
+			t.Errorf("event[%d].DeviceUsers = %v, want %v", i, got, want)
+			continue
+		}
+		for userID, wantIPs := range want {
+			gotIPs, ok := got[userID]
+			if !ok || len(gotIPs) != len(wantIPs) {
+				t.Errorf("event[%d].DeviceUsers[%d] = %v, want %v", i, userID, gotIPs, wantIPs)
+				continue
+			}
+			for j, wantIP := range wantIPs {
+				if gotIPs[j] != wantIP {
+					t.Errorf("event[%d].DeviceUsers[%d][%d] = %q, want %q", i, userID, j, gotIPs[j], wantIP)
+				}
+			}
+		}
+	}
+}
+
 func TestWSClient_UserDeltaEvent(t *testing.T) {
 	deltaPayload := syncUserDeltaPayload{
 		Action:    "add",
