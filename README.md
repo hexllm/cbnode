@@ -17,13 +17,15 @@ always `singbox`.
   UUID) via cbnode's `cb-snell-multi` inbound; modes `default` / `unshaped` /
   `unsafe-raw` (`unsafe-raw` is rejected when more than one user is active)
 - **Sync**: WebSocket push with REST polling for configuration and users while
-  disconnected. The client accepts a WebSocket session only after the first
-  application message is the `auth.success` event; configuration and user sync
-  follow authentication. While connected, an independent one-minute REST poll
-  reconciles users. Accepted node configuration can update the fallback polling
-  interval (`base_config.pull_interval`) and traffic reporting interval
-  (`base_config.push_interval`). The WebSocket setup budget covers both the HTTP
-  upgrade and the first application reply.
+  disconnected. The shared machine WebSocket authenticates with `machine_id` and
+  the machine token; it accepts a session only after the first application
+  message is `auth.success`. Node events and device reports retain their
+  `node_id` in the message payload; machine and node status continue through
+  their existing panel reporting paths. While connected, an independent
+  one-minute REST poll reconciles users. Accepted node configuration can update
+  the fallback polling interval (`base_config.pull_interval`) and traffic
+  reporting interval (`base_config.push_interval`). The WebSocket setup budget
+  covers both the HTTP upgrade and the first application reply.
 - **User controls**: speed limit, device limit, alive-IP tracking, hot update
 - **DNS unlock split** (`action = dns`) and **remote plain-text domain lists** with
   hot reload (see below)

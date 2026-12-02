@@ -16,7 +16,7 @@ import (
 )
 
 // fakeWSServer simulates a minimal Workerman-style WS server for testing.
-// It authenticates via token/node_id query params, sends auth.success, then
+// It authenticates via token/machine_id query params, sends auth.success, then
 // delivers the provided events and handles pongs until the client disconnects.
 func fakeWSServer(t *testing.T, events []wsMessage) *httptest.Server {
 	t.Helper()
@@ -25,7 +25,7 @@ func fakeWSServer(t *testing.T, events []wsMessage) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Validate query params
 		q := r.URL.Query()
-		if q.Get("token") == "" || q.Get("node_id") == "" {
+		if q.Get("token") == "" || q.Get("machine_id") == "" || q.Has("node_id") {
 			http.Error(w, "missing auth params", http.StatusUnauthorized)
 			return
 		}
@@ -88,11 +88,11 @@ func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 	var mu sync.Mutex
 	var received []WSEvent
 
-	ws := NewWSClient("ws://"+host, "test-token", 1, WSClientConfig{}, func(event WSEvent) {
+	ws := NewWSClient("ws://"+host, "test-token", WSClientConfig{MachineID: 7}, func(event WSEvent) {
 		mu.Lock()
 		received = append(received, event)
 		mu.Unlock()
-	}, nil, func() map[string]interface{} { return nil })
+	}, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -189,7 +189,7 @@ func TestWSClient_ReconnectOnDisconnect(t *testing.T) {
 	defer server.Close()
 
 	host := strings.TrimPrefix(server.URL, "http://")
-	ws := NewWSClient("ws://"+host, "reconnect-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, func() map[string]interface{} { return nil })
+	ws := NewWSClient("ws://"+host, "reconnect-token", WSClientConfig{MachineID: 7}, func(WSEvent) {}, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -220,7 +220,7 @@ func TestWSClient_ReconnectOnDisconnect(t *testing.T) {
 }
 
 func TestWSClient_FallbackWhenNoServer(t *testing.T) {
-	ws := NewWSClient("ws://127.0.0.1:19999", "fallback-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, func() map[string]interface{} { return nil })
+	ws := NewWSClient("ws://127.0.0.1:19999", "fallback-token", WSClientConfig{MachineID: 7}, func(WSEvent) {}, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -289,11 +289,11 @@ func TestWSClient_UserDeltaEvent(t *testing.T) {
 	var mu sync.Mutex
 	var received []WSEvent
 
-	ws := NewWSClient("ws://"+host, "delta-token", 1, WSClientConfig{}, func(event WSEvent) {
+	ws := NewWSClient("ws://"+host, "delta-token", WSClientConfig{MachineID: 7}, func(event WSEvent) {
 		mu.Lock()
 		received = append(received, event)
 		mu.Unlock()
-	}, nil, func() map[string]interface{} { return nil })
+	}, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -401,7 +401,7 @@ func TestWSClient_AgentAckEncodingAndSend(t *testing.T) {
 	defer server.Close()
 
 	host := strings.TrimPrefix(server.URL, "http://")
-	ws := NewWSClient("ws://"+host, "ack-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, nil)
+	ws := NewWSClient("ws://"+host, "ack-token", WSClientConfig{MachineID: 7}, func(WSEvent) {}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	go ws.Run(ctx)
@@ -496,7 +496,7 @@ func TestWSClient_AgentAckEncodingAndSend(t *testing.T) {
 // TestWSClient_AgentAckDisconnected ensures a sync ack never blocks or reports
 // success while the client has no live connection.
 func TestWSClient_AgentAckDisconnected(t *testing.T) {
-	ws := NewWSClient("ws://127.0.0.1:19999", "offline-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, nil)
+	ws := NewWSClient("ws://127.0.0.1:19999", "offline-token", WSClientConfig{MachineID: 7}, func(WSEvent) {}, nil)
 	if ws.SendAgentAck(AgentAck{RequestID: "req-x", Action: "reboot", Status: "accepted"}, 100*time.Millisecond) {
 		t.Fatal("SendAgentAck must return false while disconnected")
 	}
@@ -591,9 +591,9 @@ func TestWSClient_ConnectSetupWaitHonorsBudget(t *testing.T) {
 			}
 			defer cancel()
 			published := false
-			ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "test-token", 0,
+			ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "test-token",
 				WSClientConfig{MachineID: 7, HandshakeTimeout: tt.setupTimeout}, nil,
-				func(s WSStatusChange) { published = published || s.Connected }, nil)
+				func(s WSStatusChange) { published = published || s.Connected })
 			done := make(chan error, 1)
 			started := time.Now()
 			go func() { done <- ws.connect(ctx) }()
@@ -643,13 +643,13 @@ func TestWSClient_SessionOutlivesSetupBudget(t *testing.T) {
 
 	connected := make(chan struct{})
 	events := make(chan WSEvent, 1)
-	ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "test-token", 0,
+	ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "test-token",
 		WSClientConfig{MachineID: 7, HandshakeTimeout: budget}, func(e WSEvent) { events <- e },
 		func(s WSStatusChange) {
 			if s.Connected {
 				close(connected)
 			}
-		}, nil)
+		})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -716,7 +716,7 @@ func TestWSClient_CancelExitsWhenPeerIgnoresClose(t *testing.T) {
 	defer server.Close()
 
 	host := strings.TrimPrefix(server.URL, "http://")
-	ws := NewWSClient("ws://"+host, "halfopen-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, nil)
+	ws := NewWSClient("ws://"+host, "halfopen-token", WSClientConfig{MachineID: 7}, func(WSEvent) {}, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -757,7 +757,7 @@ func TestWSRecvLogDataRedactsSyncConfig(t *testing.T) {
 		t.Fatalf("expected redacted size marker, got %q", got)
 	}
 	// Other events keep their full payload for debugging.
-	if other := wsRecvLogData("node.status", []byte(`{"cpu":1}`)); other != `{"cpu":1}` {
+	if other := wsRecvLogData("machine.status", []byte(`{"cpu":1}`)); other != `{"cpu":1}` {
 		t.Fatalf("non-sensitive payload must be logged verbatim, got %q", other)
 	}
 }
@@ -777,33 +777,92 @@ func TestWSRecvLogDataRedactsUserSync(t *testing.T) {
 	}
 }
 
-func TestWSClient_SendDeviceReportReturnsEnqueueStatus(t *testing.T) {
+func TestWSClient_MachineAuthPreservesCustomURLQuery(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("tenant") != "blue" || q.Get("token") != "query-token" || q.Get("machine_id") != "7" || q.Has("node_id") {
+			t.Errorf("unexpected WebSocket query: %v", q)
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if err := conn.WriteJSON(wsMessage{Event: "auth.success"}); err != nil {
+			return
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http")+"?tenant=blue&token=stale&machine_id=2&node_id=legacy", "query-token",
+		WSClientConfig{MachineID: 7}, nil, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ws.Run(ctx)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for !ws.IsConnected() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !ws.IsConnected() {
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for machine WebSocket connection")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("WebSocket Run did not stop after cancellation")
+	}
+}
+
+func TestWSClient_RejectsInvalidMachineID(t *testing.T) {
+	ws := NewWSClient("ws://127.0.0.1:1", "test-token", WSClientConfig{}, nil, nil)
+	if err := ws.connect(t.Context()); err == nil || err.Error() != "machine id must be positive" {
+		t.Fatalf("connect error = %v, want invalid machine ID", err)
+	}
+}
+
+func TestWSClient_SendRawReportsEnqueueStatus(t *testing.T) {
 	w := &WSClient{}
-	if w.SendDeviceReport(map[int][]string{1: {"1.2.3.4"}}) {
+	body := json.RawMessage(`{"node_id":7,"devices":{"1":["1.2.3.4"]}}`)
+	if w.SendRaw(WSEventReportDevices, body) {
 		t.Fatal("disconnected client must report enqueue failure")
 	}
 
 	w.connected.Store(true)
 	w.writeCh = make(chan wsMessage, 1)
-	if !w.SendDeviceReport(map[int][]string{1: {"1.2.3.4"}}) {
+	if !w.SendRaw(WSEventReportDevices, body) {
 		t.Fatal("expected successful enqueue")
 	}
-	if w.SendDeviceReport(map[int][]string{1: {"1.2.3.4"}}) {
-		t.Fatal("full write channel must report enqueue failure")
+	msg := <-w.writeCh
+	if msg.Event != WSEventReportDevices {
+		t.Fatalf("queued event = %q, want %q", msg.Event, WSEventReportDevices)
 	}
-	if !w.SendRaw("test.event", json.RawMessage(`{}`)) {
-		// Drain the device frame first; the channel should then have room.
-		<-w.writeCh
-		if !w.SendRaw("test.event", json.RawMessage(`{}`)) {
-			t.Fatal("expected SendRaw enqueue success after draining")
-		}
+	if string(msg.Data) != string(body) {
+		t.Fatalf("queued body = %s, want %s", msg.Data, body)
+	}
+	if !w.SendRaw(WSEventReportDevices, body) {
+		t.Fatal("expected successful enqueue before queue-full check")
+	}
+	if w.SendRaw(WSEventReportDevices, body) {
+		t.Fatal("full write channel must report enqueue failure")
 	}
 }
 
 // A momentarily full write channel must not drop a synchronous message (e.g.
 // the terminal agent.ack): sendSync waits up to its timeout for capacity.
 func TestSendSyncWaitsForChannelCapacity(t *testing.T) {
-	ws := NewWSClient("ws://example.invalid", "tok", 1, WSClientConfig{}, func(WSEvent) {}, nil, nil)
+	ws := NewWSClient("ws://example.invalid", "tok", WSClientConfig{MachineID: 7}, func(WSEvent) {}, nil)
 	ws.connected.Store(true)
 	ch := make(chan wsMessage)
 	ws.writeMu.Lock()
@@ -825,7 +884,7 @@ func TestSendSyncWaitsForChannelCapacity(t *testing.T) {
 
 // Without a consumer the enqueue must still give up after the timeout.
 func TestSendSyncTimesOutWhenChannelStuck(t *testing.T) {
-	ws := NewWSClient("ws://example.invalid", "tok", 1, WSClientConfig{}, func(WSEvent) {}, nil, nil)
+	ws := NewWSClient("ws://example.invalid", "tok", WSClientConfig{MachineID: 7}, func(WSEvent) {}, nil)
 	ws.connected.Store(true)
 	ws.writeMu.Lock()
 	ws.writeCh = make(chan wsMessage)

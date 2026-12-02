@@ -41,7 +41,6 @@ type Config struct {
 const (
 	DefaultTrackIntervalSeconds        = 10
 	DefaultDeviceReportIntervalSeconds = 30
-	DefaultWSStatusIntervalSeconds     = 10
 	DefaultWSHandshakeTimeoutSeconds   = 15
 	DefaultWSBackoffInitialSeconds     = 1
 	DefaultWSBackoffMaxSeconds         = 60
@@ -87,7 +86,6 @@ type NodeConfig struct {
 
 // WSConfig holds WebSocket client tuning options.
 type WSConfig struct {
-	StatusInterval   int `yaml:"-"`
 	HandshakeTimeout int `yaml:"-"`
 	BackoffInitial   int `yaml:"-"`
 	BackoffMax       int `yaml:"-"`
@@ -281,9 +279,6 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 	if c.Node.DeviceReportInterval == 0 {
 		c.Node.DeviceReportInterval = DefaultDeviceReportIntervalSeconds
 	}
-	if c.WS.StatusInterval == 0 {
-		c.WS.StatusInterval = DefaultWSStatusIntervalSeconds
-	}
 	if c.WS.HandshakeTimeout == 0 {
 		c.WS.HandshakeTimeout = DefaultWSHandshakeTimeoutSeconds
 	}
@@ -322,9 +317,6 @@ func (c *Config) validate() error {
 	}
 	if c.Node.DeviceReportInterval < 0 {
 		return fmt.Errorf("node.device_report_interval must not be negative")
-	}
-	if c.WS.StatusInterval < 0 {
-		return fmt.Errorf("ws.status_interval must not be negative")
 	}
 	if c.WS.HandshakeTimeout < 0 {
 		return fmt.Errorf("ws.handshake_timeout must not be negative")

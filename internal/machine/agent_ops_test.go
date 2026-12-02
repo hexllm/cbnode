@@ -82,6 +82,9 @@ func newConnectedWS(t *testing.T, rec *ackRecorder) *panel.WSClient {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("machine_id") != "7" || r.URL.Query().Has("node_id") {
+			t.Errorf("expected machine WebSocket auth query, got %v", r.URL.Query())
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -113,9 +116,9 @@ func newConnectedWS(t *testing.T, rec *ackRecorder) *panel.WSClient {
 
 	ws := panel.NewWSClient(
 		"ws://"+strings.TrimPrefix(server.URL, "http://"),
-		"test-token", 0,
+		"test-token",
 		panel.WSClientConfig{MachineID: 7},
-		func(panel.WSEvent) {}, nil, nil,
+		func(panel.WSEvent) {}, nil,
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

@@ -142,7 +142,6 @@ func wsRecvLogData(event string, data json.RawMessage) string {
 
 // WSClientConfig holds WebSocket client tuning options.
 type WSClientConfig struct {
-	StatusInterval   time.Duration
 	HandshakeTimeout time.Duration
 	BackoffInitial   time.Duration
 	BackoffMax       time.Duration
@@ -150,15 +149,13 @@ type WSClientConfig struct {
 }
 
 // WSClient connects to the panel's Workerman WS server using native WebSocket.
-// Query parameters identify the machine or node, and the first application
-// message must confirm authentication before the session is published.
+// The first application message must confirm machine authentication before the
+// session is published.
 type WSClient struct {
 	wsURL    string // base WS URL, e.g. ws://panel.example.com:8076
 	token    string
-	nodeID   int
 	onEvent  func(WSEvent)
 	onStatus func(WSStatusChange)
-	onPing   func() map[string]interface{}
 
 	cfg WSClientConfig
 
@@ -171,15 +168,11 @@ type WSClient struct {
 	writeCh chan wsMessage
 }
 
-// NewWSClient creates a new WebSocket client.
+// NewWSClient creates a new machine WebSocket client.
 // wsURL is the base WebSocket URL (e.g. "ws://panel.example.com:8076").
-// token and nodeID identify the node via query parameters; authentication is
-// confirmed by the panel's first application message.
-func NewWSClient(wsURL string, token string, nodeID int, cfg WSClientConfig, onEvent func(WSEvent), onStatus func(WSStatusChange), onPing func() map[string]interface{}) *WSClient {
-	// Apply defaults
-	if cfg.StatusInterval == 0 {
-		cfg.StatusInterval = 10 * time.Second
-	}
+// The machine ID and token identify the client; authentication is confirmed by
+// the panel's first application message.
+func NewWSClient(wsURL string, token string, cfg WSClientConfig, onEvent func(WSEvent), onStatus func(WSStatusChange)) *WSClient {
 	if cfg.HandshakeTimeout == 0 {
 		cfg.HandshakeTimeout = 15 * time.Second
 	}
@@ -192,11 +185,9 @@ func NewWSClient(wsURL string, token string, nodeID int, cfg WSClientConfig, onE
 	return &WSClient{
 		wsURL:    wsURL,
 		token:    token,
-		nodeID:   nodeID,
 		cfg:      cfg,
 		onEvent:  onEvent,
 		onStatus: onStatus,
-		onPing:   onPing,
 	}
 }
 
@@ -295,13 +286,13 @@ func (w *WSClient) connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("parse ws url: %w", err)
 	}
-	q := u.Query()
-	q.Set("token", w.token)
-	if w.cfg.MachineID > 0 {
-		q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
-	} else {
-		q.Set("node_id", strconv.Itoa(w.nodeID))
+	if w.cfg.MachineID <= 0 {
+		return errors.New("machine id must be positive")
 	}
+	q := u.Query()
+	q.Del("node_id")
+	q.Set("token", w.token)
+	q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
 	u.RawQuery = q.Encode()
 
 	// Never log the plaintext auth token: mask it in the debug URL.
@@ -443,11 +434,6 @@ func (w *WSClient) connect(ctx context.Context) error {
 
 	w.notifyStatus(true)
 
-	// Ping interval: send pong responses to server pings.
-	// We also use this timer to trigger periodic status pushes.
-	reportTicker := time.NewTicker(w.cfg.StatusInterval)
-	defer reportTicker.Stop()
-
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
 	go func() {
@@ -495,22 +481,6 @@ func (w *WSClient) connect(ctx context.Context) error {
 
 		case err := <-errCh:
 			return fmt.Errorf("read: %w", err)
-
-		case <-reportTicker.C:
-			// Send periodic node.status via WebSocket
-			if w.onPing != nil {
-				msg := wsMessage{Event: "node.status"}
-				if stats := w.onPing(); stats != nil {
-					data, _ := json.Marshal(stats)
-					msg.Data = data
-					msg.Timestamp = time.Now().Unix()
-				}
-				select {
-				case writeCh <- msg:
-				default:
-					nlog.Core().Warn("ws write channel full, skipping status push (network slow?)")
-				}
-			}
 
 		case msg := <-writeCh:
 			// Perform the actual network write asynchronously in this loop.
@@ -679,39 +649,6 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	}
 
 	w.onEvent(event)
-}
-
-// SendDeviceReport sends local device snapshot to panel via WS. It reports
-// whether the frame was successfully queued, so callers can roll back their
-// dedup state and retry after reconnect.
-func (w *WSClient) SendDeviceReport(devices map[int][]string) bool {
-	if !w.connected.Load() {
-		return false
-	}
-
-	d, err := json.Marshal(devices)
-	if err != nil {
-		return false
-	}
-	msg := wsMessage{
-		Event:     WSEventReportDevices,
-		Data:      d,
-		Timestamp: time.Now().Unix(),
-	}
-
-	w.writeMu.RLock()
-	ch := w.writeCh
-	w.writeMu.RUnlock()
-	if ch == nil {
-		return false
-	}
-	select {
-	case ch <- msg:
-		return true
-	default:
-		nlog.Core().Warn("ws write channel full, skipping device report")
-		return false
-	}
 }
 
 // SendRaw sends a raw message to the panel via WebSocket. It reports whether

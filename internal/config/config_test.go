@@ -90,9 +90,6 @@ machine:
 	if cfg.Node.TrackInterval != DefaultTrackIntervalSeconds {
 		t.Errorf("track interval: got %d", cfg.Node.TrackInterval)
 	}
-	if cfg.WS.StatusInterval != DefaultWSStatusIntervalSeconds {
-		t.Errorf("ws status interval: got %d", cfg.WS.StatusInterval)
-	}
 }
 
 func TestLoad_MissingURL(t *testing.T) {
@@ -304,7 +301,6 @@ func TestValidate_NegativeInternalIntervals(t *testing.T) {
 	}{
 		{"track", func(c *Config) { c.Node.TrackInterval = -1 }, "node.track_interval must not be negative"},
 		{"device", func(c *Config) { c.Node.DeviceReportInterval = -1 }, "node.device_report_interval must not be negative"},
-		{"ws-status", func(c *Config) { c.WS.StatusInterval = -1 }, "ws.status_interval must not be negative"},
 		{"ws-handshake", func(c *Config) { c.WS.HandshakeTimeout = -1 }, "ws.handshake_timeout must not be negative"},
 		{"ws-backoff", func(c *Config) { c.WS.BackoffInitial = -1 }, "ws.backoff_initial must not be negative"},
 		{"ws-backoff-max", func(c *Config) { c.WS.BackoffMax = -1 }, "ws.backoff_max must not be negative"},

@@ -47,13 +47,13 @@ func TestWSClient_SetupRejectsCanceledOwnerBeforePropagation(t *testing.T) {
 	defer cancel()
 	owner := wsDelayedOwner{Context: parent, deliver: deliver}
 	var connected atomic.Bool
-	ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "fixture", 0,
+	ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "fixture",
 		WSClientConfig{MachineID: 1, HandshakeTimeout: 10 * time.Second}, nil,
 		func(s WSStatusChange) {
 			if s.Connected {
 				connected.Store(true)
 			}
-		}, nil)
+		})
 	done := make(chan error, 1)
 	go func() { done <- ws.connect(owner) }()
 	peer := awaitWS(t, peers, "ordinary WebSocket upgrade")

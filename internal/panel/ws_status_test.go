@@ -10,12 +10,13 @@ import (
 func TestWSClient_RunSkipsStatusForUnacceptedSetup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		statuses := make(chan WSStatusChange, 4)
-		ws := NewWSClient("://invalid", "test-token", 1, WSClientConfig{
+		ws := NewWSClient("://invalid", "test-token", WSClientConfig{
+			MachineID:      7,
 			BackoffInitial: time.Second,
 			BackoffMax:     time.Second,
 		}, nil, func(status WSStatusChange) {
 			statuses <- status
-		}, nil)
+		})
 		ctx, cancel := context.WithCancel(t.Context())
 		runDone := make(chan struct{})
 		go func() {

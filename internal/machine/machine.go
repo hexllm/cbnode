@@ -415,7 +415,6 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 	}
 
 	wsCfg := panel.WSClientConfig{
-		StatusInterval:   time.Duration(o.cfg.WS.StatusInterval) * time.Second,
 		HandshakeTimeout: time.Duration(o.cfg.WS.HandshakeTimeout) * time.Second,
 		BackoffInitial:   time.Duration(o.cfg.WS.BackoffInitial) * time.Second,
 		BackoffMax:       time.Duration(o.cfg.WS.BackoffMax) * time.Second,
@@ -425,11 +424,9 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 	ws := panel.NewWSClient(
 		hs.WebSocket.WSURL,
 		o.machineToken(),
-		0, // no single node_id
 		wsCfg,
 		o.onWSEvent,
 		o.onWSStatus,
-		nil, // per-node status is sent via machineNodePush
 	)
 	// Prepare the callbacks before publishing the session: the first frame
 	// may dispatch an agent op. The exit trigger drains the nodes and WS
