@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -149,8 +150,8 @@ type WSClientConfig struct {
 }
 
 // WSClient connects to the panel's Workerman WS server using native WebSocket.
-// Authentication is done via query parameters (token + node_id) during the
-// WebSocket handshake — no separate auth step needed.
+// Query parameters identify the machine or node, and the first application
+// message must confirm authentication before the session is published.
 type WSClient struct {
 	wsURL    string // base WS URL, e.g. ws://panel.example.com:8076
 	token    string
@@ -172,7 +173,8 @@ type WSClient struct {
 
 // NewWSClient creates a new WebSocket client.
 // wsURL is the base WebSocket URL (e.g. "ws://panel.example.com:8076").
-// token and nodeID are used for authentication via query parameters.
+// token and nodeID identify the node via query parameters; authentication is
+// confirmed by the panel's first application message.
 func NewWSClient(wsURL string, token string, nodeID int, cfg WSClientConfig, onEvent func(WSEvent), onStatus func(WSStatusChange), onPing func() map[string]interface{}) *WSClient {
 	// Apply defaults
 	if cfg.StatusInterval == 0 {
@@ -206,16 +208,29 @@ func (w *WSClient) notifyStatus(connected bool) {
 	}
 }
 
+func validateWSAuthReply(messageType int, payload []byte) error {
+	if messageType != websocket.TextMessage {
+		return errors.New("invalid auth response message type")
+	}
+	var reply wsMessage
+	if err := json.Unmarshal(payload, &reply); err != nil {
+		return errors.New("invalid auth response JSON")
+	}
+	if reply.Event == "error" {
+		return errors.New("panel rejected authentication")
+	}
+	if reply.Event != "auth.success" {
+		return errors.New("auth.success event missing")
+	}
+	return nil
+}
+
 // Run connects and reconnects until ctx is cancelled.
 func (w *WSClient) Run(ctx context.Context) {
 	backoff := w.cfg.BackoffInitial
 	for {
 		start := time.Now()
 		err := w.connect(ctx)
-
-		// connect() clears the connected flag on every exit path; always
-		// notify the service that this connection attempt is over.
-		w.notifyStatus(false)
 
 		if err != nil {
 			nlog.Core().Warn("ws disconnected", "error", err)
@@ -333,7 +348,12 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	accepted := false
 	if conn != nil {
-		defer func() { setupConn.closeOnExit(accepted, conn.Close) }()
+		defer func() {
+			setupConn.closeOnExit(accepted, conn.Close)
+			if accepted {
+				w.notifyStatus(false)
+			}
+		}()
 	}
 	if err != nil {
 		err = redactURLError(err)
@@ -350,7 +370,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 		return fmt.Errorf("set auth read deadline: %w", setupErr(err))
 	}
 
-	// Control frames are consumed inside ReadJSON. Reply to pings throughout,
+	// Gorilla consumes control frames during reads. Reply to pings throughout,
 	// refreshing the read watchdog only after the session starts.
 	refreshWatchdog := func() error {
 		if !setupConn.setupDeadline.IsZero() {
@@ -367,22 +387,18 @@ func (w *WSClient) connect(ctx context.Context) error {
 	})
 	conn.SetPongHandler(func(string) error { return refreshWatchdog() })
 
-	// Read first message — expect auth.success or error
-	var firstMsg wsMessage
-	if err := setupErr(conn.ReadJSON(&firstMsg)); err != nil {
-		return fmt.Errorf("read auth response: %w", err)
-	}
-	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "data", wsRecvLogData(firstMsg.Event, firstMsg.Data))
-
-	if firstMsg.Event == "error" {
-		var errData struct {
-			Message string `json:"message"`
+	// Read the complete first application message under the original setup deadline.
+	messageType, payload, readErr := conn.ReadMessage()
+	if readErr != nil {
+		if err := setupErr(readErr); errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("read auth response: %w", err)
 		}
-		if err := json.Unmarshal(firstMsg.Data, &errData); err != nil {
-			return fmt.Errorf("auth failed (unable to parse error: %v)", err)
-		}
-		return fmt.Errorf("auth failed: %s", errData.Message)
+		return errors.New("read auth response failed")
 	}
+	if err := validateWSAuthReply(messageType, payload); err != nil {
+		return err
+	}
+	nlog.Core().Debug("ws recv", "event", "auth.success", "data", "<redacted>")
 
 	// The write cap is removed before the session starts any concurrent I/O.
 	setupConn.setupDeadline = time.Time{}
@@ -426,11 +442,6 @@ func (w *WSClient) connect(ctx context.Context) error {
 	cancelSetup()
 
 	w.notifyStatus(true)
-	if firstMsg.Event != "auth.success" {
-		// It might be a data event already (server pushed sync before auth.success)
-		// Process it and continue
-		w.handleMessage(firstMsg)
-	}
 
 	// Ping interval: send pong responses to server pings.
 	// We also use this timer to trigger periodic status pushes.
