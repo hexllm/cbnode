@@ -16,6 +16,7 @@ func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, err
 		if err != nil {
 			return Event{}, fmt.Errorf("translate node config: %w", err)
 		}
+		translated.Intervals = syncIntervalsFromPanel(event.Config.BaseConfig)
 	}
 	if event.Users != nil {
 		translated.Users = model.UserSpecsFromPanel(event.Users)
@@ -24,4 +25,8 @@ func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, err
 		translated.DeltaUsers = model.UserSpecsFromPanel(event.DeltaUsers)
 	}
 	return translated, nil
+}
+
+func syncIntervalsFromPanel(base panel.BaseConfig) SyncIntervals {
+	return SyncIntervals{PushInterval: base.PushInterval, PullInterval: base.PullInterval}
 }

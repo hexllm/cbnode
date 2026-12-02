@@ -53,11 +53,12 @@ type Service struct {
 	// nodeLog is the logger with node context for this service instance.
 	nodeLog *nlog.NodeLog
 
-	pushInterval int // seconds
-	pullInterval int // seconds
+	// Accepted sync intervals in seconds, owned by the service loop.
+	pushInterval int
+	pullInterval int
 
 	lastUserHash   string     // hash of user list for change detection
-	lastConfigHash string     // hash of full config for change detection
+	lastConfigHash string     // hash of runtime config for change detection
 	pushBackoff    apiBackoff // backoff for panel push failures
 	pushActive     atomic.Bool
 
@@ -91,6 +92,7 @@ type Service struct {
 // pullResult carries one REST resource candidate back to the service loop.
 type pullResult struct {
 	config         *model.NodeSpec
+	intervals      controlplane.SyncIntervals
 	users          []model.UserSpec
 	configHash     string
 	userHash       string
@@ -213,6 +215,16 @@ func (s *Service) Run(ctx context.Context) error {
 	s.startWSClient(ctx)
 
 	for {
+		// Preserve the next tick unless the effective cadence changed.
+		if interval := tickerInterval(s.pushInterval, 5); interval != pushInterval {
+			reportTicker.Reset(interval)
+			pushInterval = interval
+		}
+		if interval := tickerInterval(s.pullInterval, 1); interval != pullInterval {
+			pullTicker.Reset(interval)
+			pullInterval = interval
+		}
+
 		now := time.Now()
 		s.startDueReconcile(ctx, now)
 		var retryCh <-chan time.Time
@@ -447,7 +459,7 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	}
 	state := s.machineMailbox.DrainIfReady()
 	if state.HasConfig {
-		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, Config: state.Config})
+		s.applyWSConfig(ctx, state.Config, state.Intervals, state.Version.Config)
 	}
 	if state.HasUsers && !s.applyWSUsers(ctx, state.Users) {
 		// Discard the rejected baseline (including deltas merged into it)
@@ -489,22 +501,52 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 	s.requestFullPoll(ctx)
 }
 
+// acceptSyncIntervals commits the positive fields of an accepted snapshot.
+func (s *Service) acceptSyncIntervals(intervals controlplane.SyncIntervals) (changed bool) {
+	if intervals.PushInterval > 0 && intervals.PushInterval != s.pushInterval {
+		s.pushInterval = intervals.PushInterval
+		changed = true
+	}
+	if intervals.PullInterval > 0 && intervals.PullInterval != s.pullInterval {
+		s.pullInterval = intervals.PullInterval
+		changed = true
+	}
+	return changed
+}
+
+func (s *Service) applyWSConfig(ctx context.Context, cfg *model.NodeSpec, intervals controlplane.SyncIntervals, mailboxVersion uint64) {
+	if cfg == nil {
+		return
+	}
+	s.configVersion++
+	hash := computeConfigHash(cfg)
+	runtimeChanged := hash != s.lastConfigHash
+	if runtimeChanged {
+		s.invalidateConfigETag()
+	}
+	s.configBlocked = !s.applyConfigSnapshot(ctx, cfg, hash)
+	if s.configBlocked {
+		if s.source != nil && s.source.SupportsPolling() && !s.configReconcile.pending() {
+			s.configReconcile.request()
+		}
+		return
+	}
+	// A drained event retains its mailbox version. Check it after the kernel
+	// work, since a newer config can arrive during the apply.
+	if mailboxVersion != 0 && s.machineMailbox.Version().Config != mailboxVersion {
+		return
+	}
+	if s.acceptSyncIntervals(intervals) && !runtimeChanged {
+		// A REST validator covers the sync intervals as well as the runtime config.
+		s.invalidateConfigETag()
+	}
+}
+
 // handleWSEvent processes data events received via WebSocket
 func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	switch event.Type {
 	case controlplane.EventSyncConfig:
-		if event.Config == nil {
-			return
-		}
-		s.configVersion++
-		hash := computeConfigHash(event.Config)
-		if hash != s.lastConfigHash {
-			s.invalidateConfigETag()
-		}
-		s.configBlocked = !s.applyConfigSnapshot(ctx, event.Config, hash)
-		if s.configBlocked && s.source != nil && s.source.SupportsPolling() && !s.configReconcile.pending() {
-			s.configReconcile.request()
-		}
+		s.applyWSConfig(ctx, event.Config, event.Intervals, 0)
 
 	case controlplane.EventSyncUsers:
 		if !s.applyWSUsers(ctx, event.Users) {
@@ -1206,22 +1248,24 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	return m
 }
 
-// computeConfigHash returns a deterministic hash of the node config.
-// It uses JSON marshaling to ensure all fields are captured, ensuring that
-// any configuration change correctly triggers a kernel reload.
-//
-// The hash must be identical for REST and WS representations of the same
-// config. Empty slices are normalized to nil and control-plane-only polling
-// intervals are excluded (NodeSpec carries no BaseConfig today, so they are
-// already outside the hash; keeping the copy below makes the invariant
-// explicit for any future field addition).
+// computeConfigHash fingerprints runtime settings, defaulting to inclusion of
+// new fields. REST and WS use the same representation; their sync intervals
+// are carried separately and never require a kernel reload.
 func computeConfigHash(cfg *model.NodeSpec) string {
 	if cfg == nil {
 		return ""
 	}
 	hashCfg := *cfg
-	if len(hashCfg.Routes) == 0 {
-		hashCfg.Routes = nil
+	hashCfg.KernelType = ""                     // single-kernel sing-box, including validation
+	hashCfg.AutoTLS, hashCfg.Domain = false, "" // legacy top-level fields, not CertConfig
+	hashCfg.Plugin = ""                         // sing-box only warns about unsupported SS inbound plugins
+	if hashCfg.CertConfig != nil && cert.IsEmptyOverride(*hashCfg.CertConfig) {
+		hashCfg.CertConfig = nil
+	}
+	// A panel route ID is metadata. Match, action and rule order still matter.
+	hashCfg.Routes = append([]model.RouteRule(nil), cfg.Routes...)
+	for i := range hashCfg.Routes {
+		hashCfg.Routes[i].ID = 0
 	}
 	if len(hashCfg.CustomOutbounds) == 0 {
 		hashCfg.CustomOutbounds = nil
@@ -1233,8 +1277,6 @@ func computeConfigHash(cfg *model.NodeSpec) string {
 		hashCfg.CustomRouteRules = nil
 	}
 	h := sha256.New()
-	// We marshal the entire config to be safe. Node config updates are low-frequency,
-	// so the robustness of capturing all fields outweighs the micro-performance of manual hashing.
 	data, _ := json.Marshal(&hashCfg)
 	h.Write(data)
 	return fmt.Sprintf("%x", h.Sum(nil))

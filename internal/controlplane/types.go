@@ -15,9 +15,17 @@ const (
 	EventSyncDevices   EventType = "sync.devices"
 )
 
+// SyncIntervals carries base_config scheduling hints for a logical node.
+// A non-positive field does not override the last accepted interval.
+type SyncIntervals struct {
+	PushInterval int
+	PullInterval int
+}
+
 type Event struct {
 	Type        EventType
 	Config      *model.NodeSpec
+	Intervals   SyncIntervals
 	Users       []model.UserSpec
 	DeltaAction string
 	DeltaUsers  []model.UserSpec
@@ -51,8 +59,9 @@ type Bootstrap struct {
 // A successful REST fetch yields a candidate, not applied state. Accept is
 // called only after the service installs the corresponding representation.
 type ConfigSnapshot struct {
-	Spec   *model.NodeSpec
-	Accept func()
+	Spec      *model.NodeSpec
+	Intervals SyncIntervals
+	Accept    func()
 }
 
 type UserSnapshot struct {

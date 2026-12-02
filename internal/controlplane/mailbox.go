@@ -10,6 +10,7 @@ import (
 type MailboxState struct {
 	Version        MailboxVersion
 	Config         *model.NodeSpec
+	Intervals      SyncIntervals
 	Users          []model.UserSpec
 	DeviceUsers    map[int][]string
 	HasConfig      bool
@@ -33,6 +34,7 @@ type NodeMailbox struct {
 	version        MailboxVersion
 	lastFullUsers  uint64
 	config         *model.NodeSpec
+	intervals      SyncIntervals
 	users          []model.UserSpec // nil denotes an unknown baseline
 	deviceUsers    map[int][]string
 	dirtyConfig    bool
@@ -64,6 +66,18 @@ func (m *NodeMailbox) RESTConfigCurrent(version uint64) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.version.Config == version && !m.dirtyConfig
+}
+
+// discardConfigThrough drops a queued config covered by an accepted REST
+// snapshot. The version still counts those WS arrivals for future ordering.
+func (m *NodeMailbox) discardConfigThrough(version uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.dirtyConfig && m.version.Config <= version {
+		m.config = nil
+		m.intervals = SyncIntervals{}
+		m.dirtyConfig = false
+	}
 }
 
 // HasUserBaseline reports whether deltas have a snapshot to merge into.
@@ -154,6 +168,9 @@ func (m *NodeMailbox) Apply(event Event) {
 		if event.Config != nil {
 			m.version.Config++
 			m.config = cloneNodeSpec(event.Config)
+			// Replace, don't merge: intervals in a coalesced-away config
+			// were never accepted. Missing fields keep the running values.
+			m.intervals = event.Intervals
 			m.dirtyConfig = true
 			changed = true
 		}
@@ -208,6 +225,7 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 	state := MailboxState{Version: m.version, NeedsReconcile: m.needsReconcile}
 	if m.dirtyConfig && m.config != nil {
 		state.Config = cloneNodeSpec(m.config)
+		state.Intervals = m.intervals
 		state.HasConfig = true
 		m.dirtyConfig = false
 	}

@@ -193,16 +193,14 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 		getWS:  o.getWS,
 	}
 
-	// The registerFn is called by MachinePanelControlPlane.Initial() to expose
-	// the node mailbox + status channel to the Service.
+	// Initial registers the status channel after preparing the REST snapshot.
 	nodeID := mn.ID
-	registerFn := func(st chan<- controlplane.StatusChange) *controlplane.NodeMailbox {
+	registerStatus := func(st chan<- controlplane.StatusChange) {
 		h.status = st
 		o.registerNode(nodeID, st)
-		return mb
 	}
 
-	cp := controlplane.NewMachinePanelControlPlane(perNodeClient, nodeCfg.Kernel, push, registerFn)
+	cp := controlplane.NewMachinePanelControlPlane(perNodeClient, nodeCfg.Kernel, push, mb, registerStatus)
 	svc := service.NewWithControlPlane(nodeCfg, cp)
 
 	nlog.Core().Info(fmt.Sprintf("machine: starting node %d (%s/%s)",

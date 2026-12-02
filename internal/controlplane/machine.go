@@ -15,28 +15,30 @@ import (
 // with machine-level auth; WS events are delivered via an externally-managed
 // PushClient supplied by the machine WS mux.
 type MachinePanelControlPlane struct {
-	client *panel.Client
-	kcfg   config.KernelConfig
-	push   PushClient // virtual push client from WS mux (may be nil)
+	client  *panel.Client
+	kcfg    config.KernelConfig
+	push    PushClient
+	mailbox *NodeMailbox // shared with the machine WS mux (may be nil)
 
-	registerFn func(statuses chan<- StatusChange) *NodeMailbox
+	registerStatus func(statuses chan<- StatusChange)
 }
 
 // NewMachinePanelControlPlane creates a per-node control plane for machine mode.
-// push may be nil if WS is unavailable.
-// registerFn is called during Initial() to wire machine mailbox access and status
-// updates into the service loop. It may be nil when WS is not used.
+// push and mailbox may be nil if WS is unavailable. If set, registerStatus is
+// called after Initial prepares the REST snapshot to wire status updates.
 func NewMachinePanelControlPlane(
 	client *panel.Client,
 	kcfg config.KernelConfig,
 	push PushClient,
-	registerFn func(statuses chan<- StatusChange) *NodeMailbox,
+	mailbox *NodeMailbox,
+	registerStatus func(statuses chan<- StatusChange),
 ) *MachinePanelControlPlane {
 	return &MachinePanelControlPlane{
-		client:     client,
-		kcfg:       kcfg,
-		push:       push,
-		registerFn: registerFn,
+		client:         client,
+		kcfg:           kcfg,
+		push:           push,
+		mailbox:        mailbox,
+		registerStatus: registerStatus,
 	}
 }
 
@@ -66,6 +68,11 @@ func (p *MachinePanelControlPlane) Initial(
 		bootstrap.PullInterval = hs.Settings.PullInterval
 	}
 
+	mailbox := p.mailbox
+	var configVersion uint64
+	if mailbox != nil {
+		configVersion = mailbox.Version().Config
+	}
 	configSnapshot, acceptConfig, err := p.client.FetchConfig(ctx, true)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config: %w", err)
@@ -85,15 +92,23 @@ func (p *MachinePanelControlPlane) Initial(
 	bootstrap.ConfigPullInterval = configSnapshot.BaseConfig.PullInterval
 	bootstrap.Users = model.UserSpecsFromPanel(users)
 	bootstrap.AcceptConfig = acceptConfig
+	if mailbox != nil {
+		// The service accepts the REST snapshot before draining the mailbox.
+		// It covers configs queued before the request started.
+		bootstrap.AcceptConfig = func() {
+			if acceptConfig != nil {
+				acceptConfig()
+			}
+			mailbox.discardConfigThrough(configVersion)
+		}
+	}
 	bootstrap.AcceptUsers = acceptUsers
+	bootstrap.Mailbox = mailbox
 
-	// Register mailbox access after the initial snapshot is prepared, so the
-	// Service can start the kernel immediately and only then drain coalesced WS
-	// state from the machine mailbox. Registration must not depend on the WS
-	// client being connected yet: the machine orchestrator may establish the
-	// shared connection after this node started.
-	if p.registerFn != nil {
-		bootstrap.Mailbox = p.registerFn(statuses)
+	// Register status updates after preparing the snapshot, even if the
+	// orchestrator has yet to establish the shared WS connection.
+	if p.registerStatus != nil {
+		p.registerStatus(statuses)
 	}
 	if p.push != nil {
 		bootstrap.Push = p.push
@@ -111,7 +126,7 @@ func (p *MachinePanelControlPlane) PollConfig(ctx context.Context) (ConfigSnapsh
 	if err != nil {
 		return ConfigSnapshot{}, fmt.Errorf("machine poll normalize: %w", err)
 	}
-	return ConfigSnapshot{Spec: spec, Accept: accept}, nil
+	return ConfigSnapshot{Spec: spec, Intervals: syncIntervalsFromPanel(cfg.BaseConfig), Accept: accept}, nil
 }
 
 func (p *MachinePanelControlPlane) PollUsers(ctx context.Context, full bool) (UserSnapshot, error) {

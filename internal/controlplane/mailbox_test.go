@@ -30,6 +30,50 @@ func TestNodeMailboxLatestStateAndNotifyCollapse(t *testing.T) {
 	}
 }
 
+func TestNodeMailboxDiscardConfigThrough(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		newer     bool
+		reconcile bool
+	}{
+		{name: "covered config with queued users"},
+		{name: "covered config with reconcile pending", reconcile: true},
+		{name: "newer config", newer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mb := NewNodeMailbox()
+			cfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8388}
+			mb.Apply(Event{Type: EventSyncConfig, Config: cfg, Intervals: SyncIntervals{PushInterval: 10}})
+			beforeFetch := mb.Version().Config
+			newIntervals := SyncIntervals{PullInterval: 37}
+			if tc.newer {
+				mb.Apply(Event{Type: EventSyncConfig, Config: cfg, Intervals: newIntervals})
+			}
+			users := []model.UserSpec{{ID: 1}}
+			if tc.reconcile {
+				mb.Apply(Event{Type: EventSyncUserDelta, DeltaAction: "add", DeltaUsers: users})
+			} else {
+				mb.Apply(Event{Type: EventSyncUsers, Users: users})
+			}
+			mb.Apply(Event{Type: EventSyncDevices, DeviceUsers: map[int][]string{1: {"192.0.2.1"}}})
+			version := mb.Version()
+
+			mb.discardConfigThrough(beforeFetch)
+			mb.MarkReady()
+			state := mb.DrainIfReady()
+			if state.HasConfig != tc.newer || tc.newer && state.Intervals != newIntervals {
+				t.Errorf("discard through %d: has config=%v, intervals=%+v", beforeFetch, state.HasConfig, state.Intervals)
+			}
+			if state.Version != version || !state.HasDevices || state.NeedsReconcile != tc.reconcile {
+				t.Errorf("config discard changed version, devices, or reconcile: %+v", state)
+			}
+			if !tc.reconcile && (!state.HasUsers || len(state.Users) != 1 || state.Users[0] != users[0]) {
+				t.Error("config discard changed queued users")
+			}
+		})
+	}
+}
+
 func TestNodeMailboxFullUsersOverwriteAndDeltaBeforeBaseline(t *testing.T) {
 	mb := NewNodeMailbox()
 	mb.Apply(Event{

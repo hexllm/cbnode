@@ -118,6 +118,7 @@ func (s *Service) hasUserBaseline() bool {
 func (s *Service) fetchConfig(ctx context.Context, result pullResult) {
 	cfg, err := s.source.PollConfig(ctx)
 	result.config, result.acceptConfig, result.configErr = cfg.Spec, cfg.Accept, err
+	result.intervals = cfg.Intervals
 	result.configHash = computeConfigHash(cfg.Spec)
 	s.sendPullResult(ctx, result)
 }
@@ -291,6 +292,7 @@ func (s *Service) applyRESTConfig(ctx context.Context, r pullResult) configPollO
 	if !applied {
 		return configPollFailed
 	}
+	s.acceptSyncIntervals(r.intervals)
 	if r.acceptConfig != nil {
 		r.acceptConfig()
 	}

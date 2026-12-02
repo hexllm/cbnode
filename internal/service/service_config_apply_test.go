@@ -12,6 +12,7 @@ import (
 	"github.com/hexllm/cbnode/internal/kernel"
 	"github.com/hexllm/cbnode/internal/model"
 	"github.com/hexllm/cbnode/internal/nlog"
+	"github.com/hexllm/cbnode/internal/panel"
 	"github.com/hexllm/cbnode/internal/tracker"
 )
 
@@ -75,6 +76,122 @@ func TestInitialSetupZeroUsersAppliesRemoteOverrides(t *testing.T) {
 	}
 	if !s.cert.HasCert() {
 		t.Fatal("self-signed cert must be materialized during 0-user bootstrap")
+	}
+}
+
+func TestWSCompatibilityHintsDoNotReload(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*panel.NodeConfig)
+	}{
+		{"kernel_type", func(cfg *panel.NodeConfig) { cfg.KernelType = "xray" }},
+		{"top-level auto_tls", func(cfg *panel.NodeConfig) { cfg.AutoTLS = true }},
+		{"top-level domain", func(cfg *panel.NodeConfig) { cfg.Domain = "legacy.example" }},
+		{"unsupported SS plugin", func(cfg *panel.NodeConfig) { cfg.Plugin = "legacy-plugin" }},
+		{"panel route ID", func(cfg *panel.NodeConfig) { cfg.Routes[0].ID = 2 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			k := &fakeKernel{running: true}
+			s := newTestService(k)
+			s.cfg = &config.Config{}
+			cfg := panel.NodeConfig{Protocol: "shadowsocks", ServerPort: 8388, Cipher: "aes-128-gcm",
+				Routes: []panel.RouteRule{{ID: 1, Action: "block", Match: []string{"example.test"}}}}
+			s.lastConfig = model.NodeSpecFromPanel(&cfg)
+			s.lastConfigHash = computeConfigHash(s.lastConfig)
+			s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+
+			tc.change(&cfg)
+			event, err := controlplane.TranslateWSEvent(panel.WSEvent{Type: panel.WSEventSyncConfig, Config: &cfg}, s.cfg.Kernel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.handleWSEvent(ctx, event)
+			if k.reloadCalls != 0 || s.configBlocked {
+				t.Fatalf("compatibility-only change: reloads=%d blocked=%v, want 0/false", k.reloadCalls, s.configBlocked)
+			}
+			if s.lastConfig.Routes[0].ID != 1 {
+				t.Fatal("config comparison must not mutate the applied route")
+			}
+		})
+	}
+}
+
+func TestWSConfigStillReloadsRuntimeFields(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*panel.NodeConfig)
+	}{
+		{"port", func(cfg *panel.NodeConfig) { cfg.ServerPort++ }},
+		{"protocol", func(cfg *panel.NodeConfig) { cfg.Protocol = "anytls" }},
+		{"proxy protocol", func(cfg *panel.NodeConfig) { cfg.AcceptProxyProtocol = true }},
+		{"listen", func(cfg *panel.NodeConfig) { cfg.ListenIP = "127.0.0.1" }},
+		{"transport", func(cfg *panel.NodeConfig) { cfg.Network = "ws" }},
+		{"route action", func(cfg *panel.NodeConfig) { cfg.Routes[0].Action = "direct" }},
+		{"TLS Host fallback", func(cfg *panel.NodeConfig) { cfg.Host = "fallback.example" }},
+		{"TLS ServerName", func(cfg *panel.NodeConfig) { cfg.ServerName = "sni.example" }},
+		{"kernel log level", func(cfg *panel.NodeConfig) { cfg.KernelLogLevel = "debug" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			k := &fakeKernel{running: true}
+			s := newTestService(k)
+			s.cfg = &config.Config{}
+			if _, err := s.cert.Reconfigure(ctx, config.CertConfig{CertMode: "self"}); err != nil {
+				t.Fatal(err)
+			}
+			cfg := panel.NodeConfig{Protocol: "trojan", ServerPort: 443, TLS: 1,
+				Routes: []panel.RouteRule{{ID: 1, Action: "block", Match: []string{"example.test"}}}}
+			s.lastConfig = model.NodeSpecFromPanel(&cfg)
+			s.lastConfigHash = computeConfigHash(s.lastConfig)
+			s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+
+			tc.change(&cfg)
+			event, err := controlplane.TranslateWSEvent(panel.WSEvent{Type: panel.WSEventSyncConfig, Config: &cfg}, s.cfg.Kernel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.handleWSEvent(ctx, event)
+			if k.reloadCalls != 1 || k.reloadConfig != event.Config || s.configBlocked {
+				t.Fatalf("runtime change: reloads=%d blocked=%v, want 1/false and new config", k.reloadCalls, s.configBlocked)
+			}
+			if k.logLevel != cfg.KernelLogLevel {
+				t.Errorf("kernel log level=%q, want %q", k.logLevel, cfg.KernelLogLevel)
+			}
+		})
+	}
+}
+
+func TestWSConfigEmptyCertIsNoOpButNoneClears(t *testing.T) {
+	ctx := context.Background()
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.cfg = &config.Config{Cert: config.CertConfig{CertMode: "self"}}
+	if _, err := s.cert.Reconfigure(ctx, s.cfg.Cert); err != nil {
+		t.Fatal(err)
+	}
+	cfg := panel.NodeConfig{Protocol: "trojan", ServerPort: 443, TLS: 1}
+	s.lastConfig = model.NodeSpecFromPanel(&cfg)
+	s.lastConfigHash = computeConfigHash(s.lastConfig)
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+
+	push := func(certCfg *panel.CertConfig) {
+		t.Helper()
+		cfg.CertConfig = certCfg
+		event, err := controlplane.TranslateWSEvent(panel.WSEvent{Type: panel.WSEventSyncConfig, Config: &cfg}, s.cfg.Kernel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.handleWSEvent(ctx, event)
+	}
+	push(&panel.CertConfig{})
+	if k.reloadCalls != 0 || !s.cert.HasCert() {
+		t.Errorf("empty cert override: reloads=%d has cert=%v, want 0/true", k.reloadCalls, s.cert.HasCert())
+	}
+	reloads := k.reloadCalls
+	push(&panel.CertConfig{CertMode: "none"})
+	if k.reloadCalls != reloads+1 || s.cert.HasCert() || s.cfg.Cert.CertMode != "none" {
+		t.Error("explicit none must clear the cert and reload the kernel")
 	}
 }
 

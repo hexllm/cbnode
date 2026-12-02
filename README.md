@@ -16,7 +16,11 @@ always `singbox`.
 - **Snell v6 multi-user**: one port, every panel user gets their own PSK (the user
   UUID) via cbnode's `cb-snell-multi` inbound; modes `default` / `unshaped` /
   `unsafe-raw` (`unsafe-raw` is rejected when more than one user is active)
-- **Sync**: WebSocket push + REST polling fallback (polling pauses while WS is up)
+- **Sync**: WebSocket push with REST polling for configuration and users while
+  disconnected. While connected, an independent one-minute REST poll reconciles
+  users. Accepted node configuration can update the fallback polling interval
+  (`base_config.pull_interval`) and traffic reporting interval
+  (`base_config.push_interval`).
 - **User controls**: speed limit, device limit, alive-IP tracking, hot update
 - **DNS unlock split** (`action = dns`) and **remote plain-text domain lists** with
   hot reload (see below)
