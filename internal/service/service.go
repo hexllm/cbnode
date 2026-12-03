@@ -46,6 +46,11 @@ type Service struct {
 	limiter      *limiter.Limiter
 	speedTracker *limiter.SpeedTracker
 	cert         *cert.Manager
+	// certStartErr records a failed local cert manager start. The panel
+	// bootstrap may still carry a valid cert_config override, so initialSetup
+	// decides whether the runtime can start after applying it. Only written on
+	// the startup goroutine before initialSetup runs.
+	certStartErr error
 
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
@@ -189,9 +194,15 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 }
 
 func (s *Service) Run(ctx context.Context) error {
-	// Start cert manager (handles auto-TLS or manual cert verification)
+	// Start cert manager (handles auto-TLS or manual cert verification). A
+	// local failure is deferred instead of fatal: the panel bootstrap may carry
+	// a valid cert_config override that repairs the manager state. initialSetup
+	// fails closed when no override is applied and the runtime needs TLS.
 	if err := s.cert.Start(ctx); err != nil {
-		return fmt.Errorf("cert manager: %w", err)
+		s.certStartErr = err
+		nlog.Core().Warn("cert start deferred", "error", err)
+	} else {
+		s.certStartErr = nil
 	}
 	defer s.cert.Stop()
 	// Register cleanup before initial setup, which may leave a partial start.
@@ -344,6 +355,12 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		s.machineMailboxCh = s.machineMailbox.NotifyCh()
 	}
 	if bootstrap.Config == nil {
+		// Without a bootstrap config there is no panel cert_config that could
+		// repair a deferred local cert failure, so waiting for a snapshot here
+		// would run the node without the certificate its runtime may require.
+		if s.certStartErr != nil {
+			return fmt.Errorf("cert manager: %w", s.certStartErr)
+		}
 		if bootstrap.Push != nil {
 			// If a source starts without a snapshot, allow its mailbox to
 			// deliver the first WS snapshot or request REST reconciliation.
@@ -357,7 +374,24 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		}
 		return fmt.Errorf("initial config is nil")
 	}
+
+	// Apply panel overrides (log level, cert_config) before validating the
+	// runtime: a valid panel cert_config must be able to replace local material
+	// whose cert manager start just failed. The overrides are still applied
+	// even with zero users so the first user batch starts with the right
+	// settings; skipping them would lose the overrides and the same-hash
+	// config would be ignored on the next push.
+	if _, err := s.applyRemoteOverrides(ctx, bootstrap.Config); err != nil {
+		if s.certStartErr != nil {
+			return fmt.Errorf("apply panel overrides: %w; cert manager: %w", err, s.certStartErr)
+		}
+		return fmt.Errorf("apply panel overrides: %w", err)
+	}
+
 	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config, s.cert.TLSCert(), bootstrap.Users); err != nil {
+		if s.certStartErr != nil {
+			return fmt.Errorf("%w; cert manager: %w", err, s.certStartErr)
+		}
 		return err
 	}
 
@@ -374,14 +408,6 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		"port", bootstrap.Config.ServerPort,
 		"users", len(bootstrap.Users),
 	)
-
-	// Apply panel overrides (log level, cert_config) even with zero users so
-	// the first user batch starts with the right cert/log settings; skipping
-	// them here would lose the overrides and the same-hash config would be
-	// ignored on the next push.
-	if _, err := s.applyRemoteOverrides(ctx, bootstrap.Config); err != nil {
-		return fmt.Errorf("apply panel overrides: %w", err)
-	}
 
 	if len(bootstrap.Users) == 0 {
 		nlog.Core().Warn("no users, kernel will not start until users are available")

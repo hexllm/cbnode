@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -1189,6 +1190,192 @@ func TestServiceStopsKernelBeforeFinalReport(t *testing.T) {
 		}
 		if finalTraffic == nil {
 			t.Fatalf("final report did not contain the Stop-delivered delta: %+v", payloads)
+		}
+	})
+}
+
+// newInvalidFileCertService returns a service whose local cert manager points at
+// non-existent file-mode material, so cert.Manager.Start always fails without
+// touching the network. The returned path is the missing certificate file used
+// to recognise that failure in error text.
+func newInvalidFileCertService(t *testing.T, k *fakeKernel) (*Service, string) {
+	t.Helper()
+	dir := t.TempDir()
+	missingCert := filepath.Join(dir, "missing-cert.pem")
+	cfg := config.CertConfig{
+		CertMode: "file",
+		CertFile: missingCert,
+		KeyFile:  filepath.Join(dir, "missing-key.pem"),
+		CertDir:  dir,
+	}
+	s := newTestService(k)
+	s.cfg = &config.Config{Cert: cfg}
+	s.cert = cert.NewManager(cfg)
+	return s, missingCert
+}
+
+// A failing local cert start must not abort startup before the panel bootstrap
+// is read: a valid panel cert_config replaces the broken local material and the
+// TLS-requiring kernel starts with the panel certificate.
+func TestRunAppliesRemoteCertOverrideAfterLocalCertStartFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		panelCert, panelKey, panelPEM := writeFileCertForTest(t, t.TempDir(), "panel.example", 2)
+		k := &fakeKernel{}
+		s, _ := newInvalidFileCertService(t, k)
+		nc := &model.NodeSpec{
+			Protocol:   "anytls",
+			ServerPort: 443,
+			CertConfig: &config.CertConfig{
+				CertMode: "file",
+				CertFile: panelCert,
+				KeyFile:  panelKey,
+			},
+		}
+		fs := &fakeSource{bootstrap: controlplane.Bootstrap{
+			Config: nc,
+			Users:  []model.UserSpec{{ID: 1, UUID: "u1"}},
+		}}
+		s.source = fs
+		s.sink = fs
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+		synctest.Wait()
+
+		if s.certStartErr == nil {
+			t.Fatal("test setup: local cert start unexpectedly succeeded")
+		}
+		if k.startCalls != 1 || !k.IsRunning() {
+			t.Fatalf("Run did not reach kernel start after remote cert override: starts=%d running=%v",
+				k.startCalls, k.IsRunning())
+		}
+		if got := s.cert.TLSCert(); string(got.CertPEM) != string(panelPEM) {
+			t.Fatal("cert manager is not serving the panel certificate after startup")
+		}
+
+		cancel()
+		synctest.Wait()
+		if err := <-done; err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	})
+}
+
+// Without a panel cert override the deferred local cert failure must fail
+// closed when the bootstrap config needs local TLS, before the kernel starts.
+func TestRunFailsWhenLocalCertInvalidAndNoRemoteOverride(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := &fakeKernel{}
+		s, missingCert := newInvalidFileCertService(t, k)
+		s.source = &fakeSource{bootstrap: controlplane.Bootstrap{
+			Config: &model.NodeSpec{Protocol: "anytls", ServerPort: 443},
+			Users:  []model.UserSpec{{ID: 1, UUID: "u1"}},
+		}}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+		synctest.Wait()
+
+		var err error
+		select {
+		case err = <-done:
+		default:
+			t.Fatal("Run did not return after startup validation failed")
+		}
+		if err == nil {
+			t.Fatal("Run must fail when the local certificate is invalid and the panel sent no override")
+		}
+		if k.startCalls != 0 || k.IsRunning() {
+			t.Fatalf("kernel must not start without a certificate: starts=%d running=%v", k.startCalls, k.IsRunning())
+		}
+		for _, want := range []string{"cert file", missingCert, "requires TLS certificate files"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("startup error %q does not contain %q", err, want)
+			}
+		}
+	})
+}
+
+// A failing panel override must not hide the deferred local cert failure: the
+// startup error reports both causes and the kernel never starts.
+func TestRunReportsBothRemoteOverrideAndCertStartErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := &fakeKernel{}
+		s, missingLocalCert := newInvalidFileCertService(t, k)
+		panelDir := t.TempDir()
+		missingPanelCert := filepath.Join(panelDir, "missing-panel-cert.pem")
+		s.source = &fakeSource{bootstrap: controlplane.Bootstrap{
+			Config: &model.NodeSpec{
+				Protocol:   "anytls",
+				ServerPort: 443,
+				CertConfig: &config.CertConfig{
+					CertMode: "file",
+					CertFile: missingPanelCert,
+					KeyFile:  filepath.Join(panelDir, "missing-panel-key.pem"),
+				},
+			},
+			Users: []model.UserSpec{{ID: 1, UUID: "u1"}},
+		}}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+		synctest.Wait()
+
+		var err error
+		select {
+		case err = <-done:
+		default:
+			t.Fatal("Run did not return after the panel override failed")
+		}
+		if err == nil {
+			t.Fatal("Run must fail when both the local cert start and the panel override fail")
+		}
+		if k.startCalls != 0 || k.IsRunning() {
+			t.Fatalf("kernel must not start after both cert paths failed: starts=%d running=%v",
+				k.startCalls, k.IsRunning())
+		}
+		for _, want := range []string{"apply panel overrides", missingLocalCert, missingPanelCert} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("startup error %q does not contain %q", err, want)
+			}
+		}
+	})
+}
+
+// A nil bootstrap config has no panel cert_config that could repair the local
+// failure, so Run must return instead of waiting for a snapshot without TLS.
+func TestRunFailsWithoutConfigWhenCertInvalid(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := &fakeKernel{}
+		s, missingCert := newInvalidFileCertService(t, k)
+		// A push client is what makes the zero-config path wait for a snapshot;
+		// with a deferred cert failure it must not be reached.
+		s.source = &fakeSource{bootstrap: controlplane.Bootstrap{Push: &fakePushClient{}}}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+		synctest.Wait()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("Run must fail without a bootstrap config when the local certificate is invalid")
+			}
+			for _, want := range []string{"cert file", missingCert} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("startup error %q does not contain %q", err, want)
+				}
+			}
+		default:
+			t.Fatal("Run entered the no-config snapshot wait despite the cert start failure")
 		}
 	})
 }
