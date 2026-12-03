@@ -2,11 +2,14 @@ package machine
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hexllm/cbnode/internal/config"
 	"github.com/hexllm/cbnode/internal/controlplane"
+	"github.com/hexllm/cbnode/internal/panel"
 )
 
 // P2-1: a node started before the shared WS is available must observe the
@@ -27,6 +30,58 @@ func TestMachineNodePushResolvesLateWS(t *testing.T) {
 	if !p.IsConnected() {
 		t.Fatal("push adapter must pick up a WS connected after node start")
 	}
+}
+
+// TestOrchestrator_RejectsAgentOpWhenDispatchSlotsFull guards the process-wide
+// dispatch bound: when every slot is checked out, onWSEvent must ack failed
+// immediately, without deriving a goroutine or running the handler.
+func TestOrchestrator_RejectsAgentOpWhenDispatchSlotsFull(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 1)
+	ops := newTestOps(t, ws, "v1.0.0", exits)
+	ops.ackTimeout = time.Second
+	var executed atomic.Bool
+	ops.lookPath = func(name string) (string, error) {
+		executed.Store(true)
+		return "", fmt.Errorf("not found: %s", name)
+	}
+
+	o := New(&config.Config{Machine: &config.MachineConfig{}})
+	o.mu.Lock()
+	o.agentOps = ops
+	o.mu.Unlock()
+	for i := 0; i < cap(o.dispatchSlots); i++ {
+		o.dispatchSlots <- struct{}{}
+	}
+
+	o.onWSEvent(panel.WSEvent{
+		Type:           panel.WSEventAgentOp,
+		AgentRequestID: "req-dispatch-full",
+		AgentAction:    "logs",
+	})
+
+	acks := rec.wait(t, 1)
+	if acks[0].RequestID != "req-dispatch-full" || acks[0].Action != "logs" ||
+		acks[0].Status != "failed" || acks[0].Message != "too many concurrent operations" {
+		t.Fatalf("dispatch-full ack = %+v, want failed/too many concurrent operations", acks[0])
+	}
+	if executed.Load() {
+		t.Fatal("handler must not run when the dispatch slots are full")
+	}
+	if got, want := len(o.dispatchSlots), cap(o.dispatchSlots); got != want {
+		t.Fatalf("dispatch slots checked out = %d, want %d", got, want)
+	}
+	// Give an incorrectly derived goroutine time to run before asserting that
+	// the rejection produced the only receipt.
+	time.Sleep(50 * time.Millisecond)
+	if got := len(rec.snapshot()); got != 1 {
+		t.Fatalf("ack receipts = %d, want only the immediate rejection", got)
+	}
+	if executed.Load() {
+		t.Fatal("handler ran from a derived goroutine despite a full dispatcher")
+	}
+	assertNoExit(t, exits)
 }
 
 // TestOrchestrator_StopNodesOnlyKeepsWS guards the P1 uninstall/reboot ack

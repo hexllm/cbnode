@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -307,6 +308,28 @@ func TestAgentOps_Sysinfo(t *testing.T) {
 		}
 	}
 	assertNoExit(t, exits)
+}
+
+// TestScanCertDirsSkipsOversizedFile guards the size pre-check: a certificate
+// candidate larger than 1MiB must be skipped from its directory entry, while a
+// normal certificate in the same directory is still reported.
+func TestScanCertDirsSkipsOversizedFile(t *testing.T) {
+	dir := t.TempDir()
+	notAfter := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
+	oversized := selfSignedCertPEM(t, "oversized.example.com", notAfter)
+	oversized = append(oversized, make([]byte, 1<<20)...)
+	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), oversized, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "normal.crt"),
+		selfSignedCertPEM(t, "normal.example.com", notAfter), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	certs := scanCertDirs([]string{dir})
+	if len(certs) != 1 || certs[0].domain != "normal.example.com" {
+		t.Fatalf("scanCertDirs = %+v, want only normal.example.com", certs)
+	}
 }
 
 func TestFormatUptime(t *testing.T) {
@@ -1260,6 +1283,63 @@ func TestAgentOps_HTTPHelpersHonorContext(t *testing.T) {
 }
 
 // ─── output truncation ──────────────────────────────────────────────────────
+func TestTailBufferKeepsLastBytes(t *testing.T) {
+	buf := newTailBuffer(8)
+	for _, chunk := range []string{"012345", "6789abc"} {
+		if n, err := buf.Write([]byte(chunk)); err != nil || n != len(chunk) {
+			t.Fatalf("Write(%q) = %d, %v", chunk, n, err)
+		}
+	}
+	if got, want := buf.String(), "56789abc"; got != want {
+		t.Fatalf("tail = %q, want %q", got, want)
+	}
+	if got := len(buf.String()); got != 8 {
+		t.Fatalf("tail length = %d, want 8", got)
+	}
+
+	// A single write larger than the limit also keeps only its tail.
+	buf = newTailBuffer(4)
+	if _, err := buf.Write([]byte("abcdefghij")); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := buf.String(), "ghij"; got != want {
+		t.Fatalf("single-write tail = %q, want %q", got, want)
+	}
+
+	// Writes below the limit are retained verbatim.
+	buf = newTailBuffer(16)
+	if _, err := buf.Write([]byte("short")); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := buf.String(), "short"; got != want {
+		t.Fatalf("short-write tail = %q, want %q", got, want)
+	}
+}
+
+// TestTailBufferConcurrentWrites exercises the mutex required because stdout
+// and stderr may be copied into the same buffer concurrently.
+func TestTailBufferConcurrentWrites(t *testing.T) {
+	const limit = 1024
+	buf := newTailBuffer(limit)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				if _, err := buf.Write([]byte("0123456789")); err != nil {
+					t.Errorf("concurrent Write: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if got := len(buf.String()); got != limit {
+		t.Fatalf("tail length = %d, want %d", got, limit)
+	}
+}
+
 func TestTruncateTail(t *testing.T) {
 	if got := truncateTail("abc", 10); got != "abc" {
 		t.Errorf("short string changed: %q", got)
@@ -1271,6 +1351,28 @@ func TestTruncateTail(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "TAIL") {
 		t.Error("truncation must keep the tail")
+	}
+}
+
+// TestDefaultExecCommandCapsOutput guards against buffering a command's whole
+// output before truncation: the executor must discard the head while the
+// command is still producing output and return at most agentOpOutputLimit bytes.
+func TestDefaultExecCommandCapsOutput(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("sh unavailable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	out, code, err := defaultExecCommand(ctx, "sh", "-c", "yes x | head -c 200000")
+	if err != nil {
+		t.Fatalf("defaultExecCommand: %v (exit code %d)", err, code)
+	}
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if len(out) != agentOpOutputLimit {
+		t.Fatalf("output length = %d, want %d (head must be discarded)", len(out), agentOpOutputLimit)
 	}
 }
 

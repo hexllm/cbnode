@@ -25,6 +25,12 @@ const machineRequestTimeout = 10 * time.Second
 
 const defaultNodeStopTimeout = 15 * time.Second
 
+// maxConcurrentAgentOpDispatches bounds in-flight agent.op dispatch goroutines
+// for the whole process. It is intentionally above AgentOps' non-maintenance
+// slot count (4) so admitted operations still reach HandleOp's own per-action
+// checks, while a burst cannot create an unbounded number of goroutines.
+const maxConcurrentAgentOpDispatches = 16
+
 const (
 	defaultMachineInterval    = time.Minute
 	maxMachineIntervalSeconds = 86400
@@ -72,6 +78,10 @@ type Orchestrator struct {
 	wsDone   chan struct{}
 	agentOps *AgentOps
 
+	// dispatchSlots bounds in-flight agent.op goroutines created by
+	// onWSEvent. It is initialized once by New and never replaced.
+	dispatchSlots chan struct{}
+
 	// Per-node mailbox keyed by node_id. Shared WS events are aggregated here
 	// and each node service drains the latest state when ready.
 	eventsMu  sync.RWMutex
@@ -112,9 +122,10 @@ func (o *Orchestrator) machineToken() string {
 // New creates a machine orchestrator from the given config.
 func New(cfg *config.Config) *Orchestrator {
 	o := &Orchestrator{
-		cfg:          cfg,
-		pullInterval: defaultMachineInterval,
-		pushInterval: defaultMachineInterval,
+		cfg:           cfg,
+		pullInterval:  defaultMachineInterval,
+		pushInterval:  defaultMachineInterval,
+		dispatchSlots: make(chan struct{}, maxConcurrentAgentOpDispatches),
 	}
 	panelCfg := panel.ClientConfig{
 		URL:       cfg.Panel.URL,
@@ -480,11 +491,30 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 		o.mu.RLock()
 		ops := o.agentOps
 		o.mu.RUnlock()
-		if ops != nil {
-			go ops.HandleOp(AgentOpRequest{
-				RequestID: event.AgentRequestID,
-				Action:    event.AgentAction,
-				Params:    event.AgentParams,
+		if ops == nil {
+			return
+		}
+		req := AgentOpRequest{
+			RequestID: event.AgentRequestID,
+			Action:    event.AgentAction,
+			Params:    event.AgentParams,
+		}
+		// Take a process-level dispatch slot before deriving the goroutine.
+		// When saturated, reject synchronously: no goroutine is created and
+		// the panel gets an immediate failed receipt. HandleOp keeps its own
+		// 4-slot / maintenance-lock checks for admitted work.
+		select {
+		case o.dispatchSlots <- struct{}{}:
+			go func() {
+				defer func() { <-o.dispatchSlots }()
+				ops.HandleOp(req)
+			}()
+		default:
+			ops.sendAck(panel.AgentAck{
+				RequestID: req.RequestID,
+				Action:    req.Action,
+				Status:    "failed",
+				Message:   "too many concurrent operations",
 			})
 		}
 		return

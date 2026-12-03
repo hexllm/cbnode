@@ -530,6 +530,11 @@ func scanCertDirs(dirs []string) []agentCertInfo {
 			if files > 200 {
 				return filepath.SkipAll
 			}
+			// Skip oversized candidates from their directory entry so a huge
+			// cert bundle is never read into memory just to be discarded.
+			if info, err := d.Info(); err != nil || info.Size() > 1<<20 {
+				return nil
+			}
 			data, err := os.ReadFile(path)
 			if err != nil || len(data) > 1<<20 {
 				return nil
@@ -1373,13 +1378,54 @@ func (a *AgentOps) scheduleResidualUnitStop() {
 
 // ─── command execution & param helpers ──────────────────────────────────────
 
+// tailBuffer is an io.Writer that retains only the last limit bytes written.
+// Commands are attached to it while they run, so memory stays bounded instead
+// of collecting the full output and truncating afterwards. Stderr and stdout
+// may be copied concurrently, so writes are serialized.
+type tailBuffer struct {
+	mu    sync.Mutex
+	buf   []byte
+	limit int
+}
+
+func newTailBuffer(limit int) *tailBuffer {
+	return &tailBuffer{limit: limit}
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.limit {
+		b.buf = append(b.buf[:0], p[len(p)-b.limit:]...)
+		return len(p), nil
+	}
+	if drop := len(b.buf) + len(p) - b.limit; drop > 0 {
+		b.buf = b.buf[drop:]
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
 // defaultExecCommand runs a command with DEBIAN_FRONTEND=noninteractive so
 // apt-get never prompts. Returns combined output, exit code (-1 on spawn
-// failure) and error.
+// failure) and error. Output is capped while the command runs: only the last
+// agentOpOutputLimit bytes are retained.
 func defaultExecCommand(ctx context.Context, name string, args ...string) (string, int, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	out, err := cmd.CombinedOutput()
+	tail := newTailBuffer(agentOpOutputLimit)
+	cmd.Stdout = tail
+	cmd.Stderr = tail
+	err := cmd.Run()
 	code := 0
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
@@ -1388,7 +1434,7 @@ func defaultExecCommand(ctx context.Context, name string, args ...string) (strin
 			code = -1
 		}
 	}
-	return string(out), code, err
+	return tail.String(), code, err
 }
 
 func paramString(params map[string]any, key string) string {
