@@ -826,6 +826,224 @@ func TestPushReportSyncSecondBatchUsesFreshContext(t *testing.T) {
 	}
 }
 
+// gatedReportSink records report payloads and holds the first call open until
+// the test releases it, letting shutdown reporting race an in-flight async
+// attempt deterministically.
+type gatedReportSink struct {
+	*fakeSource
+	mu       sync.Mutex
+	calls    int
+	payloads []controlplane.ReportPayload
+
+	firstStarted chan struct{}
+	firstRelease chan struct{}
+	releaseOnce  sync.Once
+	firstErr     error
+}
+
+func newGatedReportSink(firstErr error) *gatedReportSink {
+	return &gatedReportSink{
+		fakeSource:   &fakeSource{},
+		firstStarted: make(chan struct{}, 1),
+		firstRelease: make(chan struct{}),
+		firstErr:     firstErr,
+	}
+}
+
+func (g *gatedReportSink) SupportsReporting() bool { return true }
+
+func (g *gatedReportSink) ReportWithContext(_ context.Context, payload controlplane.ReportPayload) error {
+	g.mu.Lock()
+	g.calls++
+	call := g.calls
+	g.payloads = append(g.payloads, payload)
+	g.mu.Unlock()
+
+	if call == 1 {
+		g.firstStarted <- struct{}{}
+		<-g.firstRelease
+		return g.firstErr
+	}
+	return nil
+}
+
+func (g *gatedReportSink) releaseFirst() {
+	g.releaseOnce.Do(func() { close(g.firstRelease) })
+}
+
+func (g *gatedReportSink) snapshot() (int, []controlplane.ReportPayload) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls, append([]controlplane.ReportPayload(nil), g.payloads...)
+}
+
+func waitForFirstReport(t *testing.T, sink *gatedReportSink) {
+	t.Helper()
+	select {
+	case <-sink.firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("async report did not reach the sink")
+	}
+}
+
+func TestPushReportSyncResendsInflightFailedBatchWithSameID(t *testing.T) {
+	old := finalReportTimeout
+	finalReportTimeout = 2 * time.Second
+	t.Cleanup(func() { finalReportTimeout = old })
+
+	sink := newGatedReportSink(errors.New("panel unavailable"))
+	t.Cleanup(sink.releaseFirst)
+	tr := tracker.New()
+	tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+	s := &Service{
+		kernel:       &fakeKernel{},
+		tracker:      tr,
+		speedTracker: limiter.NewSpeedTracker(limiter.New()),
+		source:       sink.fakeSource,
+		sink:         sink,
+	}
+
+	s.pushReportAsync()
+	waitForFirstReport(t, sink)
+
+	syncDone := make(chan struct{})
+	go func() {
+		s.pushReportSync()
+		close(syncDone)
+	}()
+
+	// Let the final commit start waiting on the in-flight handle before the
+	// async attempt fails and restores its batch to the tracker.
+	time.Sleep(20 * time.Millisecond)
+	sink.releaseFirst()
+
+	select {
+	case <-syncDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pushReportSync did not finish after the async failure was restored")
+	}
+
+	calls, payloads := sink.snapshot()
+	if calls != 2 {
+		t.Fatalf("report calls = %d, want 2 (async attempt + final resend)", calls)
+	}
+	first, final := payloads[0], payloads[1]
+	if first.ReportID == "" {
+		t.Fatal("async report must carry a report_id")
+	}
+	if final.ReportID != first.ReportID {
+		t.Fatalf("final report_id = %q, want original async id %q", final.ReportID, first.ReportID)
+	}
+	if !reflect.DeepEqual(final.Traffic, first.Traffic) {
+		t.Fatalf("final traffic = %v, want immutable async batch %v", final.Traffic, first.Traffic)
+	}
+	if got := tr.PendingReportID(); got != "" {
+		t.Fatalf("successful resend must clear the retry batch, got %q", got)
+	}
+}
+
+func TestPushReportSyncSkipsWhenAsyncStuck(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	old := finalReportTimeout
+	finalReportTimeout = timeout
+	t.Cleanup(func() { finalReportTimeout = old })
+
+	sink := newGatedReportSink(errors.New("still stuck"))
+	tr := tracker.New()
+	tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+	s := &Service{
+		kernel:       &fakeKernel{},
+		tracker:      tr,
+		speedTracker: limiter.NewSpeedTracker(limiter.New()),
+		source:       sink.fakeSource,
+		sink:         sink,
+	}
+	t.Cleanup(func() {
+		sink.releaseFirst()
+		deadline := time.Now().Add(2 * time.Second)
+		for s.pushActive.Load() {
+			if !time.Now().Before(deadline) {
+				t.Error("async push did not finish after being unblocked")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+
+	s.pushReportAsync()
+	waitForFirstReport(t, sink)
+
+	start := time.Now()
+	s.pushReportSync()
+	elapsed := time.Since(start)
+
+	if elapsed < timeout/2 {
+		t.Fatalf("pushReportSync returned in %v before the in-flight bound", elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("pushReportSync took %v, want a bounded skip near %v", elapsed, timeout)
+	}
+	calls, _ := sink.snapshot()
+	if calls != 1 {
+		t.Fatalf("final report must be skipped while the async push is stuck; sink calls = %d", calls)
+	}
+}
+
+func TestPushReportSyncWaitsForSuccessfulAsync(t *testing.T) {
+	old := finalReportTimeout
+	finalReportTimeout = 2 * time.Second
+	t.Cleanup(func() { finalReportTimeout = old })
+
+	sink := newGatedReportSink(nil)
+	t.Cleanup(sink.releaseFirst)
+	tr := tracker.New()
+	tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+	s := &Service{
+		kernel:       &fakeKernel{},
+		tracker:      tr,
+		speedTracker: limiter.NewSpeedTracker(limiter.New()),
+		source:       sink.fakeSource,
+		sink:         sink,
+	}
+
+	s.pushReportAsync()
+	waitForFirstReport(t, sink)
+	// Deltas accumulated after the async flush form a fresh pending batch.
+	tr.Process(map[int][2]int64{1: {15, 25}}, nil, 1)
+
+	syncDone := make(chan struct{})
+	go func() {
+		s.pushReportSync()
+		close(syncDone)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	sink.releaseFirst()
+
+	select {
+	case <-syncDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pushReportSync did not finish after the async success")
+	}
+
+	calls, payloads := sink.snapshot()
+	if calls != 2 {
+		t.Fatalf("report calls = %d, want 2 (async + final pending)", calls)
+	}
+	first, final := payloads[0], payloads[1]
+	if first.ReportID == "" || first.Traffic[1] != [2]int64{10, 20} {
+		t.Fatalf("async payload = %+v, want the original batch", first)
+	}
+	if final.ReportID == "" || final.ReportID == first.ReportID {
+		t.Fatalf("final report_id = %q, want a fresh id distinct from %q", final.ReportID, first.ReportID)
+	}
+	if final.Traffic[1] != [2]int64{5, 5} {
+		t.Fatalf("final traffic = %v, want only the post-async delta [5 5]", final.Traffic)
+	}
+	if got := tr.PendingReportID(); got != "" {
+		t.Fatalf("successful final flush must clear pending report_id, got %q", got)
+	}
+}
+
 func TestStoppedKernelEmptyUsersResetsTracker(t *testing.T) {
 	apply := []struct {
 		name string

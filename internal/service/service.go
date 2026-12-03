@@ -61,6 +61,11 @@ type Service struct {
 	lastConfigHash string     // hash of runtime config for change detection
 	pushBackoff    apiBackoff // backoff for panel push failures
 	pushActive     atomic.Bool
+	// pushDone publishes the completion handle of the in-flight async push.
+	// It is set after pushActive is acquired and closed before the handle is
+	// cleared, so shutdown can wait for the goroutine's failure restore to
+	// finish instead of racing it for the tracker's retry batch.
+	pushDone atomic.Pointer[chan struct{}]
 
 	// Poll scheduling and application are owned by the service loop. A slow
 	// config request does not occupy the user request slot.
@@ -924,9 +929,11 @@ func (s *Service) pushReportAsync() {
 		nlog.Core().Debug("push already in progress, skipping")
 		return
 	}
+	done := make(chan struct{})
+	s.pushDone.Store(&done)
 	if s.pushBackoff.shouldSkip() {
 		nlog.Core().Debug("skipping report due to backoff")
-		s.pushActive.Store(false)
+		s.finishPush(done)
 		return
 	}
 
@@ -940,7 +947,7 @@ func (s *Service) pushReportAsync() {
 	payload := s.buildReportPayload(traffic, batch.ReportID, aliveIPs, online, status, metrics)
 
 	go func() {
-		defer s.pushActive.Store(false)
+		defer s.finishPush(done)
 		if err := s.reportWithContext(context.Background(), payload); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
 			if len(traffic) > 0 {
@@ -960,6 +967,15 @@ func (s *Service) pushReportAsync() {
 	}()
 }
 
+// finishPush retires an async push handle in the order shutdown waiters rely
+// on: close the handle so waiters observe completion, clear it so no stale
+// handle is reused, then release pushActive for the next async push.
+func (s *Service) finishPush(done chan struct{}) {
+	close(done)
+	s.pushDone.Store(nil)
+	s.pushActive.Store(false)
+}
+
 // pushReportSync is used only during shutdown to ensure final data is sent.
 // It uses a short bound so Service.Run finishes well inside the orchestrator's
 // 15s node-stop budget (kernel.Stop still needs its own drain window).
@@ -967,10 +983,16 @@ func (s *Service) pushReportSync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
-	// Wait briefly for an in-flight async push. Without this, a failed async
-	// batch restored to retryBatch after this function drains would be lost
-	// when the process exits.
-	s.waitPushIdle(2 * time.Second)
+	// Wait for an in-flight async push to finish so a failed batch restored to
+	// retryBatch (under its original report_id) is included in the final flush.
+	// If the async push is still stuck at the deadline, skip the final report:
+	// draining the tracker now would race the async goroutine's RestoreTrafficBatch
+	// and send a split/merged batch under a new id.
+	if !s.waitPushIdle(finalReportTimeout) {
+		nlog.Core().Warn("final report skipped: async report still in flight after timeout",
+			"timeout", finalReportTimeout)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), finalReportTimeout)
 	defer cancel()
 
@@ -1013,10 +1035,44 @@ func (s *Service) pushReportSync() {
 	}
 }
 
-// waitPushIdle waits until no async report is in flight or the timeout expires.
-func (s *Service) waitPushIdle(timeout time.Duration) {
+// waitPushIdle waits until no async report is in flight or the timeout
+// expires. It reports whether the service became idle within the deadline.
+func (s *Service) waitPushIdle(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
-	for s.pushActive.Load() && time.Now().Before(deadline) {
+	for {
+		if done := s.pushDone.Load(); done != nil {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				select {
+				case <-*done:
+					return true
+				default:
+					return false
+				}
+			}
+			timer := time.NewTimer(remaining)
+			select {
+			case <-*done:
+				timer.Stop()
+				return true
+			case <-timer.C:
+				// Re-check in case the handle closed concurrently with the timer.
+				select {
+				case <-*done:
+					return true
+				default:
+					return false
+				}
+			}
+		}
+		if !s.pushActive.Load() {
+			return true
+		}
+		// pushActive is acquired just before the handle is published. Poll that
+		// tiny window instead of misreading it as an idle service.
+		if !time.Now().Before(deadline) {
+			return false
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 }
