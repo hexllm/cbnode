@@ -160,6 +160,15 @@ func ValidateCustomRouteRules(rules []CustomRouteRule, kernelType string, availa
 			if !ValidUnlockDNSAddress(target) {
 				return fmt.Errorf("custom_route_rules[%d].action.target %q is not a valid unlock DNS address (want IP, IP:port, [IPv6]:port or https:// DoH URL)", i, rule.Action.Target)
 			}
+			// The DNS stage can only select traffic by destination name/CIDR.
+			// Source/port/network matchers cannot select DNS queries on their
+			// own, so such a rule would compile to nothing; reject it instead
+			// of silently dropping it.
+			if !hasAnyNonBlank(rule.Match.Domains) &&
+				!hasAnyNonBlank(rule.Match.DomainSuffixes) &&
+				!hasAnyNonBlank(rule.Match.IPCIDRs) {
+				return fmt.Errorf("custom_route_rules[%d]: dns action requires domains, domain_suffixes, or ip_cidrs; source, port, and network constraints alone cannot be expressed in DNS rules", i)
+			}
 		default:
 			return fmt.Errorf("custom_route_rules[%d].action.type %q is not supported", i, rule.Action.Type)
 		}

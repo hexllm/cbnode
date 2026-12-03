@@ -350,6 +350,11 @@ func compileDNSUnlockMatch(m dnsMatch, target dnsUnlockTarget, c *dnsUnlockColle
 		if len(m.cidrs) > 0 {
 			return []M{withAndFields(M{"ip_cidr": copyStrings(m.cidrs), "outbound": "direct"}, and)}
 		}
+		// Defensive guard: validation rejects destination-less DNS rules, so
+		// this path should not be reachable from accepted config. Keep the
+		// rule out of the config and make the cause visible if a caller
+		// bypasses validation.
+		nlog.Core().Warn("dns unlock: dropping rule without destination match; source, port and network constraints alone cannot be expressed in DNS rules")
 		return nil
 	}
 

@@ -81,6 +81,118 @@ func TestDNSUnlockTag(t *testing.T) {
 	}
 }
 
+// compileDNSUnlockMatch keeps returning nil for a destination-less match as a
+// defensive guard (validation rejects such rules first), while a real domain
+// destination still expands to resolve -> SSRF block -> direct.
+func TestCompileDNSUnlockMatchRequiresDestination(t *testing.T) {
+	target := dnsUnlockTarget{host: "1.2.3.4", port: 53}
+
+	t.Run("ports and source only returns nil", func(t *testing.T) {
+		c := newDNSUnlockCollector("")
+		got := compileDNSUnlockMatch(dnsMatch{
+			ports:       []int{53},
+			portRanges:  []string{"1024:65535"},
+			networks:    []string{"udp"},
+			sourceCIDRs: []string{"192.0.2.0/24"},
+			sourcePorts: []int{5353},
+		}, target, c)
+		if got != nil {
+			t.Fatalf("expected nil for destination-less match, got %#v", got)
+		}
+		if len(c.dnsRules) != 0 {
+			t.Fatalf("destination-less match must not emit dns rules: %#v", c.dnsRules)
+		}
+		if !c.empty() {
+			t.Fatalf("destination-less match must not register an unlock server: %v", c.serverKeys)
+		}
+	})
+
+	t.Run("domain emits resolve block direct chain", func(t *testing.T) {
+		c := newDNSUnlockCollector("")
+		rules := compileDNSUnlockMatch(dnsMatch{domains: []string{"example.com"}}, target, c)
+		if len(rules) != 4 {
+			t.Fatalf("domain match: got %d rules, want resolve+2 blocks+direct: %#v", len(rules), rules)
+		}
+		if rules[0]["action"] != "resolve" {
+			t.Fatalf("rule[0] is not resolve: %#v", rules[0])
+		}
+		if rules[0]["server"] != "dns-unlock-1-2-3-4-53" {
+			t.Fatalf("resolve does not target unlock server: %#v", rules[0])
+		}
+		if domains, _ := rules[0]["domain"].([]string); len(domains) != 1 || domains[0] != "example.com" {
+			t.Fatalf("resolve lost domain match: %#v", rules[0])
+		}
+		for i := 1; i <= 2; i++ {
+			if rules[i]["outbound"] != "block" {
+				t.Fatalf("rule[%d] is not an SSRF block: %#v", i, rules[i])
+			}
+			if cidrs, _ := rules[i]["ip_cidr"].([]string); len(cidrs) == 0 {
+				t.Fatalf("rule[%d] SSRF block has no cidrs: %#v", i, rules[i])
+			}
+		}
+		if rules[3]["outbound"] != "direct" {
+			t.Fatalf("rule[3] is not direct: %#v", rules[3])
+		}
+		if domains, _ := rules[3]["domain"].([]string); len(domains) != 1 || domains[0] != "example.com" {
+			t.Fatalf("direct lost domain match: %#v", rules[3])
+		}
+		if len(c.dnsRules) != 1 {
+			t.Fatalf("domain match: got %d dns rules, want 1: %#v", len(c.dnsRules), c.dnsRules)
+		}
+		if c.dnsRules[0]["server"] != "dns-unlock-1-2-3-4-53" {
+			t.Fatalf("dns.rules does not target unlock server: %#v", c.dnsRules[0])
+		}
+	})
+
+	t.Run("cross field constraints stay ANDed", func(t *testing.T) {
+		c := newDNSUnlockCollector("")
+		rules := compileDNSUnlockMatch(dnsMatch{
+			suffixes:    []string{"example.com"},
+			ports:       []int{443},
+			networks:    []string{"tcp"},
+			sourceCIDRs: []string{"192.0.2.0/24"},
+			sourcePorts: []int{5353},
+		}, target, c)
+		if len(rules) != 4 {
+			t.Fatalf("suffix match: got %d rules, want 4: %#v", len(rules), rules)
+		}
+		for _, i := range []int{0, 3} {
+			if ports, _ := rules[i]["port"].([]int); len(ports) != 1 || ports[0] != 443 {
+				t.Fatalf("rule[%d] lost AND port: %#v", i, rules[i])
+			}
+			if networks, _ := rules[i]["network"].([]string); len(networks) != 1 || networks[0] != "tcp" {
+				t.Fatalf("rule[%d] lost AND network: %#v", i, rules[i])
+			}
+			if cidrs, _ := rules[i]["source_ip_cidr"].([]string); len(cidrs) != 1 || cidrs[0] != "192.0.2.0/24" {
+				t.Fatalf("rule[%d] lost AND source cidr: %#v", i, rules[i])
+			}
+			if ports, _ := rules[i]["source_port"].([]int); len(ports) != 1 || ports[0] != 5353 {
+				t.Fatalf("rule[%d] lost AND source port: %#v", i, rules[i])
+			}
+		}
+		if len(c.dnsRules) != 1 {
+			t.Fatalf("suffix match: got %d dns rules, want 1", len(c.dnsRules))
+		}
+		if ports, _ := c.dnsRules[0]["port"].([]int); len(ports) != 1 || ports[0] != 443 {
+			t.Fatalf("dns rule lost AND port: %#v", c.dnsRules[0])
+		}
+	})
+
+	t.Run("ip cidr only stays direct", func(t *testing.T) {
+		c := newDNSUnlockCollector("")
+		rules := compileDNSUnlockMatch(dnsMatch{cidrs: []string{"203.0.113.0/24"}}, target, c)
+		if len(rules) != 1 {
+			t.Fatalf("cidr-only match: got %d rules, want 1: %#v", len(rules), rules)
+		}
+		if rules[0]["outbound"] != "direct" {
+			t.Fatalf("cidr-only match is not direct: %#v", rules[0])
+		}
+		if len(c.dnsRules) != 0 || !c.empty() {
+			t.Fatalf("cidr-only match must not register DNS: rules=%#v servers=%v", c.dnsRules, c.serverKeys)
+		}
+	})
+}
+
 // unmarshalOptions validates that a generated config deserializes against the
 // real sing-box v1.14 option.Options (registry-backed extended unmarshal).
 func unmarshalOptions(t *testing.T, cfg M) option.Options {

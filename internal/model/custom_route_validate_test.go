@@ -3,6 +3,8 @@ package model
 import (
 	"strings"
 	"testing"
+
+	"github.com/hexllm/cbnode/internal/config"
 )
 
 func TestValidateCustomRouteRules(t *testing.T) {
@@ -157,6 +159,98 @@ func TestValidateCustomRouteRules(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A DNS unlock rule must carry at least one destination matcher that the DNS
+// stage can evaluate. Source/port/network-only rules cannot be represented in
+// sing-box DNS rules and must fail validation instead of compiling to nothing.
+func TestValidateCustomRouteRulesRejectsDNSSourceOnly(t *testing.T) {
+	available := map[string]struct{}{"direct": {}, "block": {}, "warp": {}, "proxy": {}}
+	dnsAction := RouteAction{Type: "dns", Target: "1.2.3.4"}
+
+	rejected := []struct {
+		name  string
+		match RouteMatch
+	}{
+		{name: "source cidrs only", match: RouteMatch{SourceCIDRs: []string{"192.0.2.0/24"}}},
+		{name: "ports only", match: RouteMatch{Ports: []string{"443"}}},
+		{name: "networks only", match: RouteMatch{Networks: []string{"tcp"}}},
+		{name: "source ports only", match: RouteMatch{SourcePorts: []string{"1024-65535"}}},
+		{name: "blank destination entries", match: RouteMatch{
+			Domains:        []string{" "},
+			DomainSuffixes: []string{""},
+			IPCIDRs:        []string{"  "},
+			Ports:          []string{"443"},
+		}},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCustomRouteRules([]CustomRouteRule{{
+				Match:  tc.match,
+				Action: dnsAction,
+			}}, "singbox", available)
+			if err == nil {
+				t.Fatal("expected a validation error, got nil")
+			}
+			want := "custom_route_rules[0]: dns action requires domains, domain_suffixes, or ip_cidrs; source, port, and network constraints alone cannot be expressed in DNS rules"
+			if tc.name == "source cidrs only" {
+				if err.Error() != want {
+					t.Fatalf("unexpected error:\n got: %v\nwant: %s", err, want)
+				}
+				return
+			}
+			if !strings.Contains(err.Error(), "dns action requires") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+
+	accepted := []struct {
+		name  string
+		match RouteMatch
+	}{
+		{name: "domains", match: RouteMatch{Domains: []string{"api.example.com"}}},
+		{name: "domain suffixes", match: RouteMatch{DomainSuffixes: []string{"example.com"}}},
+		{name: "ip cidrs", match: RouteMatch{IPCIDRs: []string{"192.0.2.0/24"}}},
+		{name: "geosite counts as domain destination", match: RouteMatch{Domains: []string{"geosite:netflix"}}},
+		{name: "geoip counts as cidr destination", match: RouteMatch{IPCIDRs: []string{"geoip:cn"}}},
+		{name: "destination plus source and port constraints", match: RouteMatch{
+			DomainSuffixes: []string{"example.com"},
+			Ports:          []string{"443"},
+			Networks:       []string{"tcp"},
+			SourceCIDRs:    []string{"192.0.2.0/24"},
+			SourcePorts:    []string{"1024-65535"},
+		}},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCustomRouteRules([]CustomRouteRule{{
+				Match:  tc.match,
+				Action: dnsAction,
+			}}, "singbox", available)
+			if err != nil {
+				t.Fatalf("expected no error, got %v", err)
+			}
+		})
+	}
+
+	// The production node-spec validation path (used by the panel entry point)
+	// must surface the same error rather than accepting and silently dropping
+	// the rule at compile time.
+	t.Run("production ValidateNodeSpec entry", func(t *testing.T) {
+		err := ValidateNodeSpec(&NodeSpec{
+			CustomRouteRules: []CustomRouteRule{{
+				Match:  RouteMatch{SourceCIDRs: []string{"192.0.2.0/24"}},
+				Action: dnsAction,
+			}},
+		}, config.KernelConfig{})
+		if err == nil {
+			t.Fatal("expected ValidateNodeSpec to reject a source-only DNS rule")
+		}
+		if !strings.Contains(err.Error(), "dns action requires") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }
 
 // ValidUnlockDNSAddress must accept the same DoH URL forms as the kernel's
