@@ -280,9 +280,23 @@ func isBlockedRemoteAddr(addr netip.Addr) bool {
 	return false
 }
 
+// normalizeResolvedAddr converts an IPv4-mapped IPv6 address produced from a
+// resolver result back to its plain 4-byte IPv4 form. Go's pure-Go hosts/DNS
+// resolver can return an ordinary IPv4 address as a 16-byte IPv4-mapped value,
+// which isBlockedRemoteAddr intentionally rejects when it is explicit. Literal
+// hosts do not go through this helper, so an explicitly mapped literal keeps
+// its original form and stays blocked.
+func normalizeResolvedAddr(addr netip.Addr) netip.Addr {
+	if addr.Is4In6() {
+		return addr.Unmap()
+	}
+	return addr
+}
+
 // resolveRemoteListIPs resolves host to validated candidate addresses. Literal
 // IP hosts are parsed directly so an IPv4-mapped literal is not normalised away
-// by the net package.
+// by the net package. Resolver results are normalized so a hosts/DNS answer for
+// a plain IPv4 address is not mistaken for an explicitly mapped address.
 func resolveRemoteListIPs(ctx context.Context, host string) ([]netip.Addr, error) {
 	if addr, err := netip.ParseAddr(host); err == nil {
 		return []netip.Addr{addr}, nil
@@ -297,7 +311,7 @@ func resolveRemoteListIPs(ctx context.Context, host string) ([]netip.Addr, error
 		if !ok {
 			continue
 		}
-		out = append(out, addr)
+		out = append(out, normalizeResolvedAddr(addr))
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no addresses")

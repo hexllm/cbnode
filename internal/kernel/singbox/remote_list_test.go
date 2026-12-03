@@ -172,6 +172,71 @@ func TestIsBlockedRemoteAddr(t *testing.T) {
 	}
 }
 
+func TestNormalizeResolvedAddr(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   netip.Addr
+		want netip.Addr
+	}{
+		{"mapped ipv4", netip.MustParseAddr("::ffff:1.2.3.4"), netip.MustParseAddr("1.2.3.4")},
+		{"plain ipv4", netip.MustParseAddr("1.2.3.4"), netip.MustParseAddr("1.2.3.4")},
+		{"ipv6", netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::1")},
+		{"zero value", netip.Addr{}, netip.Addr{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeResolvedAddr(tc.in)
+			if got != tc.want {
+				t.Fatalf("normalizeResolvedAddr(%s) = %s, want %s", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// The mapped form must specifically come back as a 4-byte IPv4 so the
+	// public-address check treats it like a normal resolver answer.
+	got := normalizeResolvedAddr(netip.MustParseAddr("::ffff:1.2.3.4"))
+	if !got.Is4() || got.Is4In6() {
+		t.Fatalf("normalized mapped address = %s, want plain IPv4", got)
+	}
+}
+
+// NODE-037: explicitly mapped addresses remain blocked; only resolver results
+// are normalized before the policy check.
+func TestIsBlockedRemoteAddrKeepsRejectingExplicitMapped(t *testing.T) {
+	mapped := netip.MustParseAddr("::ffff:1.2.3.4")
+	if !mapped.Is4In6() {
+		t.Fatalf("test precondition: %s is not IPv4-mapped", mapped)
+	}
+	if !isBlockedRemoteAddr(mapped) {
+		t.Fatalf("isBlockedRemoteAddr(%s) = false, want blocked", mapped)
+	}
+
+	normalized := normalizeResolvedAddr(mapped)
+	if !normalized.Is4() || normalized.Is4In6() {
+		t.Fatalf("normalizeResolvedAddr(%s) = %s, want plain IPv4", mapped, normalized)
+	}
+	if isBlockedRemoteAddr(normalized) {
+		t.Fatalf("isBlockedRemoteAddr(%s) = true, want allowed", normalized)
+	}
+}
+
+// NODE-037: the literal IP branch bypasses normalization so an explicitly
+// mapped literal is still handed to the SSRF policy unchanged.
+func TestResolveRemoteListIPsLiteralMappedStillRejected(t *testing.T) {
+	ips, err := resolveRemoteListIPs(context.Background(), "::ffff:1.2.3.4")
+	if err != nil {
+		t.Fatalf("resolveRemoteListIPs: %v", err)
+	}
+	if len(ips) != 1 {
+		t.Fatalf("resolveRemoteListIPs returned %d addresses, want 1", len(ips))
+	}
+	if !ips[0].Is4In6() {
+		t.Fatalf("literal mapped address was normalized to %s, want Is4In6", ips[0])
+	}
+	if !isBlockedRemoteAddr(ips[0]) {
+		t.Fatalf("isBlockedRemoteAddr(%s) = false, want blocked", ips[0])
+	}
+}
+
 // TestRemoteListDefaultClientPolicy verifies production defaults: plain HTTP is
 // rejected before any request and the safe dialer refuses loopback/private/
 // metadata literals without touching the network.
