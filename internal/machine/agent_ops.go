@@ -89,6 +89,13 @@ type AgentOps struct {
 	ws             *panel.WSClient
 	currentVersion string
 
+	// ackMu guards the bounded ack replay cache. Panel retries may resend the
+	// same non-empty RequestID; HandleOp replays the last ack for that request
+	// instead of executing the action again.
+	ackMu      sync.Mutex
+	opAcks     map[string]panel.AgentAck
+	opAckOrder []string
+
 	requestExit    func(code int)
 	stopNodes      func()
 	executablePath func() (string, error)
@@ -113,6 +120,11 @@ type AgentOps struct {
 	servicePath string
 	etcDir      string
 
+	// pendingUpgradePath is where a replaced binary records the target version
+	// until the restarted process can confirm it (empty means the production
+	// default).
+	pendingUpgradePath string
+
 	// Probe dependencies (pure Go, no shell).
 	probeDial      func(network, address string, timeout time.Duration) (net.Conn, error)
 	probeResolve   func(ctx context.Context, host string) ([]string, error)
@@ -134,6 +146,10 @@ type AgentOps struct {
 // maxConcurrentAgentOps is the capacity of the non-maintenance operation
 // semaphore.
 const maxConcurrentAgentOps = 4
+
+// maxAgentOpAcks bounds the replay cache so a long-lived agent cannot grow it
+// without limit. Eviction is oldest-first by first receipt.
+const maxAgentOpAcks = 512
 
 // defaultProbeSites are the common sites checked by the default outbound probe.
 var defaultProbeSites = []string{
@@ -168,6 +184,8 @@ func NewAgentOps(ws *panel.WSClient, currentVersion string) *AgentOps {
 		servicePath: "/etc/systemd/system/cbnode.service",
 		etcDir:      "/etc/cbnode",
 
+		pendingUpgradePath: defaultPendingUpgradePath,
+
 		probeDial:      defaultProbeDial,
 		probeResolve:   defaultProbeResolve,
 		probeEgressURL: "https://www.cloudflare.com/cdn-cgi/trace",
@@ -178,9 +196,18 @@ func NewAgentOps(ws *panel.WSClient, currentVersion string) *AgentOps {
 }
 
 // HandleOp dispatches one agent.op request through the whitelist registry.
-// Unknown actions are rejected with an unsupported ack. Maintenance actions
-// share a single concurrency lock; a duplicate is rejected immediately.
+// A non-empty RequestID that was already acknowledged is replayed from the ack
+// cache instead of running again. Unknown actions are rejected with an
+// unsupported ack. Maintenance actions share a single concurrency lock; a
+// concurrent request for another operation is rejected immediately.
 func (a *AgentOps) HandleOp(req AgentOpRequest) {
+	// A retried request must not execute its side effects twice. Replaying the
+	// last receipt is safe even while the original handler is still running
+	// (the panel then sees the current "running" state).
+	if ack, ok := a.cachedAck(req.RequestID); ok {
+		a.sendAck(ack)
+		return
+	}
 	spec, ok := agentOpRegistry[req.Action]
 	if !ok {
 		a.sendAck(panel.AgentAck{
@@ -235,11 +262,48 @@ func (a *AgentOps) HandleOp(req AgentOpRequest) {
 func (a *AgentOps) sendAck(ack panel.AgentAck) {
 	ack.CurrentVersion = a.currentVersion
 	ack.Output = truncateTail(ack.Output, agentOpOutputLimit)
+	// Record before sending: a retry that arrives after this point must replay
+	// this receipt even if it races with the socket write.
+	a.rememberAck(ack)
 	if a.ws != nil {
 		a.ws.SendAgentAck(ack, a.ackTimeout)
 	}
 	nlog.Core().Info("agent ack", "action", ack.Action, "status", ack.Status,
 		"request_id", ack.RequestID, "message", ack.Message)
+}
+
+// cachedAck returns the last receipt sent for requestID. Empty request IDs
+// belong to the legacy panel path and are never cached or replayed.
+func (a *AgentOps) cachedAck(requestID string) (panel.AgentAck, bool) {
+	if requestID == "" {
+		return panel.AgentAck{}, false
+	}
+	a.ackMu.Lock()
+	defer a.ackMu.Unlock()
+	ack, ok := a.opAcks[requestID]
+	return ack, ok
+}
+
+// rememberAck stores the latest receipt for a non-empty request ID, evicting
+// the oldest entries once the cache reaches maxAgentOpAcks.
+func (a *AgentOps) rememberAck(ack panel.AgentAck) {
+	if ack.RequestID == "" {
+		return
+	}
+	a.ackMu.Lock()
+	defer a.ackMu.Unlock()
+	if a.opAcks == nil {
+		a.opAcks = make(map[string]panel.AgentAck)
+	}
+	if _, exists := a.opAcks[ack.RequestID]; !exists {
+		a.opAckOrder = append(a.opAckOrder, ack.RequestID)
+	}
+	a.opAcks[ack.RequestID] = ack
+	for len(a.opAckOrder) > maxAgentOpAcks {
+		oldest := a.opAckOrder[0]
+		a.opAckOrder = a.opAckOrder[1:]
+		delete(a.opAcks, oldest)
+	}
 }
 
 func (a *AgentOps) waitFlush() {
@@ -993,14 +1057,63 @@ func (a *AgentOps) runUpgrade(ctx context.Context, req AgentOpRequest) {
 		return
 	}
 
+	// The running process still has the old executable mapped, so replacing
+	// the file is not proof that the new version starts. Persist the target
+	// before exiting; the restarted binary confirms it through
+	// ReportPendingUpgrade. If the marker cannot be written, report failure
+	// rather than claiming an unverifiable upgrade.
+	pending := PendingUpgrade{
+		RequestID:     req.RequestID,
+		TargetVersion: tag,
+		StartedAt:     time.Now().UTC(),
+	}
+	if err := SavePendingUpgrade(a.pendingUpgradePath, pending); err != nil {
+		nlog.Core().Warn("agent: record pending upgrade failed",
+			"request_id", req.RequestID, "target_version", tag, "error", err)
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "failed",
+			Message:       fmt.Sprintf("binary replaced but record pending upgrade: %v", err),
+			TargetVersion: tag, DurationMS: time.Since(start).Milliseconds(),
+		})
+		return
+	}
+
 	a.sendAck(panel.AgentAck{
-		RequestID: req.RequestID, Action: req.Action, Status: "succeeded",
-		Message: "upgraded; restarting", TargetVersion: tag,
+		RequestID: req.RequestID, Action: req.Action, Status: "accepted",
+		Message: "binary replaced; restarting to verify", TargetVersion: tag,
 		DurationMS: time.Since(start).Milliseconds(),
 	})
 	a.waitFlush()
 	nlog.Core().Info("agent: exiting for upgrade", "target_version", tag)
 	a.requestExit(0)
+}
+
+// ReportPendingUpgrade returns the terminal acknowledgement for a binary
+// replacement recorded by the previous process. It only reports success when
+// the process actually runs the recorded TargetVersion, and clears the marker
+// then. A version mismatch (or an unreadable marker) returns nil and leaves the
+// marker in place for manual inspection. The caller sends the returned ack.
+func (a *AgentOps) ReportPendingUpgrade(currentVersion string) *panel.AgentAck {
+	pending, err := LoadPendingUpgrade(a.pendingUpgradePath)
+	if err != nil {
+		nlog.Core().Warn("agent: load pending upgrade failed", "error", err)
+		return nil
+	}
+	if pending == nil || pending.TargetVersion == "" || pending.TargetVersion != currentVersion {
+		return nil
+	}
+	if err := ClearPendingUpgrade(a.pendingUpgradePath); err != nil {
+		nlog.Core().Warn("agent: clear pending upgrade failed", "error", err)
+		return nil
+	}
+	return &panel.AgentAck{
+		RequestID:      pending.RequestID,
+		Action:         ActionUpgrade,
+		Status:         "succeeded",
+		Message:        "upgrade verified; target version is running",
+		CurrentVersion: currentVersion,
+		TargetVersion:  pending.TargetVersion,
+	}
 }
 
 // releaseAssetName matches the CI release artifact naming: cbnode-<goos>-<goarch>

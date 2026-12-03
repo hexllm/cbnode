@@ -519,8 +519,26 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 	mailbox.Apply(translated)
 }
 
+// reportPendingUpgrade sends the terminal ack for a binary replacement once
+// the restarted process has a live WS session. A version mismatch leaves the
+// marker for manual inspection and returns silently.
+func (o *Orchestrator) reportPendingUpgrade() {
+	o.mu.Lock()
+	ops, ws := o.agentOps, o.ws
+	o.mu.Unlock()
+	if ops == nil || ws == nil {
+		return
+	}
+	if ack := ops.ReportPendingUpgrade(o.version); ack != nil {
+		ws.SendAgentAck(*ack, 2*time.Second)
+	}
+}
+
 // onWSStatus broadcasts WS connectivity changes to all registered nodes.
 func (o *Orchestrator) onWSStatus(status panel.WSStatusChange) {
+	if status.Connected {
+		o.reportPendingUpgrade()
+	}
 	change := controlplane.StatusChange{Connected: status.Connected}
 	o.eventsMu.RLock()
 	defer o.eventsMu.RUnlock()

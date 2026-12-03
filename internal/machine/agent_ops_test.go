@@ -19,8 +19,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -161,6 +163,7 @@ func newTestOps(t *testing.T, ws *panel.WSClient, version string, exits chan int
 	a.probeEgressURL = "http://127.0.0.1:1/trace"
 	a.probeSites = nil
 	a.hostLockPath = filepath.Join(dir, "cbnode-maintenance.lock")
+	a.pendingUpgradePath = filepath.Join(dir, "upgrade-pending.json")
 	return a
 }
 
@@ -375,6 +378,91 @@ func TestAgentOps_SysinfoMissingUptime(t *testing.T) {
 		t.Errorf("sysinfo output missing unknown uptime:\n%s", ack.Output)
 	}
 	assertNoExit(t, exits)
+}
+
+// ─── request-id dedupe / ack replay ─────────────────────────────────────────
+
+func TestAgentOps_DuplicateRequestIDReplaysAck(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	var calls int32
+	a.collectResources = func() (uint64, uint64, uint64, uint64) {
+		atomic.AddInt32(&calls, 1)
+		return 1, 2, 3, 4
+	}
+
+	req := AgentOpRequest{RequestID: "req-dedupe", Action: "sysinfo"}
+	a.HandleOp(req)
+	a.HandleOp(req)
+
+	acks := rec.wait(t, 2)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("sysinfo handler ran %d times for one request ID, want 1", got)
+	}
+	if !reflect.DeepEqual(acks[0], acks[1]) {
+		t.Fatalf("replayed ack differs from original:\nfirst=%+v\nsecond=%+v", acks[0], acks[1])
+	}
+	if acks[1].RequestID != req.RequestID || acks[1].Status != "succeeded" {
+		t.Fatalf("replayed ack = %+v, want request-id/succeeded", acks[1])
+	}
+	assertNoExit(t, exits)
+}
+
+func TestAgentOps_EmptyRequestIDStillRuns(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	var calls int32
+	a.collectResources = func() (uint64, uint64, uint64, uint64) {
+		atomic.AddInt32(&calls, 1)
+		return 1, 2, 3, 4
+	}
+
+	a.HandleOp(AgentOpRequest{Action: "sysinfo"})
+	a.HandleOp(AgentOpRequest{Action: "sysinfo"})
+
+	acks := rec.wait(t, 2)
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("sysinfo handler ran %d times without a request ID, want 2", got)
+	}
+	for i, ack := range acks {
+		if ack.RequestID != "" {
+			t.Fatalf("ack[%d] request ID = %q, want empty", i, ack.RequestID)
+		}
+	}
+	a.ackMu.Lock()
+	cached := len(a.opAcks)
+	a.ackMu.Unlock()
+	if cached != 0 {
+		t.Fatalf("empty request IDs cached %d acks, want 0", cached)
+	}
+	assertNoExit(t, exits)
+}
+
+func TestAgentOps_AckCacheBounded(t *testing.T) {
+	a := NewAgentOps(nil, "v1.0.0")
+	for i := 0; i < maxAgentOpAcks+3; i++ {
+		a.sendAck(panel.AgentAck{
+			RequestID: fmt.Sprintf("req-%d", i), Action: "sysinfo", Status: "succeeded",
+		})
+	}
+
+	a.ackMu.Lock()
+	defer a.ackMu.Unlock()
+	if len(a.opAcks) != maxAgentOpAcks || len(a.opAckOrder) != maxAgentOpAcks {
+		t.Fatalf("ack cache size = %d/%d, want %d/%d", len(a.opAcks), len(a.opAckOrder), maxAgentOpAcks, maxAgentOpAcks)
+	}
+	if _, ok := a.opAcks["req-0"]; ok {
+		t.Error("oldest ack was not evicted")
+	}
+	if _, ok := a.opAcks[fmt.Sprintf("req-%d", maxAgentOpAcks+2)]; !ok {
+		t.Error("newest ack is missing")
+	}
 }
 
 func TestAgentOps_Logs(t *testing.T) {
@@ -721,8 +809,16 @@ func TestAgentOps_UpgradeSuccess(t *testing.T) {
 				t.Fatalf("first upgrade ack = %+v, want running", acks[0])
 			}
 			final := acks[1]
-			if final.Status != "succeeded" || final.TargetVersion != "v2.0.0" || final.CurrentVersion != "v1.0.0" {
-				t.Fatalf("upgrade ack = %+v, want succeeded v1.0.0 -> v2.0.0", final)
+			if final.Status != "accepted" || final.TargetVersion != "v2.0.0" ||
+				final.CurrentVersion != "v1.0.0" || final.Message != "binary replaced; restarting to verify" {
+				t.Fatalf("upgrade ack = %+v, want accepted v1.0.0 -> v2.0.0", final)
+			}
+			if rec.find("req-1", "succeeded") != nil {
+				t.Fatal("upgrade must not report succeeded before the new version starts")
+			}
+			pending, err := LoadPendingUpgrade(a.pendingUpgradePath)
+			if err != nil || pending == nil || pending.TargetVersion != "v2.0.0" {
+				t.Fatalf("pending upgrade = %+v err=%v, want target v2.0.0", pending, err)
 			}
 			assertExitZero(t, exits)
 
@@ -751,6 +847,45 @@ func TestAgentOps_UpgradeSuccess(t *testing.T) {
 	}
 }
 
+func TestAgentOps_UpgradeReportsAcceptedNotSucceeded(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	exePath, _ := a.executablePath()
+	newBin := []byte("new-binary-v2")
+
+	gh := fakeReleaseServer(t, newBin, newBin, false, nil, nil)
+	defer gh.Close()
+	a.apiBase = gh.URL
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-accepted", Action: "upgrade"})
+
+	acks := rec.wait(t, 2)
+	if acks[0].Status != "running" {
+		t.Fatalf("first upgrade ack = %+v, want running", acks[0])
+	}
+	final := acks[1]
+	if final.Status != "accepted" || final.TargetVersion != "v2.0.0" ||
+		final.Message != "binary replaced; restarting to verify" {
+		t.Fatalf("upgrade ack = %+v, want accepted/v2.0.0", final)
+	}
+	if rec.find("req-accepted", "succeeded") != nil {
+		t.Fatal("replaced binary must not be reported as succeeded before restart verification")
+	}
+	pending, err := LoadPendingUpgrade(a.pendingUpgradePath)
+	if err != nil || pending == nil {
+		t.Fatalf("pending upgrade = %+v err=%v, want a marker", pending, err)
+	}
+	if pending.RequestID != "req-accepted" || pending.TargetVersion != "v2.0.0" || pending.StartedAt.IsZero() {
+		t.Fatalf("pending upgrade = %+v, want request-id/accepted/v2.0.0/started-at", pending)
+	}
+	assertExitZero(t, exits)
+	if got, err := os.ReadFile(exePath); err != nil || string(got) != string(newBin) {
+		t.Fatalf("replaced binary = %q err=%v, want %q", got, err, newBin)
+	}
+}
+
 func TestAgentOps_UpgradeChecksumMismatch(t *testing.T) {
 	rec := &ackRecorder{}
 	ws := newConnectedWS(t, rec)
@@ -775,6 +910,9 @@ func TestAgentOps_UpgradeChecksumMismatch(t *testing.T) {
 	got, _ := os.ReadFile(exePath)
 	if string(got) != "old-binary" {
 		t.Fatalf("original binary must survive checksum failure: %q", got)
+	}
+	if pending, err := LoadPendingUpgrade(a.pendingUpgradePath); err != nil || pending != nil {
+		t.Fatalf("checksum failure wrote pending upgrade %+v (err=%v)", pending, err)
 	}
 	assertNoUpgradeTempFiles(t, filepath.Dir(exePath))
 }
@@ -803,6 +941,9 @@ func TestAgentOps_UpgradeMissingChecksumsAsset(t *testing.T) {
 	got, _ := os.ReadFile(exePath)
 	if string(got) != "old-binary" {
 		t.Fatalf("original binary must survive: %q", got)
+	}
+	if pending, err := LoadPendingUpgrade(a.pendingUpgradePath); err != nil || pending != nil {
+		t.Fatalf("checksum lookup failure wrote pending upgrade %+v (err=%v)", pending, err)
 	}
 }
 
