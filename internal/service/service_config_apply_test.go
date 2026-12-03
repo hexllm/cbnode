@@ -2,11 +2,21 @@ package service
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/hexllm/cbnode/internal/cert"
 	"github.com/hexllm/cbnode/internal/config"
 	"github.com/hexllm/cbnode/internal/controlplane"
 	"github.com/hexllm/cbnode/internal/kernel"
@@ -896,5 +906,194 @@ func TestRequiresLocalTLS(t *testing.T) {
 		if got := requiresLocalTLS(tc.spec); got != tc.want {
 			t.Errorf("requiresLocalTLS(%+v) = %v, want %v", tc.spec, got, tc.want)
 		}
+	}
+}
+
+// writeFileCertForTest writes a self-signed certificate/key pair for domain
+// under dir. The serial makes the two test images distinguishable even when
+// callers only compare PEM material.
+func writeFileCertForTest(t *testing.T, dir, domain string, serial int64) (certFile, keyFile string, certPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(serial),
+		Subject:      pkix.Name{CommonName: domain},
+		DNSNames:     []string{domain},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	certFile = filepath.Join(dir, "cert.pem")
+	keyFile = filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	return certFile, keyFile, certPEM
+}
+
+// A successful cert override followed by a kernel apply failure must restore
+// both the manager's material and the service config, not only lastConfig.
+func TestConfigApplyRollsBackCertOverrideWhenKernelFails(t *testing.T) {
+	ctx := context.Background()
+	certA, keyA, pemA := writeFileCertForTest(t, t.TempDir(), "a.example", 1)
+	certB, keyB, _ := writeFileCertForTest(t, t.TempDir(), "b.example", 2)
+	certCfgA := config.CertConfig{CertMode: "file", CertFile: certA, KeyFile: keyA, CertDir: t.TempDir()}
+
+	certMgr := cert.NewManager(certCfgA)
+	if err := certMgr.Start(ctx); err != nil {
+		t.Fatalf("start cert manager: %v", err)
+	}
+	if got := certMgr.TLSCert().CertPEM; string(got) != string(pemA) {
+		t.Fatal("test setup: cert manager did not load certificate A")
+	}
+
+	k := &fakeKernel{running: true, reloadErr: kernel.ErrRolledBack}
+	s := newTestService(k)
+	s.cert = certMgr
+	s.cfg = &config.Config{Cert: certCfgA}
+	s.cfg.Kernel.LogLevel = "info"
+	oldCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 1}
+	s.lastConfig = oldCfg
+	s.lastConfigHash = computeConfigHash(oldCfg)
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+
+	newCfg := &model.NodeSpec{
+		Protocol:       "shadowsocks",
+		ServerPort:     1,
+		KernelLogLevel: "debug",
+		CertConfig:     &config.CertConfig{CertMode: "file", CertFile: certB, KeyFile: keyB},
+	}
+	if s.applyConfigSnapshot(ctx, newCfg, computeConfigHash(newCfg)) {
+		t.Fatal("kernel reload failure must fail the config snapshot")
+	}
+	if k.reloadCalls != 1 {
+		t.Fatalf("test setup: expected one Reload call, got %d", k.reloadCalls)
+	}
+	if s.cfg.Cert.CertMode != "file" || s.cfg.Cert.CertFile != certA ||
+		s.cfg.Cert.KeyFile != keyA || s.cfg.Cert.CertDir != certCfgA.CertDir {
+		t.Fatalf("service cert config was not rolled back: %+v", s.cfg.Cert)
+	}
+	if got := s.cert.TLSCert().CertPEM; string(got) != string(pemA) {
+		t.Fatal("cert manager still serves certificate B after rollback")
+	}
+	if s.cfg.Kernel.LogLevel != "info" || k.logLevel != "info" {
+		t.Fatalf("kernel log level not rolled back: service=%q kernel=%q", s.cfg.Kernel.LogLevel, k.logLevel)
+	}
+	if s.lastConfig != oldCfg || s.lastConfigHash != computeConfigHash(oldCfg) {
+		t.Fatal("lastConfig/lastConfigHash were not rolled back")
+	}
+}
+
+// The rollback must not run on the success path: certificate B stays active.
+func TestConfigApplyKeepsCertOverrideOnSuccess(t *testing.T) {
+	ctx := context.Background()
+	certA, keyA, _ := writeFileCertForTest(t, t.TempDir(), "a.example", 1)
+	certB, keyB, pemB := writeFileCertForTest(t, t.TempDir(), "b.example", 2)
+	certCfgA := config.CertConfig{CertMode: "file", CertFile: certA, KeyFile: keyA, CertDir: t.TempDir()}
+
+	certMgr := cert.NewManager(certCfgA)
+	if err := certMgr.Start(ctx); err != nil {
+		t.Fatalf("start cert manager: %v", err)
+	}
+
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.cert = certMgr
+	s.cfg = &config.Config{Cert: certCfgA}
+	s.cfg.Kernel.LogLevel = "info"
+	oldCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 1}
+	s.lastConfig = oldCfg
+	s.lastConfigHash = computeConfigHash(oldCfg)
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+
+	newCfg := &model.NodeSpec{
+		Protocol:       "shadowsocks",
+		ServerPort:     1,
+		KernelLogLevel: "debug",
+		CertConfig:     &config.CertConfig{CertMode: "file", CertFile: certB, KeyFile: keyB},
+	}
+	if !s.applyConfigSnapshot(ctx, newCfg, computeConfigHash(newCfg)) {
+		t.Fatal("successful kernel reload must keep the config snapshot")
+	}
+	if s.cfg.Cert.CertFile != certB || s.cfg.Cert.KeyFile != keyB {
+		t.Fatalf("cert override was not kept on success: %+v", s.cfg.Cert)
+	}
+	if got := s.cert.TLSCert().CertPEM; string(got) != string(pemB) {
+		t.Fatal("cert manager did not keep certificate B on success")
+	}
+	if s.cfg.Kernel.LogLevel != "debug" || k.logLevel != "debug" {
+		t.Fatalf("kernel log level not applied: service=%q kernel=%q", s.cfg.Kernel.LogLevel, k.logLevel)
+	}
+	if s.lastConfig != newCfg || s.lastConfigHash != computeConfigHash(newCfg) {
+		t.Fatal("successful apply did not commit lastConfig/lastConfigHash")
+	}
+}
+
+// If restoring the previous certificate itself fails, the service must not
+// pretend the old config is active, and the log level rollback must still run.
+func TestConfigApplyCertRollbackFailureStillRestoresLogLevel(t *testing.T) {
+	ctx := context.Background()
+	certA, keyA, _ := writeFileCertForTest(t, t.TempDir(), "a.example", 1)
+	certB, keyB, pemB := writeFileCertForTest(t, t.TempDir(), "b.example", 2)
+	certCfgA := config.CertConfig{CertMode: "file", CertFile: certA, KeyFile: keyA, CertDir: t.TempDir()}
+
+	certMgr := cert.NewManager(certCfgA)
+	if err := certMgr.Start(ctx); err != nil {
+		t.Fatalf("start cert manager: %v", err)
+	}
+	// The manager already holds A in memory; a later rollback must fail while
+	// trying to reload A from disk.
+	if err := os.Remove(certA); err != nil {
+		t.Fatalf("remove certificate A: %v", err)
+	}
+
+	k := &fakeKernel{running: true, reloadErr: kernel.ErrRolledBack}
+	s := newTestService(k)
+	s.cert = certMgr
+	s.cfg = &config.Config{Cert: certCfgA}
+	s.cfg.Kernel.LogLevel = "info"
+	oldCfg := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 1}
+	s.lastConfig = oldCfg
+	s.lastConfigHash = computeConfigHash(oldCfg)
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+
+	newCfg := &model.NodeSpec{
+		Protocol:       "shadowsocks",
+		ServerPort:     1,
+		KernelLogLevel: "debug",
+		CertConfig:     &config.CertConfig{CertMode: "file", CertFile: certB, KeyFile: keyB},
+	}
+	if s.applyConfigSnapshot(ctx, newCfg, computeConfigHash(newCfg)) {
+		t.Fatal("kernel reload failure must fail the config snapshot")
+	}
+	if s.cfg.Cert.CertFile != certB || s.cfg.Cert.KeyFile != keyB {
+		t.Fatalf("failed cert restore must keep the new config, not claim the old one: %+v", s.cfg.Cert)
+	}
+	if got := s.cert.TLSCert().CertPEM; string(got) != string(pemB) {
+		t.Fatal("cert manager state and service config diverged after a failed restore")
+	}
+	if s.cfg.Kernel.LogLevel != "info" || k.logLevel != "info" {
+		t.Fatalf("log level rollback was skipped after cert restore failure: service=%q kernel=%q", s.cfg.Kernel.LogLevel, k.logLevel)
+	}
+	if s.lastConfig != oldCfg || s.lastConfigHash != computeConfigHash(oldCfg) {
+		t.Fatal("lastConfig/lastConfigHash were not rolled back")
 	}
 }

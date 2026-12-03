@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"maps"
 	"time"
 
+	"github.com/hexllm/cbnode/internal/config"
 	"github.com/hexllm/cbnode/internal/model"
 	"github.com/hexllm/cbnode/internal/nlog"
 )
@@ -308,6 +310,7 @@ func (s *Service) applyConfigSnapshot(ctx context.Context, cfg *model.NodeSpec, 
 		return false
 	}
 	prevLevel := s.cfg.Kernel.LogLevel
+	prevCertCfg := s.cfg.Cert
 	restoreLogLevel := func() {
 		if s.cfg.Kernel.LogLevel != prevLevel {
 			s.cfg.Kernel.LogLevel = prevLevel
@@ -333,8 +336,37 @@ func (s *Service) applyConfigSnapshot(ctx context.Context, cfg *model.NodeSpec, 
 	s.lastConfig = prevConfig
 	s.metricsMu.Unlock()
 	s.lastConfigHash, s.nodeLog = prevHash, prevLog
+	// A successful override may already have replaced the manager's material.
+	// Restore it first, then the log level. Both run even when the certificate
+	// rollback fails; on failure the service config keeps the new value because
+	// that is the state the manager was left in.
+	if !sameCertConfig(s.cfg.Cert, prevCertCfg) {
+		if _, err := s.cert.Reconfigure(ctx, prevCertCfg); err != nil {
+			nlog.Core().Error("failed to restore previous cert config after config apply failure; keeping current certificate", "error", err)
+		} else {
+			s.cfg.Cert = prevCertCfg
+		}
+	}
 	restoreLogLevel()
 	return false
+}
+
+// sameCertConfig compares two CertConfig values. CertConfig contains a map
+// (DNSEnv), so the struct is not directly comparable, but every field matters
+// when deciding whether a cert override needs to be rolled back.
+func sameCertConfig(a, b config.CertConfig) bool {
+	return a.AutoTLS == b.AutoTLS &&
+		a.Domain == b.Domain &&
+		a.Email == b.Email &&
+		a.CertFile == b.CertFile &&
+		a.KeyFile == b.KeyFile &&
+		a.CertDir == b.CertDir &&
+		a.HTTPPort == b.HTTPPort &&
+		a.CertMode == b.CertMode &&
+		a.DNSProvider == b.DNSProvider &&
+		maps.Equal(a.DNSEnv, b.DNSEnv) &&
+		a.CertContent == b.CertContent &&
+		a.KeyContent == b.KeyContent
 }
 
 // retainAuthorizedUsers keeps only still-authorized (ID, UUID) pairs with
