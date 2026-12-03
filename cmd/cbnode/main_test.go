@@ -2,7 +2,9 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -158,5 +160,116 @@ func TestWaitAgentShutdownTimeout(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("shutdown timeout did not force exit")
+	}
+}
+
+// clearConfigEnv removes environment overrides that config.Load applies, so a
+// test's temporary config file is the only source of configuration.
+func clearConfigEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"apiHost", "API_HOST",
+		"machineID", "MACHINE_ID",
+		"machineToken", "MACHINE_TOKEN",
+		"certFile", "CERT_FILE",
+		"keyFile", "KEY_FILE",
+		"domain", "DOMAIN",
+		"logLevel", "LOG_LEVEL",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
+// TestReloadRereadsConfigBeforeTakeover covers the watcher-stop/restart gap: a
+// valid save made while the old watcher is stopped must win over the pending
+// config, an invalid save must fall back to the pending config with an error,
+// and an equivalent file must leave the pending config untouched.
+func TestReloadRereadsConfigBeforeTakeover(t *testing.T) {
+	clearConfigEnv(t)
+
+	const baseConfig = `panel:
+  url: "https://panel.example.com"
+machine:
+  machine_id: 7
+  token: "pending-token"
+log:
+  level: info
+`
+	const newerConfig = `panel:
+  url: "https://panel-new.example.com"
+machine:
+  machine_id: 7
+  token: "pending-token"
+log:
+  level: info
+`
+
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte(baseConfig), 0o600); err != nil {
+		t.Fatalf("write pending config: %v", err)
+	}
+	pending, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load pending config: %v", err)
+	}
+
+	cases := []struct {
+		name        string
+		content     string
+		wantUpdated bool
+		wantErr     string
+		wantPanel   string
+	}{
+		{
+			name:        "newer valid file wins",
+			content:     newerConfig,
+			wantUpdated: true,
+			wantPanel:   "https://panel-new.example.com",
+		},
+		{
+			name:        "invalid file keeps pending",
+			content:     "panel: [unterminated\n",
+			wantUpdated: false,
+			wantErr:     "reread config before takeover",
+			wantPanel:   pending.Panel.URL,
+		},
+		{
+			name:        "equivalent file keeps pending",
+			content:     baseConfig,
+			wantUpdated: false,
+			wantPanel:   pending.Panel.URL,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			got, updated, err := rereadConfigBeforeTakeover(path, pending)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want containing %q", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if updated != tc.wantUpdated {
+				t.Fatalf("updated = %v, want %v", updated, tc.wantUpdated)
+			}
+			if got == nil {
+				t.Fatal("returned nil config")
+			}
+			if got.Panel.URL != tc.wantPanel {
+				t.Fatalf("panel.url = %q, want %q", got.Panel.URL, tc.wantPanel)
+			}
+			if !tc.wantUpdated && got != pending {
+				t.Fatal("expected the pending config to be returned unchanged")
+			}
+			if tc.wantUpdated && got == pending {
+				t.Fatal("expected the reread config to replace the pending config")
+			}
+		})
 	}
 }

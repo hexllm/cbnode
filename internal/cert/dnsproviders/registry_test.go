@@ -1,37 +1,22 @@
 package dnsproviders
 
 import (
-	"strings"
+	"sort"
 	"testing"
 )
 
-// TestRegistryHasCloudflare verifies that the only shipped provider
-// (Cloudflare) is registered with its canonical name and alias. The registry
-// framework is kept generic so additional providers can be re-added later by
-// dropping a new file into this package.
-func TestRegistryHasCloudflare(t *testing.T) {
-	cases := map[string][]string{
-		"cloudflare": {"cf"},
-	}
-	for canonical, aliases := range cases {
-		if _, ok := Get(canonical); !ok {
-			t.Errorf("provider %q not registered", canonical)
-		}
-		// case-insensitive lookup must work
-		if _, ok := Get(strings.ToUpper(canonical)); !ok {
-			t.Errorf("provider %q not found case-insensitively", canonical)
-		}
-		for _, a := range aliases {
-			if _, ok := Get(a); !ok {
-				t.Errorf("alias %q for %q not registered", a, canonical)
-			}
+// TestRegistryCloudflareOnly verifies the shipped registry end to end: init
+// registers Cloudflare under its canonical name and alias, lookups are
+// case-insensitive, removed/unknown names are rejected, and CanonicalNames
+// exposes exactly the one canonical provider in sorted order. The registry
+// framework stays generic so additional providers can be re-added later.
+func TestRegistryCloudflareOnly(t *testing.T) {
+	for _, name := range []string{"cloudflare", "cf", "CLOUDFLARE", "Cf"} {
+		if p, ok := Get(name); !ok || p == nil {
+			t.Errorf("Get(%q) = %v, %v; want registered provider", name, p, ok)
 		}
 	}
-}
 
-// TestRegistryOnlyCloudflare ensures the other 20 providers were removed and
-// no accidental registrations remain.
-func TestRegistryOnlyCloudflare(t *testing.T) {
 	removed := []string{
 		"alidns", "aliyun", "tencentcloud", "tencent", "route53", "aws",
 		"godaddy", "namecheap", "namesilo", "digitalocean", "do", "linode",
@@ -44,14 +29,16 @@ func TestRegistryOnlyCloudflare(t *testing.T) {
 			t.Errorf("provider %q should have been removed", name)
 		}
 	}
-	if got := CanonicalNames(); len(got) != 1 || got[0] != "cloudflare" {
-		t.Errorf("CanonicalNames: got %v, want [cloudflare]", got)
-	}
-}
-
-func TestRegistryRejectsUnknown(t *testing.T) {
 	if _, ok := Get("definitely-not-a-real-provider"); ok {
 		t.Fatal("Get returned ok for unknown provider")
+	}
+
+	names := CanonicalNames()
+	if len(names) != 1 || names[0] != "cloudflare" {
+		t.Errorf("CanonicalNames() = %v, want [cloudflare]", names)
+	}
+	if !sort.StringsAreSorted(names) {
+		t.Errorf("CanonicalNames() = %v, want sorted", names)
 	}
 }
 
@@ -89,12 +76,5 @@ func TestCloudflareBuild(t *testing.T) {
 				t.Fatal("Build returned nil provider")
 			}
 		})
-	}
-}
-
-func TestCanonicalNamesSorted(t *testing.T) {
-	names := CanonicalNames()
-	if len(names) != 1 || names[0] != "cloudflare" {
-		t.Fatalf("CanonicalNames = %v, want [cloudflare]", names)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"reflect"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -188,6 +189,21 @@ func runWithReload(initial *config.Config, configPath string) {
 			watcher.Stop()
 		}
 
+		// The old watcher is stopped before the new one exists, so events for
+		// saves made in that window are never delivered. Read the file once
+		// more so the restart uses the latest valid config instead of a stale
+		// pending one. A failed read is not fatal: keep the pending config and
+		// let the host fix the file before the next change.
+		if newCfg != nil && !stopping.Load() {
+			latest, updated, err := rereadConfigBeforeTakeover(configPath, newCfg)
+			if err != nil {
+				nlog.Core().Error("config reread before restart failed, keeping pending config", "path", configPath, "error", err)
+			} else if updated {
+				nlog.Core().Info("config changed during restart, using reread config")
+				newCfg = latest
+			}
+		}
+
 		// Consume a termination signal that was delivered between the select
 		// above and this decision point: it must never be followed by a new
 		// agent start.
@@ -214,6 +230,26 @@ func runWithReload(initial *config.Config, configPath string) {
 		cfg = newCfg
 		nlog.Core().Info("reload complete, machine agent restarting with new config")
 	}
+}
+
+// rereadConfigBeforeTakeover performs one final read after the old config
+// watcher has been stopped. Events are not delivered while the old watcher is
+// stopped and the new one has not started, so a save in that window would
+// otherwise be lost until the next change. It returns pending unchanged when
+// the file is equivalent, the freshly loaded config when the file differs, and
+// pending plus a descriptive error when the file cannot be loaded.
+func rereadConfigBeforeTakeover(path string, pending *config.Config) (*config.Config, bool, error) {
+	latest, err := config.Load(path)
+	if err != nil {
+		return pending, false, fmt.Errorf("reread config before takeover (%s): %w", path, err)
+	}
+	if pending == nil {
+		return latest, true, nil
+	}
+	if reflect.DeepEqual(latest, pending) {
+		return pending, false, nil
+	}
+	return latest, true, nil
 }
 
 // waitAgentShutdown waits for the current agent goroutine to exit while also
