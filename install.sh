@@ -754,6 +754,12 @@ stop_existing_service() {
 }
 
 install_staged_files() {
+    # A binary-only refresh must keep the existing unit, credentials and
+    # enablement state. Refuse when there is no unit to keep.
+    if [ "$REFRESH_BINARY_ONLY" -eq 1 ] && [ ! -f "$SERVICE_PATH" ]; then
+        log_error "binary refresh requires an installed unit: ${SERVICE_PATH}"
+        return 1
+    fi
     # From here on this run owns the unit/binary paths; a later failure must
     # stop what it started even on a first install.
     SERVICE_TOUCHED=1
@@ -772,9 +778,15 @@ install_staged_files() {
             fi
             ;;
     esac
-    install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
+    if [ "$REFRESH_BINARY_ONLY" -eq 0 ]; then
+        install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
+    else
+        log_info "Refreshing binary only; existing systemd unit kept"
+    fi
     systemctl daemon-reload
-    systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
+    if [ "$REFRESH_BINARY_ONLY" -eq 0 ]; then
+        systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
+    fi
 }
 
 wait_for_health() {
