@@ -17,7 +17,7 @@ func TestProcess_InitialTraffic(t *testing.T) {
 	}
 	tr.Process(cumTraffic, aliveIPs, 2)
 
-	flushed := tr.FlushTraffic()
+	flushed := tr.FlushTrafficBatch().Traffic
 	if flushed[1] != [2]int64{100, 200} {
 		t.Errorf("user 1 traffic: got %v", flushed[1])
 	}
@@ -35,7 +35,7 @@ func TestProcess_DeltaCalculation(t *testing.T) {
 	// Second tick — counters advanced
 	tr.Process(map[int][2]int64{1: {300, 500}}, nil, 1)
 
-	flushed := tr.FlushTraffic()
+	flushed := tr.FlushTrafficBatch().Traffic
 	// Total: first tick 100/200 + delta 200/300 = 300/500
 	if flushed[1] != [2]int64{300, 500} {
 		t.Errorf("accumulated: got %v, want [300,500]", flushed[1])
@@ -47,12 +47,12 @@ func TestProcess_CounterReset(t *testing.T) {
 
 	// First tick with high counters
 	tr.Process(map[int][2]int64{1: {1000, 2000}}, nil, 1)
-	tr.FlushTraffic() // clear accumulator
+	tr.FlushTrafficBatch() // clear accumulator
 
 	// Counter reset (new value < old value) — treat as fresh
 	tr.Process(map[int][2]int64{1: {50, 80}}, nil, 1)
 
-	flushed := tr.FlushTraffic()
+	flushed := tr.FlushTrafficBatch().Traffic
 	if flushed[1] != [2]int64{50, 80} {
 		t.Errorf("counter reset: got %v, want [50,80]", flushed[1])
 	}
@@ -70,7 +70,7 @@ func TestProcess_UserDisappears(t *testing.T) {
 	// Tick 3: user reappears — should count full bytes (treated as new)
 	tr.Process(map[int][2]int64{1: {50, 30}}, nil, 1)
 
-	flushed := tr.FlushTraffic()
+	flushed := tr.FlushTrafficBatch().Traffic
 	// First tick: 100/200, tick 2: 0, tick 3: 50/30 = total 150/230
 	if flushed[1] != [2]int64{150, 230} {
 		t.Errorf("after disappear: got %v, want [150,230]", flushed[1])
@@ -81,7 +81,7 @@ func TestProcess_ZeroTraffic(t *testing.T) {
 	tr := New()
 	tr.Process(map[int][2]int64{}, nil, 0)
 
-	if flushed := tr.FlushTraffic(); len(flushed) != 0 {
+	if flushed := tr.FlushTrafficBatch().Traffic; len(flushed) != 0 {
 		t.Errorf("expected no traffic for empty input, got %v", flushed)
 	}
 }
@@ -93,7 +93,7 @@ func TestFlushTraffic(t *testing.T) {
 		2: {50, 80},
 	}, nil, 2)
 
-	flushed := tr.FlushTraffic()
+	flushed := tr.FlushTrafficBatch().Traffic
 	if flushed[1] != [2]int64{100, 200} {
 		t.Errorf("flushed user 1: got %v", flushed[1])
 	}
@@ -102,7 +102,7 @@ func TestFlushTraffic(t *testing.T) {
 	}
 
 	// After flush, should be empty
-	flushed2 := tr.FlushTraffic()
+	flushed2 := tr.FlushTrafficBatch().Traffic
 	if len(flushed2) != 0 {
 		t.Errorf("expected empty after second flush, got %v", flushed2)
 	}
@@ -112,10 +112,10 @@ func TestRestoreTraffic(t *testing.T) {
 	tr := New()
 	tr.Process(map[int][2]int64{1: {100, 200}}, nil, 1)
 
-	flushed := tr.FlushTraffic()
+	flushed := tr.FlushTrafficBatch().Traffic
 	tr.RestoreTraffic(flushed)
 
-	restored := tr.FlushTraffic()
+	restored := tr.FlushTrafficBatch().Traffic
 	if len(restored) == 0 {
 		t.Error("expected traffic after restore")
 	}
@@ -132,13 +132,13 @@ func TestRestoreTraffic_Additive(t *testing.T) {
 	tr.Process(map[int][2]int64{1: {200, 400}}, nil, 1)
 
 	// Flush and restore
-	first := tr.FlushTraffic()
+	first := tr.FlushTrafficBatch().Traffic
 	tr.RestoreTraffic(first)
 
 	// Generate additional traffic
 	tr.Process(map[int][2]int64{1: {250, 500}}, nil, 1)
 
-	final := tr.FlushTraffic()
+	final := tr.FlushTrafficBatch().Traffic
 	// Restored: 200/400 (initial 100/200 + delta 100/200) + new delta 50/100 = 250/500
 	if final[1][0] != 250 || final[1][1] != 500 {
 		t.Errorf("additive restore: got %v", final[1])
@@ -274,11 +274,11 @@ func TestProcess_NoTrafficDelta(t *testing.T) {
 	tr := New()
 
 	tr.Process(map[int][2]int64{1: {100, 200}}, nil, 1)
-	tr.FlushTraffic() // clear
+	tr.FlushTrafficBatch() // clear
 
 	// Same values — no delta
 	tr.Process(map[int][2]int64{1: {100, 200}}, nil, 1)
-	if flushed := tr.FlushTraffic(); len(flushed) != 0 {
+	if flushed := tr.FlushTrafficBatch().Traffic; len(flushed) != 0 {
 		t.Errorf("expected no traffic for zero delta, got %v", flushed)
 	}
 }
@@ -293,7 +293,7 @@ func TestTrafficAccumulation(t *testing.T) {
 	// Tick 3 (cumulative 350, 600 → delta 50, 100)
 	tr.Process(map[int][2]int64{1: {350, 600}}, nil, 1)
 
-	flushed := tr.FlushTraffic()
+	flushed := tr.FlushTrafficBatch().Traffic
 	// Total: 100+200+50 = 350 upload, 200+300+100 = 600 download
 	if flushed[1] != [2]int64{350, 600} {
 		t.Errorf("accumulated: got %v, want [350,600]", flushed[1])
@@ -362,7 +362,7 @@ func TestSpeedUsesActualInterval(t *testing.T) {
 func TestProcess_PrunesLastSeen(t *testing.T) {
 	tr := New()
 	tr.Process(map[int][2]int64{1: {100, 200}, 2: {50, 80}}, nil, 2)
-	tr.FlushTraffic()
+	tr.FlushTrafficBatch()
 
 	// User 2 was deleted from the kernel user set.
 	tr.Process(map[int][2]int64{1: {150, 250}}, nil, 1)

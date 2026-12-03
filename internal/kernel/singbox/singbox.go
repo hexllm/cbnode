@@ -45,7 +45,6 @@ type SingBox struct {
 
 	mu     sync.RWMutex
 	box    *box.Box
-	ctx    context.Context
 	cancel context.CancelFunc
 
 	// stopping is set under mu until the current and all retired boxes close.
@@ -71,10 +70,6 @@ type SingBox struct {
 	// deviceLimitFunc resolves a user UUID to (limit, hasLimit) for gate-keeping.
 	// Set once by SetDeviceLimitFunc and forwarded to every new ConnTracker.
 	deviceLimitFunc func(string) (int, bool)
-
-	// trackerRegistered prevents duplicate AppendTracker calls on the same
-	// Router instance during Reload. Reset to false on full restart.
-	trackerRegistered bool
 
 	// customHash fingerprints the outbounds + route rule_sets + custom_config
 	// content of the last full build. Reload compares against it: those
@@ -208,14 +203,12 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 			// and cannot loop, and IsRunning() never reports a dead box.
 			prevNodeConfig, prevUsers, prevTLS := s.nodeConfig, s.users, s.tls
 			s.box = nil
-			s.ctx = nil
 			s.cancel = nil
 			s.connTracker = nil
 			s.users = nil
 			s.nodeConfig = nil
 			s.tls = kernel.TLSCert{}
 			s.customHash = ""
-			s.trackerRegistered = false
 			if prevNodeConfig != nil {
 				nlog.Core().Error("sing-box: start failed, attempting rollback to previous config", "error", err)
 				if rbErr := s.startLocked(prevNodeConfig, prevUsers, prevTLS); rbErr != nil {
@@ -230,7 +223,6 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 
 	// New instance started successfully — swap state.
 	s.box = instance
-	s.ctx = ctx
 	s.cancel = cancel
 	s.users = users
 	s.nodeConfig = nodeConfig
@@ -239,8 +231,6 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 
 	// Fresh tracker on full restart, sharing only the node's device snapshot.
 	s.connTracker = s.initializeConnTracker(users)
-
-	s.trackerRegistered = false
 	s.registerTracker(ctx)
 
 	nlog.Core().Debug("sing-box started", "users", len(users))
@@ -357,13 +347,12 @@ func (s *SingBox) initializeConnTracker(users []model.UserSpec) *ConnTracker {
 	return tracker
 }
 
-// registerTracker wires the ConnTracker to the current Router exactly once.
-// The ConnTracker handles both byte counting and optional rate limiting
-// in a single wrapper, so no additional trackers are needed.
+// registerTracker wires the current ConnTracker to the Router of the newly
+// started instance. Each start creates a fresh Router and ConnTracker, so this
+// is called exactly once per instance. The ConnTracker handles both byte
+// counting and optional rate limiting in a single wrapper, so no additional
+// trackers are needed.
 func (s *SingBox) registerTracker(ctx context.Context) {
-	if s.trackerRegistered {
-		return
-	}
 	router := service.FromContext[adapter.Router](ctx)
 	if router == nil {
 		return
@@ -371,7 +360,6 @@ func (s *SingBox) registerTracker(ctx context.Context) {
 	if s.connTracker != nil {
 		router.AppendTracker(s.connTracker)
 	}
-	s.trackerRegistered = true
 }
 
 func (s *SingBox) Stop() {
@@ -392,14 +380,12 @@ func (s *SingBox) Stop() {
 	tracker := s.connTracker
 	remoteLists := s.remoteLists
 	s.box = nil
-	s.ctx = nil
 	s.cancel = nil
 	s.connTracker = nil
 	s.users = nil
 	s.nodeConfig = nil
 	s.tls = kernel.TLSCert{}
 	s.customHash = ""
-	s.trackerRegistered = false
 	s.remoteLists = nil
 	s.mu.Unlock()
 

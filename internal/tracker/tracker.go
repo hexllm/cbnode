@@ -50,7 +50,7 @@ type Tracker struct {
 	lastProcess time.Time
 
 	// pending accumulates deltas between flushes.
-	// Protected by mu — written by Process, drained by FlushTraffic.
+	// Protected by mu — written by Process, drained by FlushTrafficBatch.
 	pendingTraffic map[int][2]int64
 
 	// retryBatch holds an immutable failed traffic batch with its original
@@ -188,23 +188,18 @@ type ReportBatch struct {
 	ReportID string
 }
 
-// FlushTraffic returns accumulated per-user traffic and resets the pending buffer.
-// It also binds a stable report_id (see FlushTrafficBatch/PendingReportID).
-func (t *Tracker) FlushTraffic() map[int][2]int64 {
-	return t.flushTraffic(true).Traffic
-}
-
 // FlushTrafficBatch drains pending traffic and binds it to a stable report_id.
-// A retry after a failed Report (RestoreTraffic) keeps the same id until
+// A retry after a failed Report (RestoreTrafficBatch) keeps the same id until
 // CompleteTrafficReport is called for the successful attempt.
 func (t *Tracker) FlushTrafficBatch() ReportBatch {
-	return t.flushTraffic(true)
+	return t.flushTraffic()
 }
 
-func (t *Tracker) flushTraffic(withReportID bool) ReportBatch {
+// flushTraffic is the single batch implementation behind FlushTrafficBatch.
+func (t *Tracker) flushTraffic() ReportBatch {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if withReportID && t.retryBatch != nil {
+	if t.retryBatch != nil {
 		batch := *t.retryBatch
 		t.retryBatch = nil
 		return batch
@@ -212,7 +207,7 @@ func (t *Tracker) flushTraffic(withReportID bool) ReportBatch {
 	data := t.pendingTraffic
 	t.pendingTraffic = make(map[int][2]int64, len(data))
 	reportID := ""
-	if withReportID && len(data) > 0 {
+	if len(data) > 0 {
 		reportID = newTrafficReportID()
 	}
 	return ReportBatch{Traffic: data, ReportID: reportID}

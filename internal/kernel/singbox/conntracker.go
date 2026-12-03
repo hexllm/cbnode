@@ -491,47 +491,84 @@ func (c *trackedConn) currentLimiter() *rate.Limiter {
 	return c.speedLimit(c.uuid)
 }
 
-// waitRate applies a non-blocking rate check and, when tokens are missing,
-// waits at most until the reservation delay or ctx cancellation. n is clamped
-// to the limiter burst so ReserveN can never return InfDuration; a reservation
-// that is not OK is treated as allowed rather than blocking forever.
-func waitRate(ctx context.Context, lim *rate.Limiter, n int64) error {
+// reservedRate is a completed pre-write reservation. A short write settles it
+// against the bytes the underlying conn actually accepted.
+type reservedRate struct {
+	reservation *rate.Reservation
+	reservedAt  time.Time
+	tokens      int64
+}
+
+// reserveRate is waitRate's reservation-returning form for callers that may
+// need to refund an unused part of the charge. Waiting and cancellation are
+// identical to waitRate; a nil result means this I/O is not rate-limited.
+func reserveRate(ctx context.Context, lim *rate.Limiter, n int64) (*reservedRate, error) {
 	if lim == nil || n <= 0 {
-		return nil
+		return nil, nil
 	}
 	burst := int64(lim.Burst())
 	if burst > 0 && n > burst {
 		n = burst
 	}
 	if n <= 0 {
-		return nil
+		return nil, nil
 	}
 	now := time.Now()
-	if lim.AllowN(now, int(n)) {
-		return nil
-	}
 	resv := lim.ReserveN(now, int(n))
 	if !resv.OK() {
-		return nil
+		return nil, nil
 	}
 	delay := resv.Delay()
-	if delay <= 0 || delay >= rate.InfDuration {
-		// Zero delay means tokens are available. InfDuration (e.g. a zero
-		// rate) must never be waited on; treat it as allowed instead.
-		return nil
+	if delay >= rate.InfDuration {
+		// InfDuration (e.g. a zero rate) must never be waited on and leaves no
+		// usable reservation to refund; treat it as allowed instead.
+		return nil, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if delay > 0 {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			resv.Cancel()
+			return nil, ctx.Err()
+		}
 	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		resv.Cancel()
-		return ctx.Err()
+	return &reservedRate{reservation: resv, reservedAt: now, tokens: n}, nil
+}
+
+// settle charges only the bytes that were actually written and returns the
+// rest of the reservation to the limiter. CancelAt must use the reservation's
+// scheduled time: once that time has passed, Cancel is a no-op because the
+// bucket already considers the tokens spent.
+func (r *reservedRate) settle(lim *rate.Limiter, written int64) {
+	if r == nil || lim == nil || r.reservation == nil {
+		return
 	}
+	if written < 0 {
+		written = 0
+	}
+	if written >= r.tokens {
+		return
+	}
+	due := r.reservedAt.Add(r.reservation.DelayFrom(r.reservedAt))
+	r.reservation.CancelAt(due)
+	if written > 0 {
+		_ = lim.ReserveN(time.Now(), int(written))
+	}
+}
+
+// waitRate applies a non-blocking rate check and, when tokens are missing,
+// waits at most until the reservation delay or ctx cancellation. n is clamped
+// to the limiter burst so ReserveN can never return InfDuration; a reservation
+// that is not OK is treated as allowed rather than blocking forever. It is for
+// callers that never refund; Write uses reserveRate so short writes settle.
+func waitRate(ctx context.Context, lim *rate.Limiter, n int64) error {
+	_, err := reserveRate(ctx, lim, n)
+	return err
 }
 
 func (c *trackedConn) Read(b []byte) (int, error) {
@@ -549,13 +586,17 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 
 func (c *trackedConn) Write(b []byte) (int, error) {
 	// Apply rate limiting before write. Do not truncate b to the burst: the
-	// caller expects all bytes to be written, and waitRate already clamps the
-	// accounting size internally.
-	if err := waitRate(c.ctx, c.currentLimiter(), int64(len(b))); err != nil {
+	// caller expects all bytes to be written, and reserveRate already clamps
+	// the accounting size internally. Keep the reservation so a short write
+	// can return the unwritten portion instead of charging bytes never sent.
+	lim := c.currentLimiter()
+	reserved, err := reserveRate(c.ctx, lim, int64(len(b)))
+	if err != nil {
 		return 0, err
 	}
 
 	n, err := c.Conn.Write(b)
+	reserved.settle(lim, int64(n))
 	if n > 0 && c.us != nil {
 		c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
 	}

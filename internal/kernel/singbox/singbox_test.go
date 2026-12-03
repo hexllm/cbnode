@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/hexllm/cbnode/internal/model"
 	"github.com/sagernet/sing-box/adapter"
 	singM "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 	"golang.org/x/time/rate"
 )
 
@@ -88,6 +90,22 @@ func (c *testConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
 func (c *testConn) SetDeadline(time.Time) error      { return nil }
 func (c *testConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *testConn) SetWriteDeadline(time.Time) error { return nil }
+
+// shortWriteConn deliberately accepts at most limit bytes per Write, like a
+// net.Conn that performs a short write without an error.
+type shortWriteConn struct {
+	testConn
+	limit int
+}
+
+func (c *shortWriteConn) Write(b []byte) (int, error) {
+	n := len(b)
+	if c.limit > 0 && n > c.limit {
+		n = c.limit
+	}
+	c.writes = append(c.writes, append([]byte(nil), b[:n]...))
+	return n, nil
+}
 
 func testInboundContext(uuid, ip string) adapter.InboundContext {
 	return adapter.InboundContext{
@@ -203,6 +221,62 @@ func TestConnTrackerDeviceGateIsAtomic(t *testing.T) {
 	}
 }
 
+// NODE-014: a fresh global snapshot must participate in the same limit as the
+// local IPs, while a missing/expired snapshot must fall back to the strict
+// local cap.
+func TestConnTrackerDeviceGateMergesGlobalSnapshot(t *testing.T) {
+	tracker := NewConnTracker()
+	tracker.SetUserMap(map[string]int{"uuid-1": 7})
+	tracker.SetDeviceLimitFunc(func(uuid string) (int, bool) {
+		if uuid == "uuid-1" {
+			return 2, true
+		}
+		return 0, false
+	})
+
+	sessionDone := make(chan struct{})
+	tracker.UpdateGlobalDevices(map[int][]string{7: {"198.51.100.1"}}, time.Now(), sessionDone)
+
+	// One local device plus one global device already fill the limit of two.
+	local := &testConn{}
+	localConn := tracker.RoutedConnection(context.Background(), local, testInboundContext("uuid-1", "192.0.2.1"), nil, nil)
+	if localConn == net.Conn(local) {
+		t.Fatal("expected the first local device to be admitted")
+	}
+	t.Cleanup(func() { _ = localConn.Close() })
+
+	// The source sorts after both existing IPs, so merging the global snapshot
+	// must reject it; a local-only count of one would have admitted it.
+	mergedRejected := &testConn{}
+	if got := tracker.RoutedConnection(context.Background(), mergedRejected, testInboundContext("uuid-1", "203.0.113.1"), nil, nil); got != net.Conn(mergedRejected) {
+		t.Fatal("expected a new device over the merged local+global limit to be rejected")
+	}
+	if !mergedRejected.closed {
+		t.Fatal("expected the merged-limit rejection to close the connection")
+	}
+
+	// End the panel session: the snapshot is invalid immediately and the gate
+	// must use the strict local cap. The local count is one, so the next device
+	// is admitted even though the stale snapshot still lists a second IP.
+	close(sessionDone)
+	fallback := &testConn{}
+	fallbackConn := tracker.RoutedConnection(context.Background(), fallback, testInboundContext("uuid-1", "203.0.113.2"), nil, nil)
+	if fallbackConn == net.Conn(fallback) {
+		t.Fatal("expected the stale snapshot to fall back to the local device count")
+	}
+	t.Cleanup(func() { _ = fallbackConn.Close() })
+
+	// Two local devices now fill the local cap; a third must be rejected
+	// without consulting any global state.
+	localCapped := &testConn{}
+	if got := tracker.RoutedConnection(context.Background(), localCapped, testInboundContext("uuid-1", "203.0.113.3"), nil, nil); got != net.Conn(localCapped) {
+		t.Fatal("expected a third local device to be rejected once the local cap is full")
+	}
+	if !localCapped.closed {
+		t.Fatal("expected the local-cap rejection to close the connection")
+	}
+}
+
 func TestConnTrackerLimitEnabledAfterConnect(t *testing.T) {
 	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
@@ -287,6 +361,66 @@ func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 	}
 }
 
+// NODE-015/NODE-016: Write reserves for len(b) before the underlying write. A
+// short write must refund the reserved-but-unwritten tokens so the same user's
+// next write is not delayed by a phantom charge.
+func TestConnTrackerShortWriteRefundsReservedTokens(t *testing.T) {
+	tracker := NewConnTracker()
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	lim := rate.NewLimiter(rate.Limit(4), 4)
+	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
+		if uuid == "uuid-1" {
+			return lim
+		}
+		return nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	base := &shortWriteConn{limit: 2}
+	conn := tracker.RoutedConnection(ctx, base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil).(*trackedConn)
+
+	// The burst covers the full four-byte request, but the conn accepts only
+	// two bytes, so two tokens must be returned to the bucket.
+	if n, err := conn.Write(make([]byte, 4)); err != nil || n != 2 {
+		t.Fatalf("short Write() = (%d, %v), want (2, nil)", n, err)
+	}
+	if n, err := conn.Write(make([]byte, 2)); err != nil || n != 2 {
+		t.Fatalf("Write() after short write = (%d, %v), want (2, nil) without waiting for phantom tokens", n, err)
+	}
+}
+
+// An oversized write is still written in full and counted by the bytes the
+// underlying conn accepted. The limiter may only reserve the burst-clamped
+// amount, so no refund is due when the accepted size exceeds it.
+func TestConnTrackerOversizedWriteIsCompleteAndCounted(t *testing.T) {
+	tracker := NewConnTracker()
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	lim := rate.NewLimiter(rate.Limit(1), 4)
+	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
+		if uuid == "uuid-1" {
+			return lim
+		}
+		return nil
+	})
+
+	base := &testConn{}
+	conn := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil).(*trackedConn)
+	payload := []byte("0123456789abcdef")
+	n, err := conn.Write(payload)
+	if err != nil || n != len(payload) {
+		t.Fatalf("oversized Write() = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	if len(base.writes) != 1 || !bytes.Equal(base.writes[0], payload) {
+		t.Fatalf("underlying conn received %q, want the complete %q", base.writes, payload)
+	}
+
+	traffic, _, _ := tracker.GetUserTraffic()
+	if got := traffic[1]; got != [2]int64{0, int64(len(payload))} {
+		t.Fatalf("traffic[1] = %v, want [0 %d]", got, len(payload))
+	}
+}
+
 // Removed users must have their stats reclaimed once idle, otherwise a
 // long-running node leaks one entry per user ever seen.
 func TestConnTrackerSetUserMapReclaimsRemovedUsers(t *testing.T) {
@@ -361,6 +495,45 @@ func TestStartLockedRejectsEmptyUsers(t *testing.T) {
 	}
 }
 
+// recordingRouter captures AppendTracker calls so the per-start registration
+// contract can be checked without opening real listeners.
+type recordingRouter struct {
+	adapter.Router
+	trackers []adapter.ConnectionTracker
+}
+
+func (r *recordingRouter) AppendTracker(tracker adapter.ConnectionTracker) {
+	r.trackers = append(r.trackers, tracker)
+}
+
+// NODE-RED-004: every startLocked generation owns a fresh ConnTracker and
+// Router, and that tracker is registered exactly once. The removed
+// trackerRegistered guard must not suppress the second generation.
+func TestConnTrackerRegistrationPerStartGeneration(t *testing.T) {
+	s := New(config.KernelConfig{})
+	users := []model.UserSpec{{ID: 7, UUID: "00000000-0000-0000-0000-000000000007"}}
+
+	var previous *ConnTracker
+	for i := 0; i < 2; i++ {
+		router := &recordingRouter{}
+		ctx := service.ContextWith[adapter.Router](context.Background(), router)
+		s.connTracker = s.initializeConnTracker(users)
+		generation := s.connTracker
+		s.registerTracker(ctx)
+
+		if len(router.trackers) != 1 {
+			t.Fatalf("start %d registered %d trackers, want exactly one", i+1, len(router.trackers))
+		}
+		if router.trackers[0] != generation {
+			t.Fatalf("start %d registered %p, want its own ConnTracker %p", i+1, router.trackers[0], generation)
+		}
+		if previous != nil && generation == previous {
+			t.Fatalf("start %d reused the previous ConnTracker generation", i+1)
+		}
+		previous = generation
+	}
+}
+
 type testDeviceClock struct {
 	mu  sync.RWMutex
 	now time.Time
@@ -388,13 +561,29 @@ func TestStopWaitsForCurrentAndRetiredBoxes(t *testing.T) {
 		if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
 			t.Fatalf("start test box: %v", err)
 		}
+		// Wrap this generation's cancel func so the test can observe the
+		// post-Box.Close cancellation without retaining a context field.
+		s.mu.Lock()
+		instanceCancel := s.cancel
+		if instanceCancel == nil {
+			s.mu.Unlock()
+			t.Fatal("started instance has no cancel func")
+		}
+		closed := make(chan struct{})
+		var once sync.Once
+		s.cancel = func() {
+			once.Do(func() { close(closed) })
+			instanceCancel()
+		}
+		s.mu.Unlock()
+
 		// Hold the drain's ActiveCount read before Box.Close. Releasing the
 		// read simulates the last connection ending, without proxy traffic.
 		stats := s.connTrackerSafe().users[7]
 		stats.mu.Lock()
 		release := sync.OnceFunc(stats.mu.Unlock)
 		t.Cleanup(release)
-		return s.ctx.Done(), release // canceled after Box.Close
+		return closed, release
 	}
 	oldestClosed, releaseOldest := startWithHeldDrain()
 	retiredClosed, releaseRetired := startWithHeldDrain()
