@@ -163,19 +163,24 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
+	tr := tracker.New()
 
-	return &Service{
+	s := &Service{
 		cfg:          cfg,
 		source:       cp,
 		sink:         cp,
 		kernel:       k,
-		tracker:      tracker.New(),
+		tracker:      tr,
 		limiter:      l,
 		speedTracker: st,
 		cert:         certMgr,
 		wsStatusCh:   make(chan controlplane.StatusChange, 4),
 		pullResults:  make(chan pullResult, 1),
 	}
+	// Retired kernel generations hand their undelivered tail to the same
+	// pending batch as the regular tracking ticks.
+	s.kernel.SetTrafficSink(s.tracker.AddDelta)
+	return s
 }
 
 func (s *Service) Run(ctx context.Context) error {
@@ -185,9 +190,15 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	defer s.cert.Stop()
 	// Register cleanup before initial setup, which may leave a partial start.
+	kernelStopped := false
 	defer func() {
+		// The cancellation path stops the kernel before its final report so
+		// shutdown-period traffic is flushed; avoid stopping it twice because
+		// test double kernels may not be idempotent.
+		if !kernelStopped {
+			s.kernel.Stop()
+		}
 		// Keep the node snapshot until both current and retired listeners close.
-		s.kernel.Stop()
 		s.kernel.ClearGlobalDevices()
 	}()
 
@@ -239,6 +250,13 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
+			// Stop first: the kernel drains current and retired generations and
+			// hands their undelivered tail to the tracker, so the final report
+			// below includes shutdown-period traffic. The deferred cleanup skips
+			// its Stop because test double kernels are not required to be
+			// idempotent.
+			s.kernel.Stop()
+			kernelStopped = true
 			s.pushReportSync()
 			return nil
 

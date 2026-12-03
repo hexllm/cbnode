@@ -181,6 +181,28 @@ func (t *Tracker) Process(
 	})
 }
 
+// AddDelta adds traffic that the kernel has already reduced to a delta
+// (typically the tail of a retired kernel generation) directly to the pending
+// report batch. It deliberately does not touch lastSeen or the speed
+// snapshot: the delta belongs to a previous cumulative-counter generation and
+// must not become the baseline for Process.
+func (t *Tracker) AddDelta(traffic map[int][2]int64) {
+	if len(traffic) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for uid, delta := range traffic {
+		if delta[0] == 0 && delta[1] == 0 {
+			continue
+		}
+		cur := t.pendingTraffic[uid]
+		cur[0] += delta[0]
+		cur[1] += delta[1]
+		t.pendingTraffic[uid] = cur
+	}
+}
+
 // ReportBatch is one flushed traffic batch plus its idempotency key. ReportID
 // is empty when there was no traffic to report.
 type ReportBatch struct {

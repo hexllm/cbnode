@@ -901,3 +901,110 @@ func TestGlobalDevicesFreshnessAndClear(t *testing.T) {
 		t.Fatalf("clearing one node affected another node: (%v, fresh=%v)", ips, fresh)
 	}
 }
+
+func TestTrafficDelta(t *testing.T) {
+	tests := []struct {
+		name     string
+		cum      map[int][2]int64
+		reported map[int][2]int64
+		want     map[int][2]int64
+	}{
+		{
+			name:     "normal difference",
+			cum:      map[int][2]int64{1: {100, 250}},
+			reported: map[int][2]int64{1: {40, 50}},
+			want:     map[int][2]int64{1: {60, 200}},
+		},
+		{
+			name:     "counter reset uses cumulative",
+			cum:      map[int][2]int64{1: {10, 20}},
+			reported: map[int][2]int64{1: {50, 5}},
+			want:     map[int][2]int64{1: {10, 15}},
+		},
+		{
+			name:     "missing baseline uses cumulative",
+			cum:      map[int][2]int64{1: {10, 20}, 2: {7, 8}},
+			reported: map[int][2]int64{1: {4, 5}},
+			want:     map[int][2]int64{1: {6, 15}, 2: {7, 8}},
+		},
+		{
+			name:     "all zero omitted",
+			cum:      map[int][2]int64{1: {10, 20}, 2: {30, 40}},
+			reported: map[int][2]int64{1: {10, 20}, 2: {30, 40}},
+		},
+		{
+			name:     "empty cumulative",
+			reported: map[int][2]int64{1: {10, 20}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := trafficDelta(tc.cum, tc.reported)
+			if len(got) != len(tc.want) {
+				t.Fatalf("trafficDelta() = %v, want %v", got, tc.want)
+			}
+			for uid, want := range tc.want {
+				if got[uid] != want {
+					t.Errorf("user %d delta = %v, want %v", uid, got[uid], want)
+				}
+			}
+		})
+	}
+}
+
+func TestSingBoxStopPushesFinalDeltas(t *testing.T) {
+	s := New(config.KernelConfig{LogLevel: "error"})
+	t.Cleanup(s.Stop)
+	users := []model.UserSpec{{ID: 7, UUID: "00000000-0000-0000-0000-000000000007"}}
+	nc := &model.NodeSpec{Protocol: "snell", Version: 6, ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
+	if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("start test box: %v", err)
+	}
+
+	ct := s.connTrackerSafe()
+	if ct == nil {
+		t.Fatal("started instance has no connection tracker")
+	}
+	ct.usersMu.RLock()
+	stats := ct.users[7]
+	ct.usersMu.RUnlock()
+	if stats == nil {
+		t.Fatal("test user has no stats")
+	}
+
+	// Deliver the first sample, then accumulate bytes that GetUserTraffic will
+	// never see because Stop retires this generation.
+	stats.upload.Add(10)
+	stats.download.Add(20)
+	if _, _, _, err := s.GetUserTraffic(context.Background()); err != nil {
+		t.Fatalf("GetUserTraffic baseline: %v", err)
+	}
+	stats.upload.Add(5)
+	stats.download.Add(7)
+
+	var mu sync.Mutex
+	var calls int
+	pushed := make(map[int][2]int64)
+	s.SetTrafficSink(func(delta map[int][2]int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		for uid, d := range delta {
+			cur := pushed[uid]
+			cur[0] += d[0]
+			cur[1] += d[1]
+			pushed[uid] = cur
+		}
+	})
+
+	s.Stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls == 0 {
+		t.Fatal("Stop did not push the current generation's undelivered traffic")
+	}
+	if got, want := pushed[7], [2]int64{5, 7}; got != want {
+		t.Fatalf("pushed traffic = %v, want %v (baseline must not be recounted)", got, want)
+	}
+}

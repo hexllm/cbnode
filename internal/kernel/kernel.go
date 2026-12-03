@@ -81,6 +81,12 @@ type Kernel interface {
 	// traffic maps userID → [upload, download] cumulative bytes.
 	// connCount is the total number of active connections (for metrics).
 	GetUserTraffic(ctx context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error)
+	// SetTrafficSink registers a callback for traffic that will never be
+	// returned by GetUserTraffic because its kernel generation is retiring or
+	// stopping. The map contains per-user [upload, download] byte deltas that
+	// have not yet been delivered by GetUserTraffic. The kernel serialises
+	// calls to fn and may invoke it from a drain goroutine or from Stop.
+	SetTrafficSink(fn func(map[int][2]int64))
 	// SetSpeedLimitFunc configures per-user bandwidth throttling.
 	// The function resolves a user UUID to a *rate.Limiter (nil = unlimited).
 	SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter)

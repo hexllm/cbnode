@@ -488,3 +488,58 @@ func TestFlushAliveIPsClearsWhenAllDevicesGoOffline(t *testing.T) {
 		t.Fatalf("unchanged empty snapshot must be deduplicated, got %v", again)
 	}
 }
+
+func TestTrackerAddDelta(t *testing.T) {
+	t.Run("accumulates directly into pending", func(t *testing.T) {
+		tr := New()
+		tr.AddDelta(map[int][2]int64{1: {10, 20}, 2: {3, 4}})
+		tr.AddDelta(map[int][2]int64{1: {5, 6}})
+
+		batch := tr.FlushTrafficBatch()
+		if batch.ReportID == "" {
+			t.Fatal("non-empty AddDelta batch must get a report id")
+		}
+		if got := batch.Traffic[1]; got != [2]int64{15, 26} {
+			t.Fatalf("user 1 traffic = %v, want [15 26]", got)
+		}
+		if got := batch.Traffic[2]; got != [2]int64{3, 4} {
+			t.Fatalf("user 2 traffic = %v, want [3 4]", got)
+		}
+	})
+
+	t.Run("does not become a Process baseline", func(t *testing.T) {
+		tr := New()
+		tr.AddDelta(map[int][2]int64{1: {30, 40}})
+		// If AddDelta updated lastSeen, this first cumulative sample would be
+		// truncated to 70/160 and the following delta would still match.
+		tr.Process(map[int][2]int64{1: {100, 200}}, nil, 1)
+		tr.Process(map[int][2]int64{1: {150, 250}}, nil, 1)
+
+		got := tr.FlushTrafficBatch().Traffic[1]
+		if want := [2]int64{180, 290}; got != want {
+			t.Fatalf("mixed traffic = %v, want %v (AddDelta+100/200+50/50)", got, want)
+		}
+	})
+
+	t.Run("delta after Process is not recounted", func(t *testing.T) {
+		tr := New()
+		tr.Process(map[int][2]int64{1: {100, 200}}, nil, 1)
+		tr.AddDelta(map[int][2]int64{1: {7, 8}})
+		tr.Process(map[int][2]int64{1: {120, 230}}, nil, 1)
+
+		got := tr.FlushTrafficBatch().Traffic[1]
+		if want := [2]int64{127, 238}; got != want {
+			t.Fatalf("traffic = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("nil and empty are safe", func(t *testing.T) {
+		tr := New()
+		tr.AddDelta(nil)
+		tr.AddDelta(map[int][2]int64{})
+		batch := tr.FlushTrafficBatch()
+		if len(batch.Traffic) != 0 || batch.ReportID != "" {
+			t.Fatalf("empty AddDelta produced batch %+v, want empty batch without report id", batch)
+		}
+	})
+}

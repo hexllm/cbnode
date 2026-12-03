@@ -5,7 +5,9 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hexllm/cbnode/internal/cert"
@@ -41,6 +43,10 @@ type fakeKernel struct {
 	onUpdateUsers func([]model.UserSpec)
 	onReload      func()
 
+	trafficSink func(map[int][2]int64)
+	// stopTraffic is injected through trafficSink by the first Stop call.
+	stopTraffic map[int][2]int64
+
 	speedLimitFunc  func(string) *rate.Limiter
 	deviceLimitFunc func(string) (int, bool)
 	logLevel        string
@@ -63,6 +69,11 @@ func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 func (f *fakeKernel) Stop() {
 	f.stopCalls++
 	f.running = false
+	if f.trafficSink != nil && len(f.stopTraffic) > 0 {
+		traffic := f.stopTraffic
+		f.stopTraffic = nil
+		f.trafficSink(traffic)
+	}
 }
 func (f *fakeKernel) IsRunning() bool { return f.running }
 func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
@@ -96,6 +107,7 @@ func (f *fakeKernel) GetUserTraffic(ctx context.Context) (map[int][2]int64, map[
 	_ = ctx
 	return nil, nil, 0, nil
 }
+func (f *fakeKernel) SetTrafficSink(fn func(map[int][2]int64))             { f.trafficSink = fn }
 func (f *fakeKernel) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) { f.speedLimitFunc = fn }
 func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool))  { f.deviceLimitFunc = fn }
 func (f *fakeKernel) SetLogLevel(level string)                             { f.logLevel = level }
@@ -865,4 +877,100 @@ func TestStoppedKernelEmptyUsersResetsTracker(t *testing.T) {
 			}
 		})
 	}
+}
+
+// orderedReportSink records the sequence of kernel-stop pushes and final
+// reports so tests can assert that shutdown sampled the kernel first.
+type orderedReportSink struct {
+	*fakeSource
+	mu       sync.Mutex
+	events   []string
+	payloads []controlplane.ReportPayload
+}
+
+func (r *orderedReportSink) SupportsReporting() bool { return true }
+
+func (r *orderedReportSink) ReportWithContext(_ context.Context, payload controlplane.ReportPayload) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "report")
+	r.payloads = append(r.payloads, payload)
+	return nil
+}
+
+func (r *orderedReportSink) record(event string) {
+	r.mu.Lock()
+	r.events = append(r.events, event)
+	r.mu.Unlock()
+}
+
+func (r *orderedReportSink) snapshot() (events []string, payloads []controlplane.ReportPayload) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.events...), append([]controlplane.ReportPayload(nil), r.payloads...)
+}
+
+func TestServiceStopsKernelBeforeFinalReport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sink := &orderedReportSink{fakeSource: &fakeSource{bootstrap: controlplane.Bootstrap{
+			Config: &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8388},
+			Users:  []model.UserSpec{{ID: 7, UUID: "user-7"}},
+		}}}
+		k := &fakeKernel{stopTraffic: map[int][2]int64{7: {11, 22}}}
+		s := newTestService(k)
+		s.cfg = &config.Config{}
+		s.source = sink.fakeSource
+		s.sink = sink
+		s.tracker = tracker.New()
+		k.SetTrafficSink(func(delta map[int][2]int64) {
+			sink.record("kernel-stop")
+			s.tracker.AddDelta(delta)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+		synctest.Wait()
+		if !k.IsRunning() {
+			t.Fatal("kernel did not start from the bootstrap snapshot")
+		}
+
+		cancel()
+		synctest.Wait()
+		if err := <-done; err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+
+		events, payloads := sink.snapshot()
+		stopAt, reportAt := -1, -1
+		for i, event := range events {
+			if event == "kernel-stop" && stopAt < 0 {
+				stopAt = i
+			}
+			if event == "report" && reportAt < 0 {
+				reportAt = i
+			}
+		}
+		if stopAt < 0 {
+			t.Fatalf("kernel.Stop never pushed through the traffic sink: %v", events)
+		}
+		if reportAt < 0 {
+			t.Fatalf("shutdown did not send a final report: %v", events)
+		}
+		if stopAt > reportAt {
+			t.Fatalf("final report preceded kernel traffic push: events=%v", events)
+		}
+
+		var finalTraffic map[int][2]int64
+		for _, payload := range payloads {
+			if payload.Traffic[7] == [2]int64{11, 22} {
+				finalTraffic = payload.Traffic
+				break
+			}
+		}
+		if finalTraffic == nil {
+			t.Fatalf("final report did not contain the Stop-delivered delta: %+v", payloads)
+		}
+	})
 }

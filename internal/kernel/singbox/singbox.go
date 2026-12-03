@@ -61,6 +61,18 @@ type SingBox struct {
 	// Created fresh on every full (re)start; a no-change Reload keeps it.
 	connTracker *ConnTracker
 
+	// trafficSink receives per-user deltas that a retiring or stopping
+	// generation accumulated after its last GetUserTraffic delivery. It is
+	// protected by mu; calls are serialised by trafficSinkMu.
+	trafficSink func(map[int][2]int64)
+	// reported is the cumulative traffic of the current generation that has
+	// already been handed to GetUserTraffic callers. Retired generations use
+	// their own snapshot so a counter reset starts from a fresh baseline.
+	// Protected by mu.
+	reported map[int][2]int64
+	// trafficSinkMu serialises sink invocations from drain goroutines and Stop.
+	trafficSinkMu sync.Mutex
+
 	// Device snapshots belong to this logical node, not to a tracker generation.
 	deviceSnapshot *globalDeviceSnapshot
 
@@ -167,6 +179,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	oldBox := s.box
 	oldCancel := s.cancel
 	oldTracker := s.connTracker
+	oldReported := s.reported
 	oldUsers := s.users
 
 	instance, err := box.New(box.Options{
@@ -189,7 +202,16 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 		s.retiredBoxes.Add(1)
 		go func() {
 			defer s.retiredBoxes.Done()
-			drainAndCloseBox(oldBox, oldCancel, oldTracker)
+			var baseline map[int][2]int64
+			if oldTracker != nil {
+				// Report bytes the old generation accumulated after its last
+				// GetUserTraffic delivery, including the drain window.
+				baseline = s.pushGenerationTraffic(oldTracker, oldReported)
+			}
+			drainAndCloseBox(oldBox, oldCancel, oldTracker, nil)
+			if oldTracker != nil {
+				s.pushGenerationTraffic(oldTracker, baseline)
+			}
 			nlog.Core().Debug("sing-box: old instance recycled")
 		}()
 	}
@@ -207,6 +229,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 			s.box = nil
 			s.cancel = nil
 			s.connTracker = nil
+			s.reported = nil
 			s.users = nil
 			s.nodeConfig = nil
 			s.tls = kernel.TLSCert{}
@@ -233,6 +256,9 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 
 	// Fresh tracker on full restart, sharing only the node's device snapshot.
 	s.connTracker = s.initializeConnTracker(users)
+	// Nothing from this generation has been delivered yet; its retired-drain
+	// baseline must not inherit the previous generation's cumulative value.
+	s.reported = nil
 	s.registerTracker(ctx)
 
 	// The retired instance keeps authenticating and serving established
@@ -255,7 +281,9 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 // drainAndCloseBox gives in-flight connections time to finish. Upstream
 // sing-box has no inbound-only close API, so listen sockets remain open until
 // Box.Close(). During a rebuild either generation can accept during the drain.
-func drainAndCloseBox(instance *box.Box, cancel context.CancelFunc, tracker *ConnTracker) {
+// beforeClose, when non-nil, runs after the drain wait and immediately before
+// Box.Close so the caller can sample the generation's final counters.
+func drainAndCloseBox(instance *box.Box, cancel context.CancelFunc, tracker *ConnTracker, beforeClose func()) {
 	if tracker != nil {
 		deadline := time.Now().Add(drainTimeout)
 		for time.Now().Before(deadline) {
@@ -266,6 +294,9 @@ func drainAndCloseBox(instance *box.Box, cancel context.CancelFunc, tracker *Con
 		}
 	}
 
+	if beforeClose != nil {
+		beforeClose()
+	}
 	instance.Close()
 	if cancel != nil {
 		cancel()
@@ -390,13 +421,17 @@ func (s *SingBox) Stop() {
 	// Detach the current handles under mu, then drain outside it so readers
 	// remain responsive. Start rejects overlapping calls, and other rebuild
 	// paths see a nil box, so no new retirements can be registered here.
+	// Sample the generation while it is still current: its undelivered tail is
+	// pushed to the sink only after mu is released.
 	boxToClose := s.box
 	cancelFn := s.cancel
 	tracker := s.connTracker
+	reported := s.reported
 	remoteLists := s.remoteLists
 	s.box = nil
 	s.cancel = nil
 	s.connTracker = nil
+	s.reported = nil
 	s.users = nil
 	s.nodeConfig = nil
 	s.tls = kernel.TLSCert{}
@@ -408,8 +443,24 @@ func (s *SingBox) Stop() {
 	if remoteLists != nil {
 		remoteLists.Close()
 	}
-	if boxToClose != nil {
-		drainAndCloseBox(boxToClose, cancelFn, tracker)
+	if tracker != nil {
+		// Drain first, then sample: the generation has been detached, so no
+		// GetUserTraffic tick can consume these bytes concurrently. Sampling
+		// before drain would hold the user lock across the whole drain window
+		// and could block Stop behind an unrelated connection.
+		baseline := reported
+		if boxToClose != nil {
+			drainAndCloseBox(boxToClose, cancelFn, tracker, func() {
+				baseline = s.pushGenerationTraffic(tracker, baseline)
+			})
+			// Counters may advance between the pre-close sample and the actual
+			// close; report that final tail as well.
+			s.pushGenerationTraffic(tracker, baseline)
+		} else {
+			s.pushGenerationTraffic(tracker, baseline)
+		}
+	} else if boxToClose != nil {
+		drainAndCloseBox(boxToClose, cancelFn, nil, nil)
 	}
 	// A failed rebuild may leave only retired boxes with open listeners.
 	s.retiredBoxes.Wait()
@@ -587,12 +638,89 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 
 // ─── Observability ──────────────────────────────────────────────────────────
 func (s *SingBox) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
-	ct := s.connTrackerSafe()
+	// Hold mu across the sample and baseline update so a concurrent hot swap
+	// either retires the generation before this sample or uses the updated
+	// baseline when it retires it. The returned map is freshly allocated by
+	// ConnTracker, so it is safe to retain as reported.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ct := s.connTracker
 	if ct == nil {
 		return nil, nil, 0, nil
 	}
 	traffic, aliveIPs, connCount = ct.GetUserTraffic()
+	s.reported = traffic
 	return traffic, aliveIPs, connCount, nil
+}
+
+// SetTrafficSink registers the callback that receives undelivered deltas from
+// retiring or stopping kernel generations.
+func (s *SingBox) SetTrafficSink(fn func(map[int][2]int64)) {
+	s.mu.Lock()
+	s.trafficSink = fn
+	s.mu.Unlock()
+}
+
+// trafficDelta returns cum - reported per user and counter. A missing
+// baseline, or a cumulative value below it (counter reset), reports the full
+// cumulative value. Zero-valued entries are omitted.
+func trafficDelta(cum, reported map[int][2]int64) map[int][2]int64 {
+	if len(cum) == 0 {
+		return nil
+	}
+	delta := make(map[int][2]int64, len(cum))
+	for uid, cur := range cum {
+		prev, ok := reported[uid]
+		var d [2]int64
+		if !ok || cur[0] < prev[0] {
+			d[0] = cur[0]
+		} else {
+			d[0] = cur[0] - prev[0]
+		}
+		if !ok || cur[1] < prev[1] {
+			d[1] = cur[1]
+		} else {
+			d[1] = cur[1] - prev[1]
+		}
+		if d[0] != 0 || d[1] != 0 {
+			delta[uid] = d
+		}
+	}
+	if len(delta) == 0 {
+		return nil
+	}
+	return delta
+}
+
+// pushGenerationTraffic samples tracker, pushes the bytes not yet delivered to
+// GetUserTraffic callers, and returns the sampled cumulative values as the
+// baseline for the next push. The sink invocation is serialised; it must not
+// be called while mu is held.
+func (s *SingBox) pushGenerationTraffic(tracker *ConnTracker, reported map[int][2]int64) map[int][2]int64 {
+	if tracker == nil {
+		return reported
+	}
+	cum, _, _ := tracker.GetUserTraffic()
+	s.emitTrafficDelta(trafficDelta(cum, reported))
+	return cum
+}
+
+// emitTrafficDelta delivers one delta to the traffic sink. The sink is read
+// under mu but invoked outside it; trafficSinkMu serialises concurrent pushes
+// from drain goroutines and Stop.
+func (s *SingBox) emitTrafficDelta(delta map[int][2]int64) {
+	if len(delta) == 0 {
+		return
+	}
+	s.mu.Lock()
+	sink := s.trafficSink
+	s.mu.Unlock()
+	if sink == nil {
+		return
+	}
+	s.trafficSinkMu.Lock()
+	sink(delta)
+	s.trafficSinkMu.Unlock()
 }
 
 // buildUserMap creates a UUID→userID mapping used by ConnTracker to attribute
