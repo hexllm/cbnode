@@ -180,7 +180,7 @@ func (m *Manager) loadPersistedPEM() bool {
 	if err != nil {
 		return false
 	}
-	if err := validateKeyPair(certPEM, keyPEM); err != nil {
+	if err := validateCertForDomain(certPEM, keyPEM, m.cfg.Domain, time.Now()); err != nil {
 		nlog.Core().Warn("cert: persisted cert invalid, will regenerate", "error", err)
 		return false
 	}
@@ -538,7 +538,7 @@ func (m *Manager) startFile() error {
 	if err != nil {
 		return fmt.Errorf("key file: %w", err)
 	}
-	if err := validateKeyPair(certPEM, keyPEM); err != nil {
+	if err := validateCertForDomain(certPEM, keyPEM, m.cfg.Domain, time.Now()); err != nil {
 		return fmt.Errorf("invalid certificate pair: %w", err)
 	}
 	m.storePEM(certPEM, keyPEM)
@@ -678,7 +678,7 @@ func (m *Manager) startContent() error {
 	}
 	certPEM := []byte(m.cfg.CertContent)
 	keyPEM := []byte(m.cfg.KeyContent)
-	if err := validateKeyPair(certPEM, keyPEM); err != nil {
+	if err := validateCertForDomain(certPEM, keyPEM, m.cfg.Domain, time.Now()); err != nil {
 		return fmt.Errorf("invalid certificate content: %w", err)
 	}
 	m.storePEM(certPEM, keyPEM)
@@ -870,6 +870,32 @@ func validateKeyPair(certPEM, keyPEM []byte) error {
 	}
 	if time.Now().After(leaf.NotAfter) {
 		return fmt.Errorf("certificate expired at %s", leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// validateCertForDomain additionally enforces that the leaf is valid at now
+// and, when domain is set, that it is valid for that host. VerifyHostname
+// applies the standard library's DNS/IP SAN matching rules.
+func validateCertForDomain(certPEM, keyPEM []byte, domain string, now time.Time) error {
+	if err := validateKeyPair(certPEM, keyPEM); err != nil {
+		return err
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return fmt.Errorf("certificate PEM contains no certificate block")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("parse leaf certificate: %w", err)
+	}
+	if now.Before(leaf.NotBefore) {
+		return fmt.Errorf("certificate not valid before %s", leaf.NotBefore.UTC().Format(time.RFC3339))
+	}
+	if domain != "" {
+		if err := leaf.VerifyHostname(domain); err != nil {
+			return fmt.Errorf("certificate does not cover domain %q: %w", domain, err)
+		}
 	}
 	return nil
 }

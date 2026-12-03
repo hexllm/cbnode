@@ -75,6 +75,157 @@ func TestValidateKeyPairRejectsExpiredCertificate(t *testing.T) {
 	}
 }
 
+// writePersistedPair stores cert.pem/key.pem in dir, matching the layout used
+// by loadPersistedPEM for restart fallback.
+func writePersistedPair(t *testing.T, dir string, certPEM, keyPEM []byte) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), certPEM, 0o644); err != nil {
+		t.Fatalf("write cert.pem: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "key.pem"), keyPEM, 0o600); err != nil {
+		t.Fatalf("write key.pem: %v", err)
+	}
+}
+
+// TestFileCertRejectsWrongDomain ensures file-mode material for another
+// cert.domain is rejected before it is served or persisted.
+func TestFileCertRejectsWrongDomain(t *testing.T) {
+	dir := t.TempDir()
+	certPEM, keyPEM := generateSelfSignedPair(t, "other.example")
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	certDir := t.TempDir()
+	m := NewManager(config.CertConfig{
+		CertMode: "file",
+		Domain:   "expected.example",
+		CertFile: certPath,
+		KeyFile:  keyPath,
+		CertDir:  certDir,
+	})
+	err := m.startFile()
+	if err == nil {
+		t.Fatal("certificate for another domain must be rejected")
+	}
+	if !strings.Contains(err.Error(), "expected.example") {
+		t.Fatalf("error must mention the configured domain, got %v", err)
+	}
+	if m.HasCert() {
+		t.Fatal("rejected file certificate must not be stored")
+	}
+	if _, statErr := os.Stat(filepath.Join(certDir, "cert.pem")); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected file certificate must not be persisted, stat err = %v", statErr)
+	}
+}
+
+// TestFileCertRejectsNotYetValid ensures file-mode material whose NotBefore is
+// in the future is rejected instead of being served early.
+func TestFileCertRejectsNotYetValid(t *testing.T) {
+	dir := t.TempDir()
+	certPEM, keyPEM := generateSelfSignedPairWithValidity(t, "expected.example",
+		time.Now().Add(time.Hour), time.Now().Add(24*time.Hour))
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	m := NewManager(config.CertConfig{
+		CertMode: "file",
+		Domain:   "expected.example",
+		CertFile: certPath,
+		KeyFile:  keyPath,
+		CertDir:  t.TempDir(),
+	})
+	err := m.startFile()
+	if err == nil {
+		t.Fatal("not-yet-valid certificate must be rejected")
+	}
+	if !strings.Contains(err.Error(), "not valid before") {
+		t.Fatalf("error must mention NotBefore, got %v", err)
+	}
+	if m.HasCert() {
+		t.Fatal("rejected not-yet-valid certificate must not be stored")
+	}
+}
+
+// TestContentCertRejectsWrongDomain ensures panel-supplied content is checked
+// against cert.domain, not just key pairing and expiry.
+func TestContentCertRejectsWrongDomain(t *testing.T) {
+	certPEM, keyPEM := generateSelfSignedPair(t, "other.example")
+	m := NewManager(config.CertConfig{
+		CertMode:    "content",
+		Domain:      "expected.example",
+		CertContent: string(certPEM),
+		KeyContent:  string(keyPEM),
+		CertDir:     t.TempDir(),
+	})
+	err := m.startContent()
+	if err == nil {
+		t.Fatal("content certificate for another domain must be rejected")
+	}
+	if !strings.Contains(err.Error(), "expected.example") {
+		t.Fatalf("error must mention the configured domain, got %v", err)
+	}
+	if m.HasCert() {
+		t.Fatal("rejected content certificate must not be stored")
+	}
+}
+
+// TestContentEmptyFallbackRejectsStaleIdentity ensures empty panel content
+// cannot resurrect persisted material covering a previous cert.domain.
+func TestContentEmptyFallbackRejectsStaleIdentity(t *testing.T) {
+	dir := t.TempDir()
+	oldCert, oldKey := generateSelfSignedPair(t, "old.example")
+	writePersistedPair(t, dir, oldCert, oldKey)
+
+	m := NewManager(config.CertConfig{
+		CertMode: "content",
+		Domain:   "new.example",
+		CertDir:  dir,
+	})
+	err := m.startContent()
+	if err == nil {
+		t.Fatal("persisted certificate for an old domain must not be reused")
+	}
+	if m.HasCert() {
+		t.Fatal("stale persisted certificate must not be loaded")
+	}
+}
+
+// TestContentEmptyFallbackAcceptsMatchingIdentity ensures the fallback still
+// works when persisted material covers the current domain and is valid now.
+func TestContentEmptyFallbackAcceptsMatchingIdentity(t *testing.T) {
+	dir := t.TempDir()
+	certPEM, keyPEM := generateSelfSignedPair(t, "match.example")
+	writePersistedPair(t, dir, certPEM, keyPEM)
+
+	m := NewManager(config.CertConfig{
+		CertMode: "content",
+		Domain:   "match.example",
+		CertDir:  dir,
+	})
+	if err := m.startContent(); err != nil {
+		t.Fatalf("matching persisted certificate must be reused: %v", err)
+	}
+	got := m.TLSCert()
+	if !bytes.Equal(got.CertPEM, certPEM) {
+		t.Error("loaded cert PEM differs from persisted cert.pem")
+	}
+	if !bytes.Equal(got.KeyPEM, keyPEM) {
+		t.Error("loaded key PEM differs from persisted key.pem")
+	}
+}
+
 // TestLoadPEMFromStorage_RestartScenario simulates the warm-restart bug fix:
 // certmagic.ObtainCertSync returns nil without firing cert_obtained when a
 // valid cert already exists in storage. The manager must still populate its
