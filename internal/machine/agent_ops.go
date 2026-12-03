@@ -205,7 +205,7 @@ func (a *AgentOps) HandleOp(req AgentOpRequest) {
 	// last receipt is safe even while the original handler is still running
 	// (the panel then sees the current "running" state).
 	if ack, ok := a.cachedAck(req.RequestID); ok {
-		a.sendAck(ack)
+		a.sendCachedAck(ack)
 		return
 	}
 	spec, ok := agentOpRegistry[req.Action]
@@ -261,10 +261,26 @@ func (a *AgentOps) HandleOp(req AgentOpRequest) {
 
 func (a *AgentOps) sendAck(ack panel.AgentAck) {
 	ack.CurrentVersion = a.currentVersion
+	// The 32KB tail cap can start in the middle of a line. A secret key cut in
+	// half would no longer match maskSecrets, so drop the incomplete first line
+	// before redacting.
+	if len(ack.Output) >= agentOpOutputLimit {
+		if i := strings.IndexByte(ack.Output, '\n'); i >= 0 {
+			ack.Output = ack.Output[i+1:]
+		}
+	}
+	ack = maskAck(ack)
 	ack.Output = truncateTail(ack.Output, agentOpOutputLimit)
 	// Record before sending: a retry that arrives after this point must replay
 	// this receipt even if it races with the socket write.
 	a.rememberAck(ack)
+	a.sendCachedAck(ack)
+}
+
+// sendCachedAck transmits a receipt exactly as stored. Replayed acks must not
+// re-run the truncation/redaction pipeline: a second "drop the partial first
+// line" pass would make a retry's receipt differ from the original.
+func (a *AgentOps) sendCachedAck(ack panel.AgentAck) {
 	if a.ws != nil {
 		a.ws.SendAgentAck(ack, a.ackTimeout)
 	}
@@ -592,7 +608,9 @@ func (a *AgentOps) runLogs(ctx context.Context, req AgentOpRequest) {
 		return
 	}
 	output, code, err := a.execCommand(ctx, "journalctl", "-u", "cbnode", "-n", strconv.Itoa(lines), "--no-pager")
-	output = maskSecrets(output)
+	// Redaction happens in sendAck. Masking here first would shorten the
+	// payload below the 32KB threshold and hide the fact that the tail starts
+	// in the middle of a line.
 	status, message := "succeeded", fmt.Sprintf("last %d log lines", lines)
 	if err != nil || code != 0 {
 		status, message = "failed", fmt.Sprintf("journalctl exited with code %d", code)
@@ -627,6 +645,15 @@ func maskSecrets(s string) string {
 	s = secretYAMLIDRE.ReplaceAllString(s, "${1}***")
 	s = secretAuthRE.ReplaceAllString(s, "${1}***")
 	return s
+}
+
+// maskAck redacts credentials from the panel-visible text fields of an ack.
+// Every outbound receipt must pass through it, including acks that are built
+// outside HandleOp/sendAck.
+func maskAck(ack panel.AgentAck) panel.AgentAck {
+	ack.Message = maskSecrets(ack.Message)
+	ack.Output = maskSecrets(ack.Output)
+	return ack
 }
 
 // ─── probe ──────────────────────────────────────────────────────────────────
@@ -1111,14 +1138,17 @@ func (a *AgentOps) ReportPendingUpgrade(currentVersion string) *panel.AgentAck {
 		nlog.Core().Warn("agent: clear pending upgrade failed", "error", err)
 		return nil
 	}
-	return &panel.AgentAck{
+	// The orchestrator sends this receipt directly (not through sendAck), so
+	// apply the same redaction here.
+	ack := maskAck(panel.AgentAck{
 		RequestID:      pending.RequestID,
 		Action:         ActionUpgrade,
 		Status:         "succeeded",
 		Message:        "upgrade verified; target version is running",
 		CurrentVersion: currentVersion,
 		TargetVersion:  pending.TargetVersion,
-	}
+	})
+	return &ack
 }
 
 // releaseAssetName matches the CI release artifact naming: cbnode-<goos>-<goarch>
@@ -1175,7 +1205,10 @@ func (a *AgentOps) getJSON(ctx context.Context, endpoint string, out any) error 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, endpoint, strings.TrimSpace(string(body)))
+		// The body may echo credentials (e.g. a rejected token); mask it before
+		// it can reach an ack message or the logs.
+		return fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, endpoint,
+			maskSecrets(strings.TrimSpace(string(body))))
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }

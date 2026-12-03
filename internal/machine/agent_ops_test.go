@@ -1569,3 +1569,211 @@ func TestAgentOps_ProbeRejectsDNSResolvedPrivateIP(t *testing.T) {
 		t.Fatalf("probe ack = %+v, want failed mentioning non-public", ack)
 	}
 }
+
+// ─── ack redaction ──────────────────────────────────────────────────────────
+
+// TestSendAckMasksMessageAndOutput is the NODE-027 regression: both fields are
+// panel-visible, so sendAck must redact secrets before the 32KB cap and before
+// the receipt is cached for replay.
+func TestSendAckMasksMessageAndOutput(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	const (
+		kvSecret   = "kv-secret-value"
+		bearer     = "bearer-secret-value"
+		jsonSecret = "json-secret-value"
+	)
+	text := "token=" + kvSecret + "\n" +
+		"Authorization: Bearer " + bearer + "\n" +
+		`{"password":"` + jsonSecret + `"}` + "\n"
+	a.sendAck(panel.AgentAck{
+		RequestID: "req-mask", Action: "logs", Status: "succeeded",
+		Message: "message: " + text,
+		Output:  "output: " + text,
+	})
+
+	ack := rec.wait(t, 1)[0]
+	for field, got := range map[string]string{"message": ack.Message, "output": ack.Output} {
+		for _, leaked := range []string{kvSecret, bearer, jsonSecret} {
+			if strings.Contains(got, leaked) {
+				t.Errorf("ack %s leaked secret %q: %s", field, leaked, got)
+			}
+		}
+		for _, want := range []string{"token=***", "Authorization: Bearer ***", `"password":"***"`} {
+			if !strings.Contains(got, want) {
+				t.Errorf("ack %s missing masked form %q: %s", field, want, got)
+			}
+		}
+	}
+	assertNoExit(t, exits)
+}
+
+// TestSendAckDropsPartialLeadingLineBeforeMasking covers output whose head was
+// already cut mid-line (e.g. by the command tail buffer): the incomplete first
+// line may contain the tail of a secret key that maskSecrets cannot recognize,
+// so it must be discarded before redaction.
+func TestSendAckDropsPartialLeadingLineBeforeMasking(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	leaked := "value-" + strings.Repeat("z", 64)
+	partial := "cret=" + leaked + "\n" // "token=se" was cut off the front
+	intact := "token=intact-secret\n"
+	filler := strings.Repeat("x", agentOpOutputLimit-len(intact)-64)
+	output := partial + intact + filler
+	if len(output) < agentOpOutputLimit {
+		t.Fatalf("test output length = %d, want >= %d", len(output), agentOpOutputLimit)
+	}
+
+	a.sendAck(panel.AgentAck{
+		RequestID: "req-partial", Action: "logs", Status: "succeeded", Output: output,
+	})
+
+	got := rec.wait(t, 1)[0].Output
+	if strings.Contains(got, leaked) {
+		t.Errorf("ack output leaked value from a truncated key: %s", got)
+	}
+	if strings.Contains(got, "intact-secret") {
+		t.Errorf("ack output leaked secret on a complete line: %s", got)
+	}
+	if !strings.Contains(got, "token=***") {
+		t.Errorf("ack output lost the complete secret line: %s", got)
+	}
+	if len(got) > agentOpOutputLimit {
+		t.Errorf("ack output length = %d, want <= %d", len(got), agentOpOutputLimit)
+	}
+	assertNoExit(t, exits)
+}
+
+// TestGetJSONErrorMasksBody guards the upgrade HTTP error path: a non-200 body
+// must be redacted before it becomes part of an error string (which may later
+// reach an ack message or the logs).
+func TestGetJSONErrorMasksBody(t *testing.T) {
+	const leaked = "leaked-body-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, `{"token":%q}`, leaked)
+	}))
+	defer srv.Close()
+
+	a := NewAgentOps(nil, "")
+	var out map[string]any
+	err := a.getJSON(context.Background(), srv.URL, &out)
+	if err == nil {
+		t.Fatal("getJSON succeeded for HTTP 500, want error")
+	}
+	if strings.Contains(err.Error(), leaked) {
+		t.Fatalf("getJSON error leaked response body: %v", err)
+	}
+	if !strings.Contains(err.Error(), "HTTP 500") || !strings.Contains(err.Error(), `"token":"***"`) {
+		t.Fatalf("getJSON error = %v, want status and masked token", err)
+	}
+}
+
+// TestCachedAckIsAlreadyMasked verifies redaction happens before rememberAck:
+// a retried RequestID replays the sanitized receipt, never the raw error text.
+func TestCachedAckIsAlreadyMasked(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	const leaked = "cached-ack-secret"
+	a.probeResolve = func(ctx context.Context, host string) ([]string, error) {
+		return nil, fmt.Errorf("resolver token=%s", leaked)
+	}
+	req := AgentOpRequest{
+		RequestID: "req-cache-mask", Action: "probe",
+		Params: map[string]any{"target": "nx.example.com"},
+	}
+	a.HandleOp(req)
+	a.HandleOp(req)
+
+	acks := rec.wait(t, 2)
+	for i, ack := range acks {
+		if strings.Contains(ack.Message, leaked) || strings.Contains(ack.Output, leaked) {
+			t.Fatalf("ack[%d] leaked cached secret: %+v", i, ack)
+		}
+		if !strings.Contains(ack.Message, "token=***") {
+			t.Fatalf("ack[%d] message not masked: %+v", i, ack)
+		}
+	}
+	if !reflect.DeepEqual(acks[0], acks[1]) {
+		t.Fatalf("replayed ack differs from sanitized original:\nfirst=%+v\nsecond=%+v", acks[0], acks[1])
+	}
+	assertNoExit(t, exits)
+}
+
+// TestCachedAckReplayIsByteIdentical drives the real retry path through
+// HandleOp. The first receipt is truncated to the cap after dropping its
+// leading line; replaying it through the processing pipeline (the old bug)
+// would drop another line and change the receipt.
+func TestCachedAckReplayIsByteIdentical(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+
+	calls := 0
+	a.lookPath = func(name string) (string, error) { return "/bin/true", nil }
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		calls++
+		return "token=secret-value\n" + strings.Repeat("y\n", 40000), 0, nil
+	}
+
+	req := AgentOpRequest{RequestID: "req-replay", Action: "logs"}
+	a.HandleOp(req)
+	a.HandleOp(req)
+
+	if calls != 1 {
+		t.Fatalf("handler ran %d times, want 1", calls)
+	}
+	got := rec.wait(t, 2)
+	if got[0].Output != got[1].Output {
+		t.Fatalf("replayed ack differs: first=%d bytes second=%d bytes", len(got[0].Output), len(got[1].Output))
+	}
+	if len(got[1].Output) > agentOpOutputLimit {
+		t.Fatalf("replayed ack length = %d, want <= %d", len(got[1].Output), agentOpOutputLimit)
+	}
+	if strings.Contains(got[1].Output, "secret-value") {
+		t.Fatalf("replayed ack leaked secret")
+	}
+}
+
+// TestRunLogsRedactsTruncatedTail checks that runLogs does not pre-mask the
+// payload: masking first would shrink it below the cap and hide the fact that
+// the tail starts mid-line, leaving the severed key value in the ack.
+func TestRunLogsRedactsTruncatedTail(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	secret := "value-" + strings.Repeat("q", 64)
+	partial := "ken=" + secret + "\n"
+	rest := "token=intact\n"
+	// Exactly at the cap: pre-masking would shrink it below the threshold and
+	// suppress the leading-line drop, exposing the severed key.
+	output := partial + rest + strings.Repeat("x", agentOpOutputLimit-len(partial)-len(rest))
+	if len(output) != agentOpOutputLimit {
+		t.Fatalf("test output length = %d, want %d", len(output), agentOpOutputLimit)
+	}
+	a.lookPath = func(name string) (string, error) { return "/bin/true", nil }
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		return output, 0, nil
+	}
+
+	a.runLogs(context.Background(), AgentOpRequest{RequestID: "req-logs", Action: "logs"})
+
+	got := rec.wait(t, 1)[0].Output
+	if strings.Contains(got, secret) {
+		t.Fatalf("logs ack leaked the severed key value")
+	}
+	if !strings.Contains(got, "token=***") {
+		t.Fatalf("logs ack did not redact the intact secret line")
+	}
+}
