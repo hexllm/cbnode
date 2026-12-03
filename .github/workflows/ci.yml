@@ -28,6 +28,11 @@ jobs:
       - name: Run tests
         run: make test
 
+      - name: Run tests with release build tags
+        env:
+          CGO_ENABLED: '0'
+        run: go test -tags 'with_quic with_utls with_wireguard' ./internal/... ./cmd/...
+
   build:
     name: Build
     runs-on: ubuntu-latest
