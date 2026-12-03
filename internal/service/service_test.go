@@ -99,8 +99,9 @@ func (f *fakeKernel) GetUserTraffic(ctx context.Context) (map[int][2]int64, map[
 func (f *fakeKernel) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) { f.speedLimitFunc = fn }
 func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool))  { f.deviceLimitFunc = fn }
 func (f *fakeKernel) SetLogLevel(level string)                             { f.logLevel = level }
-func (f *fakeKernel) UpdateGlobalDevices(users map[int][]string)           { _ = users }
-func (f *fakeKernel) ClearGlobalDevices()                                  {}
+
+func (f *fakeKernel) UpdateGlobalDevices(map[int][]string, time.Time, <-chan struct{}) {}
+func (f *fakeKernel) ClearGlobalDevices()                                              {}
 
 func newTestService(k *fakeKernel) *Service {
 	sharedLimiter := limiter.New()

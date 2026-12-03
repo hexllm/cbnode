@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"time"
 
 	"github.com/hexllm/cbnode/internal/model"
 )
@@ -29,7 +30,10 @@ type Event struct {
 	Users       []model.UserSpec
 	DeltaAction string
 	DeltaUsers  []model.UserSpec
-	DeviceUsers map[int][]string
+
+	DeviceUsers       map[int][]string
+	DeviceReceivedAt  time.Time       `json:"-"`
+	DeviceSessionDone <-chan struct{} `json:"-"`
 }
 
 type StatusChange struct {

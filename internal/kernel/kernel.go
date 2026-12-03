@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/hexllm/cbnode/internal/model"
 	"golang.org/x/time/rate"
@@ -48,9 +49,10 @@ type Kernel interface {
 	// user set, binds listeners, and begins accepting connections.
 	// Calling Start on an already-running kernel stops the old instance first.
 	Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls TLSCert) error
-	// Stop gracefully shuts down the kernel, draining active connections.
+	// Stop drains active connections and waits for all current and retired
+	// listeners to close. Concurrent Stop calls wait for the same shutdown.
 	Stop()
-	// IsRunning returns whether the kernel is currently accepting connections.
+	// IsRunning reports whether the kernel has a current serving instance.
 	IsRunning() bool
 	// Reload re-generates the full config and hot-swaps listeners/routes.
 	// Use this when port, protocol, or TLS settings change.
@@ -87,9 +89,9 @@ type Kernel interface {
 	SetDeviceLimitFunc(fn func(uuid string) (int, bool))
 	// SetLogLevel applies a runtime kernel log-level override.
 	SetLogLevel(level string)
-	// UpdateGlobalDevices updates the global device state from panel (for multi-node).
-	UpdateGlobalDevices(users map[int][]string)
-	// ClearGlobalDevices clears the global device state (on WS disconnect).
+	// UpdateGlobalDevices applies a snapshot using its local receipt time and panel session lifetime.
+	UpdateGlobalDevices(users map[int][]string, receivedAt time.Time, sessionDone <-chan struct{})
+	// ClearGlobalDevices releases the snapshot when the logical node stops.
 	ClearGlobalDevices()
 }
 

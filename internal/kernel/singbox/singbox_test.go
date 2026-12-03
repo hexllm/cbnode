@@ -378,13 +378,161 @@ func (c *testDeviceClock) Set(now time.Time) {
 	c.mu.Unlock()
 }
 
+func TestStopWaitsForCurrentAndRetiredBoxes(t *testing.T) {
+	s := New(config.KernelConfig{LogLevel: "error"})
+	t.Cleanup(s.Stop)
+	users := []model.UserSpec{{ID: 7, UUID: "00000000-0000-0000-0000-000000000007"}}
+	startWithHeldDrain := func() (<-chan struct{}, func()) {
+		t.Helper()
+		nc := &model.NodeSpec{Protocol: "snell", Version: 6, ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
+		if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
+			t.Fatalf("start test box: %v", err)
+		}
+		// Hold the drain's ActiveCount read before Box.Close. Releasing the
+		// read simulates the last connection ending, without proxy traffic.
+		stats := s.connTrackerSafe().users[7]
+		stats.mu.Lock()
+		release := sync.OnceFunc(stats.mu.Unlock)
+		t.Cleanup(release)
+		return s.ctx.Done(), release // canceled after Box.Close
+	}
+	oldestClosed, releaseOldest := startWithHeldDrain()
+	retiredClosed, releaseRetired := startWithHeldDrain()
+	currentClosed, releaseCurrent := startWithHeldDrain()
+
+	stop := func() <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			s.Stop()
+			close(done)
+		}()
+		return done
+	}
+	await := func(done <-chan struct{}, label string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+	assertWaiting := func(done <-chan struct{}, label string) {
+		t.Helper()
+		select {
+		case <-done:
+			t.Errorf("%s", label)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	firstStop := stop()
+	// Wait for Stop to detach the current handle before calling it again.
+	// A nil current box must not let the second caller skip pending drains.
+	deadline := time.Now().Add(3 * time.Second)
+	for s.IsRunning() {
+		if time.Now().After(deadline) {
+			t.Fatal("Stop did not detach the current box")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	secondStop := stop()
+	assertWaiting(secondStop, "concurrent Stop returned while current and retired boxes were draining")
+
+	releaseCurrent()
+	await(currentClosed, "current box closure")
+	assertWaiting(firstStop, "Stop returned after closing only the current box")
+	assertWaiting(secondStop, "concurrent Stop returned before any retired box closed")
+
+	releaseRetired()
+	await(retiredClosed, "most recently retired box closure")
+	assertWaiting(firstStop, "Stop returned with the oldest retired box still draining")
+	assertWaiting(secondStop, "concurrent Stop returned with the oldest retired box still draining")
+
+	releaseOldest()
+	await(oldestClosed, "oldest retired box closure")
+	await(firstStop, "first Stop")
+	await(secondStop, "concurrent Stop")
+	await(stop(), "repeated Stop after all boxes closed")
+}
+
+func TestStartDuringStopDoesNotQueue(t *testing.T) {
+	s := New(config.KernelConfig{LogLevel: "error"})
+	t.Cleanup(s.Stop)
+	users := []model.UserSpec{{ID: 7, UUID: "00000000-0000-0000-0000-000000000007"}}
+	nc := &model.NodeSpec{Protocol: "snell", Version: 6, ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
+	if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("start test box: %v", err)
+	}
+
+	stats := s.connTrackerSafe().users[7]
+	stats.mu.Lock()
+	releaseDrain := sync.OnceFunc(stats.mu.Unlock)
+	t.Cleanup(releaseDrain)
+
+	stopDone := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(stopDone)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s.mu.RLock()
+		stopping := s.stopping != nil
+		s.mu.RUnlock()
+		if stopping {
+			if s.IsRunning() {
+				t.Fatal("Stop published its drain before detaching the current box")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Stop did not publish its in-progress drain")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- s.Start(nc, users, kernel.TLSCert{}) }()
+	var startErr error
+	returnedBeforeRelease := false
+	select {
+	case startErr = <-startDone:
+		returnedBeforeRelease = true
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Always release the drain before any assertion can fail or cleanup begins.
+	releaseDrain()
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not finish after the drain barrier was released")
+	}
+	if !returnedBeforeRelease {
+		select {
+		case startErr = <-startDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("overlapping Start did not return after Stop completed")
+		}
+	}
+	if !returnedBeforeRelease || startErr == nil || startErr.Error() != "sing-box: stopping" {
+		if startErr == nil {
+			s.Stop() // Clean up the queued-start behavior this test detects.
+		}
+		t.Fatalf("Start during drain returned before release=%v, err=%v; want immediate sing-box: stopping", returnedBeforeRelease, startErr)
+	}
+
+	if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("explicit Start after Stop completed: %v", err)
+	}
+}
+
 func TestGlobalDevicesSurviveZeroUsersAndKernelReplacement(t *testing.T) {
 	clock := &testDeviceClock{now: time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)}
 	s := New(config.KernelConfig{})
 	s.deviceSnapshot = newGlobalDeviceSnapshot(clock.Now)
 	input := map[int][]string{7: {"198.51.100.7"}}
-	s.UpdateGlobalDevices(input)
 	acceptedAt := clock.Now()
+	s.UpdateGlobalDevices(input, acceptedAt, make(chan struct{}))
 	input[7][0] = "203.0.113.9"
 
 	clock.Set(acceptedAt.Add(10 * time.Second))
@@ -412,21 +560,100 @@ func TestGlobalDevicesSurviveZeroUsersAndKernelReplacement(t *testing.T) {
 	}
 }
 
+func TestGlobalDevicesKeepReceiptTimeAndSession(t *testing.T) {
+	receivedAt := time.Now()
+	clock := &testDeviceClock{now: receivedAt.Add(59 * time.Second)}
+	s := New(config.KernelConfig{})
+	s.deviceSnapshot = newGlobalDeviceSnapshot(clock.Now)
+	tracker := s.initializeConnTracker([]model.UserSpec{{ID: 7, UUID: "uuid-7"}})
+	state := tracker.users[7]
+	state.addConn("203.0.113.7")
+
+	const knownIP = "198.51.100.7"
+	devices := map[int][]string{7: {knownIP}}
+	oldDone := make(chan struct{})
+	s.UpdateGlobalDevices(devices, receivedAt, oldDone)
+	if ips, gotAt, fresh := tracker.globalDevices.read(7); !fresh || gotAt != receivedAt || !ips[knownIP] {
+		t.Errorf("delayed snapshot = (%v, %v, %v), want fresh with original receipt time %v", ips, gotAt, fresh, receivedAt)
+	}
+
+	rejected := func() bool {
+		state.mu.RLock()
+		defer state.mu.RUnlock()
+		return tracker.deviceLimitExceededLocked(state, 7, knownIP, 1)
+	}
+	clock.Set(receivedAt.Add(60 * time.Second))
+	if rejected() {
+		t.Error("globally known device must be allowed at exactly 60 seconds")
+	}
+	clock.Set(receivedAt.Add(60*time.Second + time.Nanosecond))
+	if !rejected() {
+		t.Error("a delayed snapshot must expire after 60 seconds from receipt")
+	}
+
+	oldAt := receivedAt.Add(2 * time.Minute)
+	clock.Set(oldAt)
+	s.UpdateGlobalDevices(devices, oldAt, oldDone)
+	if rejected() {
+		t.Fatal("the live session should provide a fresh device view")
+	}
+	close(oldDone)
+	if !rejected() {
+		t.Error("ending the session must immediately restore the local device limit")
+	}
+
+	newAt := oldAt.Add(time.Second)
+	clock.Set(newAt)
+	newDone := make(chan struct{})
+	const newIP = "198.51.100.8"
+	s.UpdateGlobalDevices(map[int][]string{7: {newIP}}, newAt, newDone)
+	assertNewSnapshot := func(reason string) {
+		t.Helper()
+		ips, gotAt, fresh := tracker.globalDevices.read(7)
+		if !fresh || gotAt != newAt || len(ips) != 1 || !ips[newIP] {
+			t.Errorf("%s displaced the live session snapshot: (%v, %v, %v)", reason, ips, gotAt, fresh)
+		}
+	}
+	assertNewSnapshot("initial new session update")
+
+	// Simulate a candidate crossing the expiry boundary while waiting for the
+	// snapshot lock. An early clock check alone would admit it.
+	snapshot := s.deviceSnapshot
+	snapshot.now = func() time.Time {
+		if snapshot.mu.TryRLock() {
+			snapshot.mu.RUnlock()
+			return newAt
+		}
+		return newAt.Add(time.Nanosecond)
+	}
+	s.UpdateGlobalDevices(devices, newAt.Add(-60*time.Second), newDone)
+	snapshot.now = clock.Now
+	assertNewSnapshot("a candidate that expired before publication")
+	s.UpdateGlobalDevices(devices, time.Time{}, newDone)
+	assertNewSnapshot("a candidate without a receipt time")
+	s.UpdateGlobalDevices(devices, clock.Now(), nil)
+	assertNewSnapshot("a candidate without a session")
+	// A previously drained event still carries its old session at apply time.
+	s.UpdateGlobalDevices(devices, clock.Now(), oldDone)
+	assertNewSnapshot("an event applied after its session ended")
+}
+
 func TestGlobalDevicesFreshnessAndClear(t *testing.T) {
 	clock := &testDeviceClock{now: time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)}
 	s := New(config.KernelConfig{})
 	s.deviceSnapshot = newGlobalDeviceSnapshot(clock.Now)
 	first := s.initializeConnTracker(nil)
 	second := s.initializeConnTracker(nil)
-	s.UpdateGlobalDevices(map[int][]string{7: {"198.51.100.7"}})
+	sessionDone := make(chan struct{})
 	acceptedAt := clock.Now()
+	s.UpdateGlobalDevices(map[int][]string{7: {"198.51.100.7"}}, acceptedAt, sessionDone)
 	_, snapshotAcceptedAt, fresh := first.globalDevices.read(7)
 	if !fresh || snapshotAcceptedAt != acceptedAt {
 		t.Fatalf("initial device state freshness = (%v, %v), want fresh at %v", snapshotAcceptedAt, fresh, acceptedAt)
 	}
 
 	clock.Set(acceptedAt.Add(5 * time.Second))
-	second.UpdateGlobalDevices(nil)
+	second.UpdateGlobalDevices(nil, clock.Now(), sessionDone)
 	ips, stillAcceptedAt, fresh := first.globalDevices.read(7)
 	if !fresh || !ips["198.51.100.7"] || stillAcceptedAt != acceptedAt {
 		t.Fatalf("unknown update changed snapshot: (%v, %v, %v)", ips, stillAcceptedAt, fresh)
@@ -463,7 +690,7 @@ func TestGlobalDevicesFreshnessAndClear(t *testing.T) {
 
 	clock.Set(acceptedAt.Add(61 * time.Second))
 	emptyUpdateAt := clock.Now()
-	s.UpdateGlobalDevices(map[int][]string{})
+	s.UpdateGlobalDevices(map[int][]string{}, emptyUpdateAt, sessionDone)
 	ips, emptyAcceptedAt, fresh := first.globalDevices.read(7)
 	if len(ips) != 0 || !fresh || emptyAcceptedAt != emptyUpdateAt {
 		t.Fatalf("explicit empty update = (%v, %v, %v), want empty fresh snapshot at %v", ips, emptyAcceptedAt, fresh, emptyUpdateAt)
@@ -475,7 +702,7 @@ func TestGlobalDevicesFreshnessAndClear(t *testing.T) {
 	other := New(config.KernelConfig{})
 	otherClock := &testDeviceClock{now: clock.Now()}
 	other.deviceSnapshot = newGlobalDeviceSnapshot(otherClock.Now)
-	other.UpdateGlobalDevices(map[int][]string{8: {"203.0.113.8"}})
+	other.UpdateGlobalDevices(map[int][]string{8: {"203.0.113.8"}}, otherClock.Now(), make(chan struct{}))
 	otherTracker := other.initializeConnTracker(nil)
 	s.ClearGlobalDevices()
 	if _, clearedAt, fresh := second.globalDevices.read(7); clearedAt != (time.Time{}) || fresh {

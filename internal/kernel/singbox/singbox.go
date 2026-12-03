@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -25,9 +26,12 @@ import (
 	"github.com/hexllm/cbnode/internal/nlog"
 )
 
-// drainTimeout is how long stop()/recycleOldBox wait for in-flight connections
+// drainTimeout is how long drainAndCloseBox waits for in-flight connections
 // to finish naturally before hard-closing the instance.
 const drainTimeout = 5 * time.Second
+
+// ErrStopping reports that Start overlapped a drain and was not queued.
+var ErrStopping = errors.New("sing-box: stopping")
 
 // SingBox implements kernel.Kernel by embedding sing-box as a Go library.
 //
@@ -43,6 +47,11 @@ type SingBox struct {
 	box    *box.Box
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// stopping is set under mu until the current and all retired boxes close.
+	// Retirements are registered under mu before a Stop can begin waiting.
+	stopping     chan struct{}
+	retiredBoxes sync.WaitGroup
 
 	users      []model.UserSpec
 	nodeConfig *model.NodeSpec
@@ -91,6 +100,9 @@ func (s *SingBox) Protocols() []string {
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopping != nil {
+		return ErrStopping
+	}
 	return s.startLocked(nodeConfig, users, tls)
 }
 
@@ -177,7 +189,12 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	// box.New above already validated the config, so a bad config still leaves
 	// the old instance untouched.
 	if oldBox != nil {
-		go recycleOldBox(oldBox, oldCancel, oldTracker)
+		s.retiredBoxes.Add(1)
+		go func() {
+			defer s.retiredBoxes.Done()
+			drainAndCloseBox(oldBox, oldCancel, oldTracker)
+			nlog.Core().Debug("sing-box: old instance recycled")
+		}()
 	}
 
 	if err := instance.Start(); err != nil {
@@ -230,33 +247,24 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	return nil
 }
 
-// recycleOldBox gracefully shuts down a previous sing-box instance in the
-// background. It waits for in-flight connections to drain, then hard-closes.
-// This avoids blocking the new instance's startup.
-//
-// Upstream sing-box exposes no way to close only the old listeners
-// (InboundManager has no Close/Remove), so the old instance keeps its listen
-// sockets until Box.Close(). With reuse_addr the kernel may hand new
-// connections to either instance during the drain window; those served by the
-// old instance use the previous config and end when it is closed (≤ drainTimeout).
-func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldTracker *ConnTracker) {
-	// Step 1: drain in-flight connections (best-effort).
-	if oldTracker != nil {
+// drainAndCloseBox gives in-flight connections time to finish. Upstream
+// sing-box has no inbound-only close API, so listen sockets remain open until
+// Box.Close(). During a rebuild either generation can accept during the drain.
+func drainAndCloseBox(instance *box.Box, cancel context.CancelFunc, tracker *ConnTracker) {
+	if tracker != nil {
 		deadline := time.Now().Add(drainTimeout)
 		for time.Now().Before(deadline) {
-			if oldTracker.ActiveCount() == 0 {
+			if tracker.ActiveCount() == 0 {
 				break
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
 
-	// Step 2: hard-close everything (listeners, routers, outbounds, connections).
-	oldBox.Close()
-	if oldCancel != nil {
-		oldCancel()
+	instance.Close()
+	if cancel != nil {
+		cancel()
 	}
-	nlog.Core().Debug("sing-box: old instance recycled")
 }
 
 // customFingerprint hashes the config sections that cannot be hot-swapped:
@@ -367,11 +375,18 @@ func (s *SingBox) registerTracker(ctx context.Context) {
 }
 
 func (s *SingBox) Stop() {
-	// Snapshot the handles and clear all state under the lock, then drain
-	// and close OUTSIDE the lock: the drain can take up to drainTimeout and
-	// must not block IsRunning/GetUserTraffic, and readers must never observe
-	// a half-stopped kernel (box gone but stale users/tracker still set).
 	s.mu.Lock()
+	if done := s.stopping; done != nil {
+		s.mu.Unlock()
+		<-done
+		return
+	}
+	done := make(chan struct{})
+	s.stopping = done
+
+	// Detach the current handles under mu, then drain outside it so readers
+	// remain responsive. Start rejects overlapping calls, and other rebuild
+	// paths see a nil box, so no new retirements can be registered here.
 	boxToClose := s.box
 	cancelFn := s.cancel
 	tracker := s.connTracker
@@ -392,28 +407,16 @@ func (s *SingBox) Stop() {
 	if remoteLists != nil {
 		remoteLists.Close()
 	}
-	if boxToClose == nil {
-		return
+	if boxToClose != nil {
+		drainAndCloseBox(boxToClose, cancelFn, tracker)
 	}
+	// A failed rebuild may leave only retired boxes with open listeners.
+	s.retiredBoxes.Wait()
 
-	// Step 1: wait for in-flight connections to drain naturally (best-effort).
-	// Upstream sing-box has no inbound-only close API, so listeners stay open
-	// during the drain window; Box.Close() below tears down everything.
-	if tracker != nil {
-		deadline := time.Now().Add(drainTimeout)
-		for time.Now().Before(deadline) {
-			if tracker.ActiveCount() == 0 {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-
-	// Step 2: hard-close everything that is still open.
-	boxToClose.Close()
-	if cancelFn != nil {
-		cancelFn()
-	}
+	s.mu.Lock()
+	close(done)
+	s.stopping = nil
+	s.mu.Unlock()
 }
 
 func (s *SingBox) IsRunning() bool {
@@ -451,17 +454,17 @@ func (s *SingBox) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 	}
 }
 
-// UpdateGlobalDevices updates the global device state from panel (for multi-node).
-func (s *SingBox) UpdateGlobalDevices(users map[int][]string) {
+// UpdateGlobalDevices applies a device snapshot from a live panel session.
+func (s *SingBox) UpdateGlobalDevices(users map[int][]string, receivedAt time.Time, sessionDone <-chan struct{}) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.deviceSnapshot == nil {
 		return
 	}
-	s.deviceSnapshot.update(users)
+	s.deviceSnapshot.update(users, receivedAt, sessionDone)
 }
 
-// ClearGlobalDevices clears the global device state (on WS disconnect).
+// ClearGlobalDevices releases the snapshot when the logical node stops.
 func (s *SingBox) ClearGlobalDevices() {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

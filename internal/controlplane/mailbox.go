@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"sync"
+	"time"
 
 	"github.com/hexllm/cbnode/internal/model"
 )
@@ -12,11 +13,14 @@ type MailboxState struct {
 	Config         *model.NodeSpec
 	Intervals      SyncIntervals
 	Users          []model.UserSpec
-	DeviceUsers    map[int][]string
 	HasConfig      bool
 	HasUsers       bool
 	HasDevices     bool
 	NeedsReconcile bool
+
+	DeviceUsers       map[int][]string
+	DeviceReceivedAt  time.Time       `json:"-"`
+	DeviceSessionDone <-chan struct{} `json:"-"`
 }
 
 // MailboxVersion orders WS events against REST requests. It advances even
@@ -36,12 +40,14 @@ type NodeMailbox struct {
 	config         *model.NodeSpec
 	intervals      SyncIntervals
 	users          []model.UserSpec // nil denotes an unknown baseline
-	deviceUsers    map[int][]string
 	dirtyConfig    bool
 	dirtyUsers     bool
-	dirtyDevices   bool
 	needsReconcile bool
 	notifyCh       chan struct{}
+
+	deviceUsers       map[int][]string // nil denotes no pending device snapshot
+	deviceReceivedAt  time.Time
+	deviceSessionDone <-chan struct{}
 }
 
 func NewNodeMailbox() *NodeMailbox {
@@ -184,11 +190,18 @@ func (m *NodeMailbox) Apply(event Event) {
 			changed = true
 		}
 	case EventSyncDevices:
-		if event.DeviceUsers != nil {
-			m.deviceUsers = cloneDeviceUsers(event.DeviceUsers)
-			m.dirtyDevices = true
-			changed = true
+		if event.DeviceUsers == nil || !deviceSessionActive(event.DeviceSessionDone) {
+			break
 		}
+		devices := cloneDeviceUsers(event.DeviceUsers)
+		// A late callback may lose its session while copying the device map.
+		if !deviceSessionActive(event.DeviceSessionDone) {
+			break
+		}
+		m.deviceUsers = devices
+		m.deviceReceivedAt = event.DeviceReceivedAt
+		m.deviceSessionDone = event.DeviceSessionDone
+		changed = true
 	case EventSyncUserDelta:
 		if len(event.DeltaUsers) > 0 {
 			if m.users == nil || !applyUserDelta(&m.users, event.DeltaAction, event.DeltaUsers) {
@@ -234,13 +247,32 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 		state.HasUsers = true
 		m.dirtyUsers = false
 	}
-	if m.dirtyDevices && m.deviceUsers != nil {
-		state.DeviceUsers = cloneDeviceUsers(m.deviceUsers)
-		state.HasDevices = true
-		m.dirtyDevices = false
+	if m.deviceUsers != nil {
+		if deviceSessionActive(m.deviceSessionDone) {
+			// Hand off the mailbox-owned copy; the session can still end after drain.
+			state.DeviceUsers = m.deviceUsers
+			state.DeviceReceivedAt = m.deviceReceivedAt
+			state.DeviceSessionDone = m.deviceSessionDone
+			state.HasDevices = true
+		}
+		m.deviceUsers = nil
+		m.deviceReceivedAt = time.Time{}
+		m.deviceSessionDone = nil
 	}
 	m.needsReconcile = false
 	return state
+}
+
+func deviceSessionActive(done <-chan struct{}) bool {
+	if done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return false
+	default:
+		return true
+	}
 }
 
 func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {

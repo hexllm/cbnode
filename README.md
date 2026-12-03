@@ -26,9 +26,10 @@ always `singbox`.
   the fallback polling interval (`base_config.pull_interval`) and traffic
   reporting interval (`base_config.push_interval`). The WebSocket setup budget
   covers both the HTTP upgrade and the first application reply.
-- **User controls**: speed limit, device limit, alive-IP tracking, hot update;
-  valid device snapshots persist across kernel restarts for each node, and their
-  expiry continues from the original receive time
+- **User controls**: speed limit, device limit, alive-IP tracking, hot update.
+  Device snapshots are usable within their WebSocket session for up to 60
+  seconds from local receipt of the complete message. They survive kernel
+  rebuilds and are cleared on node exit after current and retired listeners close.
 - **DNS unlock split** (`action = dns`) and **remote plain-text domain lists** with
   hot reload (see below)
 - **Custom outbounds**: panel-managed chain proxies — `shadowsocks` / `trojan` /

@@ -2,8 +2,11 @@ package controlplane
 
 import (
 	"testing"
+	"time"
 
+	"github.com/hexllm/cbnode/internal/config"
 	"github.com/hexllm/cbnode/internal/model"
+	"github.com/hexllm/cbnode/internal/panel"
 )
 
 func TestNodeMailboxLatestStateAndNotifyCollapse(t *testing.T) {
@@ -55,7 +58,12 @@ func TestNodeMailboxDiscardConfigThrough(t *testing.T) {
 			} else {
 				mb.Apply(Event{Type: EventSyncUsers, Users: users})
 			}
-			mb.Apply(Event{Type: EventSyncDevices, DeviceUsers: map[int][]string{1: {"192.0.2.1"}}})
+			mb.Apply(Event{
+				Type:              EventSyncDevices,
+				DeviceUsers:       map[int][]string{1: {"192.0.2.1"}},
+				DeviceReceivedAt:  time.Now(),
+				DeviceSessionDone: make(chan struct{}),
+			})
 			version := mb.Version()
 
 			mb.discardConfigThrough(beforeFetch)
@@ -100,15 +108,71 @@ func TestNodeMailboxFullUsersOverwriteAndDeltaBeforeBaseline(t *testing.T) {
 
 func TestNodeMailboxDevicesLatestWins(t *testing.T) {
 	mb := NewNodeMailbox()
-	mb.Apply(Event{Type: EventSyncDevices, DeviceUsers: map[int][]string{1: {"1.1.1.1"}}})
-	mb.Apply(Event{Type: EventSyncDevices, DeviceUsers: map[int][]string{1: {"2.2.2.2"}}})
+	event := Event{
+		Type:              EventSyncDevices,
+		DeviceUsers:       map[int][]string{1: {"192.0.2.1"}},
+		DeviceReceivedAt:  time.Now(),
+		DeviceSessionDone: make(chan struct{}),
+	}
+	mb.Apply(event)
+	event.DeviceUsers = map[int][]string{1: {"192.0.2.2"}}
+	mb.Apply(event)
 	mb.MarkReady()
 	state := mb.DrainIfReady()
 	if !state.HasDevices {
 		t.Fatal("expected devices state")
 	}
-	if got := state.DeviceUsers[1][0]; got != "2.2.2.2" {
+	if got := state.DeviceUsers[1][0]; got != "192.0.2.2" {
 		t.Fatalf("unexpected device state: %v", state.DeviceUsers)
+	}
+}
+
+func TestNodeMailboxDeviceSessionOwnership(t *testing.T) {
+	mb := NewNodeMailbox()
+	oldDone := make(chan struct{})
+	newDone := make(chan struct{})
+	receivedAt := time.Now()
+	apply := func(users map[int][]string, at time.Time, done <-chan struct{}) {
+		t.Helper()
+		event, err := TranslateWSEvent(panel.WSEvent{
+			Type:              panel.WSEventSyncDevices,
+			DeviceUsers:       users,
+			DeviceReceivedAt:  at,
+			DeviceSessionDone: done,
+		}, config.KernelConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mb.Apply(event)
+	}
+	oldDevices := map[int][]string{7: {"192.0.2.7"}}
+
+	// A node that has yet to register for status can still receive a snapshot.
+	apply(oldDevices, receivedAt, oldDone)
+	close(oldDone)
+	mb.MarkReady()
+	if state := mb.DrainIfReady(); state.HasDevices || state.DeviceUsers != nil {
+		t.Fatalf("drained a snapshot whose session ended during startup: %+v", state)
+	}
+
+	// A late callback from the ended session must not replace the new slot,
+	// even with a later read timestamp and a coalesced mailbox wakeup.
+	newAt := receivedAt.Add(time.Second)
+	newDevices := map[int][]string{7: {"198.51.100.7"}}
+	apply(newDevices, newAt, newDone)
+	apply(oldDevices, newAt.Add(time.Second), oldDone)
+	apply(nil, newAt, newDone)
+	newDevices[7][0] = "203.0.113.7"
+	state := mb.DrainIfReady()
+	ips := state.DeviceUsers[7]
+	if !state.HasDevices || len(ips) != 1 || ips[0] != "198.51.100.7" ||
+		state.DeviceReceivedAt != newAt || state.DeviceSessionDone != newDone {
+		t.Fatalf("did not drain the copied new session snapshot with its metadata: %+v", state)
+	}
+
+	apply(map[int][]string{}, newAt, newDone)
+	if state := mb.DrainIfReady(); !state.HasDevices || state.DeviceUsers == nil || len(state.DeviceUsers) != 0 {
+		t.Fatalf("explicit empty snapshot must still clear the device view: %+v", state)
 	}
 }
 

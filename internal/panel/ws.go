@@ -1,10 +1,12 @@
 package panel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"net/url"
@@ -59,8 +61,10 @@ type WSEvent struct {
 	DeltaUsers  []User // users affected by the delta
 
 	// Device sync fields
-	DeviceUsers map[int][]string // userID -> IPs (for sync.devices)
-	NodeID      int
+	DeviceUsers       map[int][]string // userID -> IPs (for sync.devices)
+	DeviceReceivedAt  time.Time        `json:"-"`
+	DeviceSessionDone <-chan struct{}  `json:"-"`
+	NodeID            int
 
 	// Agent operation fields (for agent.op / legacy agent.upgrade)
 	AgentRequestID string
@@ -216,6 +220,21 @@ func validateWSAuthReply(messageType int, payload []byte) error {
 	return nil
 }
 
+const wsReadBufferSize = 4096
+
+type completeMessageReader struct {
+	reader io.Reader
+}
+
+func (r completeMessageReader) Read(p []byte) (int, error) {
+	// Keep reads below the dialer's buffer so Gorilla consumes buffered bytes first.
+	return r.reader.Read(p[:min(len(p), wsReadBufferSize-1)])
+}
+
+func readCompleteMessage(reader io.Reader) ([]byte, error) {
+	return io.ReadAll(completeMessageReader{reader: reader})
+}
+
 // Run connects and reconnects until ctx is cancelled.
 func (w *WSClient) Run(ctx context.Context) {
 	backoff := w.cfg.BackoffInitial
@@ -322,6 +341,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 	var setupConn *wsSetupConn
 	var stopSetupClose func() bool
 	dialer := websocket.Dialer{
+		ReadBufferSize: wsReadBufferSize,
 		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := tcpDialer.DialContext(ctx, network, addr)
 			if err != nil {
@@ -333,7 +353,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 			return setupConn, nil
 		},
 	}
-	conn, _, err := dialer.DialContext(setupCtx, u.String(), nil)
+	conn, resp, err := dialer.DialContext(setupCtx, u.String(), nil)
 	if stopSetupClose != nil {
 		defer stopSetupClose()
 	}
@@ -351,6 +371,10 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	if err := setupErr(err); err != nil {
 		return fmt.Errorf("dial: %w", err)
+	}
+	// No extensions were offered, so even an empty extension header is invalid.
+	if len(resp.Header.Values("Sec-WebSocket-Extensions")) != 0 {
+		return errors.New("unexpected WebSocket extensions in upgrade response")
 	}
 
 	conn.SetReadLimit(10 << 20) // 10MB max message size
@@ -379,7 +403,11 @@ func (w *WSClient) connect(ctx context.Context) error {
 	conn.SetPongHandler(func(string) error { return refreshWatchdog() })
 
 	// Read the complete first application message under the original setup deadline.
-	messageType, payload, readErr := conn.ReadMessage()
+	messageType, messageReader, readErr := conn.NextReader()
+	var payload []byte
+	if readErr == nil {
+		payload, readErr = readCompleteMessage(messageReader)
+	}
 	if readErr != nil {
 		if err := setupErr(readErr); errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("read auth response: %w", err)
@@ -430,6 +458,10 @@ func (w *WSClient) connect(ctx context.Context) error {
 		w.writeCh = nil
 		w.writeMu.Unlock()
 	}()
+	// Device snapshots belong to this authenticated session and must outlive setup.
+	sessionCtx, endSession := context.WithCancel(ctx)
+	defer endSession()
+	sessionDone := sessionCtx.Done()
 	cancelSetup()
 
 	w.notifyStatus(true)
@@ -440,7 +472,23 @@ func (w *WSClient) connect(ctx context.Context) error {
 		defer close(done)
 		for {
 			var msg wsMessage
-			if err := conn.ReadJSON(&msg); err != nil {
+			var receivedAt time.Time
+			// A JSON value can end before the final WebSocket continuation.
+			_, messageReader, err := conn.NextReader()
+			if err == nil {
+				var payload []byte
+				payload, err = readCompleteMessage(messageReader)
+				if err == nil {
+					receivedAt = time.Now()
+					// Preserve ReadJSON's single-value decode for text and binary messages.
+					err = json.NewDecoder(bytes.NewReader(payload)).Decode(&msg)
+					if err == io.EOF {
+						err = io.ErrUnexpectedEOF
+					}
+				}
+			}
+			if err != nil {
+				endSession()
 				select {
 				case errCh <- err:
 				default:
@@ -449,9 +497,9 @@ func (w *WSClient) connect(ctx context.Context) error {
 			}
 			// Any successful data read keeps the peer alive; ping/pong
 			// control frames refresh the deadline in the handlers above.
-			conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+			conn.SetReadDeadline(receivedAt.Add(wsReadTimeout))
 			nlog.Core().Debug("ws recv", "event", msg.Event, "data", wsRecvLogData(msg.Event, msg.Data))
-			w.handleMessage(msg)
+			w.handleSessionMessage(msg, receivedAt, sessionDone)
 			if msg.Event == "ping" {
 				select {
 				case writeCh <- wsMessage{Event: "pong"}:
@@ -465,6 +513,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			endSession()
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			conn.WriteMessage(websocket.CloseMessage,
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
@@ -498,6 +547,10 @@ func (w *WSClient) connect(ctx context.Context) error {
 }
 
 func (w *WSClient) handleMessage(msg wsMessage) {
+	w.handleSessionMessage(msg, time.Time{}, nil)
+}
+
+func (w *WSClient) handleSessionMessage(msg wsMessage, receivedAt time.Time, sessionDone <-chan struct{}) {
 	switch msg.Event {
 	case "ping":
 		// Server ping — handled by the pong timer reset above
@@ -506,30 +559,16 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 	case "auth.success":
 		nlog.Core().Debug("ws auth confirmed")
 
-	case WSEventSyncConfig:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncUsers:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncUserDelta:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncDevices:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncNodes:
-		w.handleDataEvent(msg)
-
-	case WSEventAgentOp, WSEventAgentUpgrade:
-		w.handleDataEvent(msg)
+	case WSEventSyncConfig, WSEventSyncUsers, WSEventSyncUserDelta, WSEventSyncDevices, WSEventSyncNodes,
+		WSEventAgentOp, WSEventAgentUpgrade:
+		w.handleDataEvent(msg, receivedAt, sessionDone)
 
 	default:
 		nlog.Core().Debug("ws unknown event", "event", msg.Event)
 	}
 }
 
-func (w *WSClient) handleDataEvent(msg wsMessage) {
+func (w *WSClient) handleDataEvent(msg wsMessage, receivedAt time.Time, sessionDone <-chan struct{}) {
 	var event WSEvent
 	event.Type = msg.Event
 
@@ -639,6 +678,8 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			return
 		}
 		event.DeviceUsers = p.Users
+		event.DeviceReceivedAt = receivedAt
+		event.DeviceSessionDone = sessionDone
 		event.NodeID = p.NodeID
 
 	case WSEventSyncNodes:

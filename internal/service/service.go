@@ -184,9 +184,12 @@ func (s *Service) Run(ctx context.Context) error {
 		return fmt.Errorf("cert manager: %w", err)
 	}
 	defer s.cert.Stop()
-	// Register kernel cleanup before initial setup: a failed initial start may
-	// already have created a RemoteListManager that must not outlive Run.
-	defer s.kernel.Stop()
+	// Register cleanup before initial setup, which may leave a partial start.
+	defer func() {
+		// Keep the node snapshot until both current and retired listeners close.
+		s.kernel.Stop()
+		s.kernel.ClearGlobalDevices()
+	}()
 
 	// Handshake: get WS config + initial data in one call
 	if err := s.initialSetup(ctx); err != nil {
@@ -467,7 +470,12 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 		s.machineMailbox.RejectUsers(state.Version.Users)
 	}
 	if state.HasDevices {
-		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncDevices, DeviceUsers: state.DeviceUsers})
+		s.handleWSEvent(ctx, controlplane.Event{
+			Type:              controlplane.EventSyncDevices,
+			DeviceUsers:       state.DeviceUsers,
+			DeviceReceivedAt:  state.DeviceReceivedAt,
+			DeviceSessionDone: state.DeviceSessionDone,
+		})
 	}
 	if state.NeedsReconcile {
 		s.requestWSResync(ctx, "machine_mailbox_reconcile")
@@ -495,9 +503,8 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		} else {
 			nlog.Core().Info("ws disconnected")
 		}
-		// Clear global device state on disconnect.
-		s.kernel.ClearGlobalDevices()
 	}
+	// Device snapshots expire with their own session, independently of status delivery.
 	s.requestFullPoll(ctx)
 }
 
@@ -556,7 +563,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	case controlplane.EventSyncDevices:
 		// Sync global device state
 		if event.DeviceUsers != nil {
-			s.kernel.UpdateGlobalDevices(event.DeviceUsers)
+			s.kernel.UpdateGlobalDevices(event.DeviceUsers, event.DeviceReceivedAt, event.DeviceSessionDone)
 		}
 
 	default:

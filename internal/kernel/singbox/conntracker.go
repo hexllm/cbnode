@@ -68,13 +68,16 @@ func (u *userStats) aliveIPList() map[string]bool {
 
 // ─── ConnTracker ────────────────────────────────────────────────────────────
 
+const globalDeviceSnapshotTTL = 60 * time.Second
+
 // globalDeviceSnapshot is shared by tracker generations belonging to one node.
 // Replacements are copied and immutable after publication.
 type globalDeviceSnapshot struct {
-	mu         sync.RWMutex
-	devices    map[int]map[string]bool
-	receivedAt time.Time
-	now        func() time.Time
+	mu          sync.RWMutex
+	devices     map[int]map[string]bool
+	receivedAt  time.Time
+	sessionDone <-chan struct{}
+	now         func() time.Time
 }
 
 func newGlobalDeviceSnapshot(now func() time.Time) *globalDeviceSnapshot {
@@ -84,7 +87,7 @@ func newGlobalDeviceSnapshot(now func() time.Time) *globalDeviceSnapshot {
 	return &globalDeviceSnapshot{devices: make(map[int]map[string]bool), now: now}
 }
 
-func (s *globalDeviceSnapshot) update(users map[int][]string) {
+func (s *globalDeviceSnapshot) update(users map[int][]string, receivedAt time.Time, sessionDone <-chan struct{}) {
 	if users == nil {
 		return
 	}
@@ -98,18 +101,37 @@ func (s *globalDeviceSnapshot) update(users map[int][]string) {
 	}
 
 	s.mu.Lock()
+	// Check at publication time, including any time spent waiting for this lock.
+	if !s.freshLocked(receivedAt, sessionDone) {
+		s.mu.Unlock()
+		return
+	}
 	s.devices = devices
-	s.receivedAt = s.now()
+	s.receivedAt = receivedAt
+	s.sessionDone = sessionDone
 	s.mu.Unlock()
 	nlog.Core().Debug("global device state updated", "users", len(users))
 }
 
 func (s *globalDeviceSnapshot) clear() {
 	s.mu.Lock()
-	s.devices = make(map[int]map[string]bool)
+	s.devices = nil
 	s.receivedAt = time.Time{}
+	s.sessionDone = nil
 	s.mu.Unlock()
 	nlog.Core().Debug("global device state cleared")
+}
+
+func (s *globalDeviceSnapshot) freshLocked(receivedAt time.Time, sessionDone <-chan struct{}) bool {
+	if receivedAt.IsZero() || sessionDone == nil || s.now().Sub(receivedAt) > globalDeviceSnapshotTTL {
+		return false
+	}
+	select {
+	case <-sessionDone:
+		return false
+	default:
+		return true
+	}
 }
 
 func (s *globalDeviceSnapshot) read(userID int) (map[string]bool, time.Time, bool) {
@@ -123,8 +145,7 @@ func (s *globalDeviceSnapshot) read(userID int) (map[string]bool, time.Time, boo
 			ips[ip] = true
 		}
 	}
-	fresh := !s.receivedAt.IsZero() && s.now().Sub(s.receivedAt) <= 60*time.Second
-	return ips, s.receivedAt, fresh
+	return ips, s.receivedAt, s.freshLocked(s.receivedAt, s.sessionDone)
 }
 
 // ConnTracker provides per-user traffic counting, alive IP tracking, device
@@ -215,12 +236,12 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 	t.usersMu.Unlock()
 }
 
-// UpdateGlobalDevices syncs global device state from panel.
-func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string) {
-	t.globalDevices.update(users)
+// UpdateGlobalDevices applies a device snapshot from a live panel session.
+func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string, receivedAt time.Time, sessionDone <-chan struct{}) {
+	t.globalDevices.update(users, receivedAt, sessionDone)
 }
 
-// ClearGlobalDevices resets global device state (on WS disconnect).
+// ClearGlobalDevices releases the logical node's snapshot.
 func (t *ConnTracker) ClearGlobalDevices() {
 	t.globalDevices.clear()
 }

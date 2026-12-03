@@ -1,14 +1,20 @@
 package panel
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -239,7 +245,7 @@ func TestWSClient_SyncUsersEmptyList(t *testing.T) {
 
 	// Explicit empty array must be delivered as a non-nil empty slice.
 	emptyData, _ := json.Marshal(syncUsersPayload{Users: []User{}, NodeID: 5})
-	w.handleDataEvent(wsMessage{Event: WSEventSyncUsers, Data: emptyData})
+	w.handleMessage(wsMessage{Event: WSEventSyncUsers, Data: emptyData})
 	if len(received) != 1 {
 		t.Fatalf("expected empty users event to be delivered, got %d events", len(received))
 	}
@@ -251,20 +257,20 @@ func TestWSClient_SyncUsersEmptyList(t *testing.T) {
 	}
 
 	// Missing "users" key must still be dropped.
-	w.handleDataEvent(wsMessage{Event: WSEventSyncUsers, Data: []byte(`{"node_id":5})`)})
+	w.handleMessage(wsMessage{Event: WSEventSyncUsers, Data: []byte(`{"node_id":5})`)})
 	if len(received) != 1 {
 		t.Fatalf("payload without users field must be ignored, got %d events", len(received))
 	}
 
 	// JSON null must never be treated as "clear all users".
-	w.handleDataEvent(wsMessage{Event: WSEventSyncUsers, Data: []byte(`{"users":null,"node_id":5}`)})
+	w.handleMessage(wsMessage{Event: WSEventSyncUsers, Data: []byte(`{"users":null,"node_id":5}`)})
 	if len(received) != 1 {
 		t.Fatalf("payload with null users must be ignored, got %d events", len(received))
 	}
 
 	// Non-empty list keeps working.
 	data, _ := json.Marshal(syncUsersPayload{Users: []User{{ID: 1, UUID: "abc"}}})
-	w.handleDataEvent(wsMessage{Event: WSEventSyncUsers, Data: data})
+	w.handleMessage(wsMessage{Event: WSEventSyncUsers, Data: data})
 	if len(received) != 2 || len(received[1].Users) != 1 {
 		t.Fatalf("expected non-empty users event, got %+v", received)
 	}
@@ -273,9 +279,11 @@ func TestWSClient_SyncUsersEmptyList(t *testing.T) {
 func TestWSClient_SyncDevicesSnapshotPresence(t *testing.T) {
 	var received []WSEvent
 	w := &WSClient{onEvent: func(e WSEvent) { received = append(received, e) }}
+	receivedAt := time.Now().Add(-59 * time.Second)
+	sessionDone := make(chan struct{})
 
 	for _, data := range []string{
-		`{"users":{"7":["192.0.2.7","2001:db8::7"]},"node_id":42}`,
+		`{"users":{"7":["192.0.2.7","2001:db8::7"]},"node_id":42,"timestamp":1}`,
 		`{"users":{},"node_id":42}`,
 		`{"users":[],"node_id":42}`,
 		`{"node_id":42}`,
@@ -284,7 +292,7 @@ func TestWSClient_SyncDevicesSnapshotPresence(t *testing.T) {
 		`{"users":"not-a-device-map","node_id":42}`,
 		`{"users":{"7":{"not":"an IP list"}},"node_id":42}`,
 	} {
-		w.handleMessage(wsMessage{Event: WSEventSyncDevices, Data: []byte(data)})
+		w.handleSessionMessage(wsMessage{Event: WSEventSyncDevices, Data: []byte(data)}, receivedAt, sessionDone)
 	}
 
 	if len(received) != 5 {
@@ -297,6 +305,9 @@ func TestWSClient_SyncDevicesSnapshotPresence(t *testing.T) {
 		}
 		if event.NodeID != 42 {
 			t.Errorf("event[%d].NodeID = %d, want logical node ID 42", i, event.NodeID)
+		}
+		if event.DeviceReceivedAt != receivedAt || event.DeviceSessionDone != sessionDone {
+			t.Errorf("event[%d] did not retain the original receipt time and session signal", i)
 		}
 	}
 
@@ -331,6 +342,69 @@ func TestWSClient_SyncDevicesSnapshotPresence(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+type dataAndEOFReader struct {
+	data []byte
+}
+
+func (r *dataAndEOFReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, io.EOF
+}
+
+type fixedErrorReader struct {
+	err error
+}
+
+func (r fixedErrorReader) Read([]byte) (int, error) { return 0, r.err }
+
+type readRequestRecorder struct {
+	reader    io.Reader
+	maxLength int
+}
+
+func (r *readRequestRecorder) Read(p []byte) (int, error) {
+	if len(p) > r.maxLength {
+		r.maxLength = len(p)
+	}
+	return r.reader.Read(p)
+}
+
+func TestWSReadCompletion(t *testing.T) {
+	const readBufferSize = 4096 // Gorilla's default read buffer size.
+	const readLimit = readBufferSize - 1
+	content := strings.Repeat("synthetic message ", 3*readBufferSize)
+	reader := &readRequestRecorder{reader: strings.NewReader(content)}
+	got, err := readCompleteMessage(reader)
+	if err != nil || string(got) != content {
+		t.Fatalf("message larger than read buffer = (%d bytes, %v), want (%d bytes, nil)", len(got), err, len(content))
+	}
+	if reader.maxLength == 0 || reader.maxLength > readLimit {
+		t.Fatalf("largest read request = %d, want 1..%d", reader.maxLength, readLimit)
+	}
+
+	const finalContent = "complete final bytes"
+	finalReader := &readRequestRecorder{reader: bufio.NewReaderSize(
+		&dataAndEOFReader{data: []byte(finalContent)}, readBufferSize,
+	)}
+	got, err = readCompleteMessage(finalReader)
+	if err != nil || string(got) != finalContent {
+		t.Fatalf("message whose final bytes arrive with EOF = (%q, %v), want (%q, nil)", got, err, finalContent)
+	}
+	if finalReader.maxLength > readLimit {
+		t.Fatalf("largest buffered read request = %d, want at most %d", finalReader.maxLength, readLimit)
+	}
+
+	readErr := errors.New("synthetic reader failure")
+	_, err = readCompleteMessage(fixedErrorReader{err: readErr})
+	if !errors.Is(err, readErr) {
+		t.Fatalf("reader error = %v, want propagated %v", err, readErr)
 	}
 }
 
@@ -578,6 +652,92 @@ func awaitWS[T any](t *testing.T, ch <-chan T, what string) T {
 	}
 }
 
+func TestWSClient_RejectsUnsolicitedExtensions(t *testing.T) {
+	const extensionHeader = "Sec-WebSocket-Extensions"
+	const acceptGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	const authReply = `{"event":"auth.success","data":{"token":"fixture-auth-reply"}}`
+	for _, tt := range []struct {
+		name      string
+		extension string
+	}{
+		{"permessage-deflate", "permessage-deflate; server_no_context_takeover; client_no_context_takeover"},
+		{"unknown", "fixture-extension; token=fixture-extension-value"},
+		{"empty", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			peerResult := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if len(r.Header.Values(extensionHeader)) != 0 {
+					peerResult <- errors.New("client sent an extension offer")
+					return
+				}
+				conn, rw, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					peerResult <- errors.New("could not hijack the loopback upgrade")
+					return
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+					peerResult <- errors.New("could not set the fixture socket deadline")
+					return
+				}
+				challenge := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + acceptGUID))
+				accept := base64.StdEncoding.EncodeToString(challenge[:])
+				// A ping before auth.success detects any read of WebSocket frames.
+				frames := append([]byte{0x89, 0, 0x81, byte(len(authReply))}, authReply...)
+				if _, err := fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\n"+
+					"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n"+
+					"%s: %s\r\n\r\n%s", accept, extensionHeader, tt.extension, frames); err != nil {
+					peerResult <- errors.New("could not buffer the loopback reply")
+					return
+				}
+				if err := rw.Flush(); err != nil {
+					peerResult <- errors.New("could not send the loopback reply")
+					return
+				}
+				n, err := io.Copy(io.Discard, rw)
+				switch {
+				case n != 0:
+					peerResult <- fmt.Errorf("client sent %d bytes before disconnect, want none", n)
+				case err != nil && !errors.Is(err, syscall.ECONNRESET):
+					peerResult <- errors.New("peer did not observe the setup transport close")
+				default:
+					peerResult <- nil
+				}
+			}))
+			defer server.Close()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var statuses []WSStatusChange
+			ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "fixture-machine-token",
+				WSClientConfig{MachineID: 7}, nil, func(s WSStatusChange) {
+					statuses = append(statuses, s)
+					if s.Connected {
+						cancel() // Release the session promptly if the regression occurs.
+					}
+				})
+			err := ws.connect(ctx)
+			for _, status := range statuses {
+				if status.Connected {
+					t.Fatal("client accepted an unsolicited extension and published Connected=true")
+				}
+			}
+			if len(statuses) != 0 || ws.IsConnected() || ws.writeCh != nil {
+				t.Error("extension rejection must leave setup unpublished")
+			}
+			// Require a fixed error that omits the accept key, extension value,
+			// auth reply and machine token.
+			if err == nil || err.Error() != "unexpected WebSocket extensions in upgrade response" {
+				t.Error("connect did not return the fixed extension rejection error")
+			}
+			if err := awaitWS(t, peerResult, "the peer to observe setup transport closure"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
 func TestWSClient_ConnectSetupWaitHonorsBudget(t *testing.T) {
 	const short = time.Second
 	const long = 10 * time.Second
@@ -736,11 +896,24 @@ func TestWSClient_SessionOutlivesSetupBudget(t *testing.T) {
 	case <-timer.C:
 	}
 	peer.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := peer.WriteJSON(wsMessage{Event: WSEventSyncNodes}); err != nil {
+	sentAt := time.Now()
+	if err := peer.WriteJSON(wsMessage{
+		Event: WSEventSyncDevices,
+		Data:  []byte(`{"users":{"7":["198.51.100.7"]},"node_id":42,"timestamp":1}`),
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if e := awaitWS(t, events, "an event after the setup deadline"); e.Type != WSEventSyncNodes {
-		t.Errorf("got event %q, want %q", e.Type, WSEventSyncNodes)
+	e := awaitWS(t, events, "a device event after the setup deadline")
+	if e.Type != WSEventSyncDevices || e.NodeID != 42 {
+		t.Fatalf("unexpected device event: %+v", e)
+	}
+	if e.DeviceReceivedAt.Before(sentAt) || e.DeviceReceivedAt.After(time.Now()) || e.DeviceSessionDone == nil {
+		t.Fatal("device read did not carry its local receipt time and session signal")
+	}
+	select {
+	case <-e.DeviceSessionDone:
+		t.Fatal("setup completion expired the authenticated session's device view")
+	default:
 	}
 	if !ws.SendAgentAck(AgentAck{RequestID: "test-request"}, time.Second) {
 		t.Fatal("session could not flush an ACK after the setup deadline")
@@ -753,6 +926,174 @@ func TestWSClient_SessionOutlivesSetupBudget(t *testing.T) {
 	cancel()
 	if err := awaitWS(t, done, "the authenticated session to exit on cancel"); err != nil || ws.IsConnected() {
 		t.Fatalf("session did not shut down cleanly: %v", err)
+	}
+	select {
+	case <-e.DeviceSessionDone:
+	default:
+		t.Error("exiting the authenticated session must invalidate its device view")
+	}
+}
+
+func TestWSClient_DeviceSnapshotWaitsForFinalContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		messageType int
+	}{
+		{"text", websocket.TextMessage},
+		{"binary", websocket.BinaryMessage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const envelope = `{"event":"sync.devices","data":{"node_id":42,"timestamp":1,"users":{"7":["198.51.100.7"]}}}`
+			upgrader := websocket.Upgrader{WriteBufferSize: len(envelope)}
+			peers := make(chan *websocket.Conn)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				peer, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				select {
+				case peers <- peer:
+				case <-t.Context().Done():
+					peer.Close()
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			events := make(chan WSEvent, 2)
+			statuses := make(chan WSStatusChange, 2)
+			ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "fixture",
+				WSClientConfig{MachineID: 7}, func(e WSEvent) { events <- e },
+				func(s WSStatusChange) { statuses <- s })
+			done := make(chan error, 1)
+			go func() { done <- ws.connect(t.Context()) }()
+			peer := awaitWS(t, peers, "the loopback upgrade")
+			defer peer.Close()
+			deadline := time.Now().Add(5 * time.Second)
+			peer.SetReadDeadline(deadline)
+			peer.SetWriteDeadline(deadline)
+			if err := peer.WriteJSON(wsMessage{Event: "auth.success"}); err != nil {
+				t.Fatal(err)
+			}
+			if !awaitWS(t, statuses, "the authenticated session").Connected {
+				t.Fatal("expected a connected session")
+			}
+
+			// A write one byte over the buffer sends the entire JSON value in
+			// a non-final frame. The trailing space stays in the writer until Close.
+			writer, err := peer.NextWriter(tc.messageType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Write([]byte(envelope + " ")); err != nil {
+				t.Fatal(err)
+			}
+			// A pong proves the reader passed the first frame while the final
+			// continuation was still withheld.
+			pong := make(chan struct{})
+			peer.SetPongHandler(func(string) error { close(pong); return nil })
+			peerDone := make(chan struct{})
+			go func() {
+				defer close(peerDone)
+				_, _, _ = peer.ReadMessage()
+			}()
+			defer func() {
+				peer.Close()
+				awaitWS(t, peerDone, "the fixture reader to exit")
+			}()
+			if err := peer.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
+				t.Fatal(err)
+			}
+			awaitWS(t, pong, "a pong before the final continuation")
+
+			var event WSEvent
+			select {
+			case event = <-events:
+				t.Error("device event delivered before the final continuation")
+			default:
+			}
+			// The reader can finish before Close returns, so sample the lower
+			// bound just before releasing the final continuation to the socket.
+			finalSentAt := time.Now()
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if event.Type == "" {
+				event = awaitWS(t, events, "the completed device message")
+			}
+			if ips := event.DeviceUsers[7]; event.Type != WSEventSyncDevices || event.NodeID != 42 || len(ips) != 1 || ips[0] != "198.51.100.7" {
+				t.Fatalf("unexpected device event: %+v", event)
+			}
+			if event.DeviceReceivedAt.Before(finalSentAt) || event.DeviceReceivedAt.After(time.Now()) {
+				t.Errorf("receipt time %v does not follow the final continuation sent at %v", event.DeviceReceivedAt, finalSentAt)
+			}
+			if event.DeviceSessionDone == nil {
+				t.Fatal("device event is missing its session signal")
+			}
+			select {
+			case <-event.DeviceSessionDone:
+				t.Fatal("device event has an already ended session")
+			default:
+			}
+
+			if err := peer.WriteMessage(tc.messageType, []byte(`{!`)); err != nil {
+				t.Fatal(err)
+			}
+			var syntaxErr *json.SyntaxError
+			if err := awaitWS(t, done, "disconnect on invalid JSON"); !errors.As(err, &syntaxErr) {
+				t.Fatalf("connect returned %v, want a JSON syntax error", err)
+			}
+			if awaitWS(t, statuses, "the disconnected session").Connected {
+				t.Error("expected a disconnected session")
+			}
+			select {
+			case <-event.DeviceSessionDone:
+			default:
+				t.Error("a failed read must end the device session")
+			}
+		})
+	}
+}
+
+func TestWSClient_DeviceSessionEndsOnWriteFailure(t *testing.T) {
+	server := fakeWSServer(t, []wsMessage{{
+		Event: WSEventSyncDevices,
+		Data:  []byte(`{"users":{"7":["198.51.100.7"]},"node_id":42}`),
+	}})
+	defer server.Close()
+
+	pending := make(chan WSEvent, 1)
+	releaseReader := make(chan struct{})
+	defer close(releaseReader)
+	statuses := make(chan WSStatusChange, 2)
+	ws := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "test-token",
+		WSClientConfig{MachineID: 7}, func(e WSEvent) {
+			pending <- e
+			<-releaseReader
+		}, func(status WSStatusChange) { statuses <- status })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- ws.connect(ctx) }()
+
+	if status := awaitWS(t, statuses, "the authenticated session"); !status.Connected {
+		t.Fatal("expected the connected status first")
+	}
+	event := awaitWS(t, pending, "a device callback still in flight")
+	// Force a local JSON write error while the read callback is still running.
+	if !ws.SendRaw(WSEventReportDevices, json.RawMessage(`{`)) {
+		t.Fatal("could not queue the test write")
+	}
+	if status := awaitWS(t, statuses, "the disconnect on write failure"); status.Connected {
+		t.Fatal("expected the disconnected status")
+	}
+	select {
+	case <-event.DeviceSessionDone:
+	default:
+		t.Error("disconnect status was published while the old device session was still live")
+	}
+	if err := awaitWS(t, done, "the write loop to exit"); err == nil || !strings.HasPrefix(err.Error(), "write: ") {
+		t.Fatalf("connect returned %v, want a write error", err)
 	}
 }
 
