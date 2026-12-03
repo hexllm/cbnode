@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -166,6 +167,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	oldBox := s.box
 	oldCancel := s.cancel
 	oldTracker := s.connTracker
+	oldUsers := s.users
 
 	instance, err := box.New(box.Options{
 		Context: ctx,
@@ -232,6 +234,19 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	// Fresh tracker on full restart, sharing only the node's device snapshot.
 	s.connTracker = s.initializeConnTracker(users)
 	s.registerTracker(ctx)
+
+	// The retired instance keeps authenticating and serving established
+	// connections while it drains. Users revoked in this generation must not
+	// retain those connections; close them now. Kept users continue draining
+	// naturally, and failures above never reach this point.
+	if oldBox != nil && oldTracker != nil {
+		for _, uid := range removedUserIDs(oldUsers, users) {
+			if closed := oldTracker.CloseUser(uid); closed > 0 {
+				nlog.Core().Debug("sing-box: closed removed user's connections",
+					"user_id", uid, "connections", closed)
+			}
+		}
+	}
 
 	nlog.Core().Debug("sing-box started", "users", len(users))
 	return nil
@@ -496,7 +511,8 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 
 // RemoveUsers deregisters users via a smooth restart (see AddUsers).
 // Connections of remaining users keep running on the old instance until it
-// drains; removed users are rejected by the new instance immediately.
+// drains; removed users are rejected by the new instance immediately and any
+// connections they still hold in the old instance are closed.
 func (s *SingBox) RemoveUsers(users []model.UserSpec) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -590,4 +606,30 @@ func buildUserMap(users []model.UserSpec) map[string]int {
 		m[strconv.Itoa(u.ID)] = u.ID
 	}
 	return m
+}
+
+// removedUserIDs returns, in ascending ID order, the user IDs present in
+// oldUsers but absent from newUsers.
+func removedUserIDs(oldUsers, newUsers []model.UserSpec) []int {
+	if len(oldUsers) == 0 {
+		return nil
+	}
+	present := make(map[int]struct{}, len(newUsers))
+	for _, user := range newUsers {
+		present[user.ID] = struct{}{}
+	}
+	seen := make(map[int]struct{}, len(oldUsers))
+	var removed []int
+	for _, user := range oldUsers {
+		if _, ok := present[user.ID]; ok {
+			continue
+		}
+		if _, dup := seen[user.ID]; dup {
+			continue
+		}
+		seen[user.ID] = struct{}{}
+		removed = append(removed, user.ID)
+	}
+	sort.Ints(removed)
+	return removed
 }

@@ -28,9 +28,11 @@ type userStats struct {
 	upload   atomic.Int64
 	download atomic.Int64
 
-	mu        sync.RWMutex   // RWMutex for concurrent reads
-	ips       map[string]int // sourceIP → refcount (number of active conns from that IP)
-	connCount int            // total active connections
+	mu        sync.RWMutex     // RWMutex for concurrent reads
+	ips       map[string]int   // sourceIP → refcount (number of active conns from that IP)
+	conns     map[any]struct{} // live *trackedConn/*trackedPacketConn pointers
+	connCount int              // total active connections
+	revoked   bool             // set by CloseUser; rejects connections admitted after the snapshot
 }
 
 // addConn registers a new connection from sourceIP.
@@ -41,9 +43,32 @@ func (u *userStats) addConn(sourceIP string) {
 	u.mu.Unlock()
 }
 
-// removeConn unregisters a connection from sourceIP.
-func (u *userStats) removeConn(sourceIP string) {
+// trackConn registers a live connection so CloseUser can terminate it later.
+// The connection object is used as an identity key; it is only touched under
+// us.mu so CloseUser can copy the set without racing registration. It returns
+// false when the user was revoked after admission, closing the TOCTOU window
+// between admitConn and registration.
+func (u *userStats) trackConn(conn any) bool {
+	if u == nil || conn == nil {
+		return true
+	}
 	u.mu.Lock()
+	if u.revoked {
+		u.mu.Unlock()
+		return false
+	}
+	if u.conns == nil {
+		u.conns = make(map[any]struct{})
+	}
+	u.conns[conn] = struct{}{}
+	u.mu.Unlock()
+	return true
+}
+
+// removeConn unregisters a connection from sourceIP and from the live set.
+func (u *userStats) removeConn(conn any, sourceIP string) {
+	u.mu.Lock()
+	delete(u.conns, conn)
 	u.connCount--
 	u.ips[sourceIP]--
 	if u.ips[sourceIP] <= 0 {
@@ -216,7 +241,10 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 	for _, uid := range m {
 		valid[uid] = struct{}{}
 		if _, ok := t.users[uid]; !ok {
-			t.users[uid] = &userStats{ips: make(map[string]int)}
+			t.users[uid] = &userStats{
+				ips:   make(map[string]int),
+				conns: make(map[any]struct{}),
+			}
 		}
 	}
 	for uid, us := range t.users {
@@ -283,7 +311,7 @@ func (t *ConnTracker) RoutedConnection(
 		speedLimit = *slf
 	}
 
-	return &trackedConn{
+	tracked := &trackedConn{
 		Conn:       conn,
 		us:         us,
 		sourceIP:   sourceIP,
@@ -291,6 +319,12 @@ func (t *ConnTracker) RoutedConnection(
 		uuid:       uuid,
 		ctx:        ctx,
 	}
+	if us != nil && !us.trackConn(tracked) {
+		// The user was revoked between admission and registration; close
+		// this late connection instead of letting it outlive the snapshot.
+		tracked.Close()
+	}
+	return tracked
 }
 
 // RoutedPacketConnection wraps UDP with per-user counting.
@@ -325,7 +359,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		speedLimit = *slf
 	}
 
-	return &trackedPacketConn{
+	tracked := &trackedPacketConn{
 		PacketConn: conn,
 		us:         us,
 		sourceIP:   sourceIP,
@@ -333,6 +367,12 @@ func (t *ConnTracker) RoutedPacketConnection(
 		uuid:       uuid,
 		ctx:        ctx,
 	}
+	if us != nil && !us.trackConn(tracked) {
+		// The user was revoked between admission and registration; close
+		// this late connection instead of letting it outlive the snapshot.
+		tracked.Close()
+	}
+	return tracked
 }
 
 // RoutedFlow is required by adapter.ConnectionTracker since sing-box v1.14.
@@ -355,6 +395,9 @@ func (t *ConnTracker) admitConn(us *userStats, userID int, sourceIP string, limi
 	}
 	us.mu.Lock()
 	defer us.mu.Unlock()
+	if us.revoked {
+		return true
+	}
 	if hasLimit && limit > 0 && t.deviceLimitExceededLocked(us, userID, sourceIP, limit) {
 		return true
 	}
@@ -454,6 +497,51 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 	}
 	t.usersMu.RUnlock()
 	return
+}
+
+// CloseUser closes every live connection registered to userID and returns the
+// number closed. The connection list is copied under us.mu and released before
+// calling Close because Close re-enters us.mu via removeConn. Unknown users
+// and repeated calls return 0.
+func (t *ConnTracker) CloseUser(userID int) int {
+	t.usersMu.RLock()
+	us := t.users[userID]
+	t.usersMu.RUnlock()
+	if us == nil {
+		return 0
+	}
+
+	us.mu.Lock()
+	us.revoked = true
+	if len(us.conns) == 0 {
+		us.mu.Unlock()
+		return 0
+	}
+	conns := make([]any, 0, len(us.conns))
+	for conn := range us.conns {
+		conns = append(conns, conn)
+	}
+	us.mu.Unlock()
+
+	closed := 0
+	for _, conn := range conns {
+		switch c := conn.(type) {
+		case *trackedConn:
+			if err := c.Close(); err != nil {
+				nlog.Core().Debug("singbox: close removed user's connection",
+					"user_id", userID, "error", err)
+			}
+		case *trackedPacketConn:
+			if err := c.Close(); err != nil {
+				nlog.Core().Debug("singbox: close removed user's packet connection",
+					"user_id", userID, "error", err)
+			}
+		default:
+			continue
+		}
+		closed++
+	}
+	return closed
 }
 
 // ActiveCount returns the total number of active connections.
@@ -606,7 +694,7 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 func (c *trackedConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
 		if c.us != nil {
-			c.us.removeConn(c.sourceIP)
+			c.us.removeConn(c, c.sourceIP)
 		}
 	}
 	return c.Conn.Close()
@@ -690,7 +778,7 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 func (c *trackedPacketConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
 		if c.us != nil {
-			c.us.removeConn(c.sourceIP)
+			c.us.removeConn(c, c.sourceIP)
 		}
 	}
 	return c.PacketConn.Close()
