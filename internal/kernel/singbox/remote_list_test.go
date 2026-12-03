@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -415,6 +417,261 @@ func TestRemoteListManager_PathMatchesCollector(t *testing.T) {
 	}
 }
 
+// awaitRemoteListSignal waits for a test-side synchronization signal.
+func awaitRemoteListSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// gatedRemoteListTransport completes the underlying exchange, buffers the full
+// body and only then waits for the test to release that response. It creates a
+// deterministic "fetch already has the data" point before task cancellation.
+type gatedRemoteListTransport struct {
+	base       http.RoundTripper
+	calls      atomic.Int32
+	oldReady   chan struct{}
+	newReady   chan struct{}
+	releaseOld chan struct{}
+	releaseNew chan struct{}
+	oldOnce    sync.Once
+	newOnce    sync.Once
+}
+
+func newGatedRemoteListTransport() *gatedRemoteListTransport {
+	return &gatedRemoteListTransport{
+		base:       http.DefaultTransport,
+		oldReady:   make(chan struct{}),
+		newReady:   make(chan struct{}),
+		releaseOld: make(chan struct{}),
+		releaseNew: make(chan struct{}),
+	}
+}
+
+func (g *gatedRemoteListTransport) releaseOldResponse() {
+	g.oldOnce.Do(func() { close(g.releaseOld) })
+}
+
+func (g *gatedRemoteListTransport) releaseNewResponse() {
+	g.newOnce.Do(func() { close(g.releaseNew) })
+}
+
+func (g *gatedRemoteListTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := g.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	switch g.calls.Add(1) {
+	case 1:
+		close(g.oldReady)
+		<-g.releaseOld
+	case 2:
+		close(g.newReady)
+		<-g.releaseNew
+	}
+	return resp, nil
+}
+
+// NODE-023: EnsurePlaceholders only fills missing files. It must not cancel a
+// running task, start a task for another URL or create an active slot.
+func TestRemoteListEnsurePlaceholdersDoesNotChangePlan(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	m := newTestRemoteListManager(t.TempDir(), time.Hour)
+	defer m.Close()
+	url1 := srv.URL + "/one.txt"
+	url2 := srv.URL + "/two.txt"
+
+	m.Sync([]string{url1})
+	m.mu.Lock()
+	task1 := m.active[url1]
+	m.mu.Unlock()
+	if task1 == nil {
+		t.Fatal("Sync did not create an active task for url1")
+	}
+
+	m.EnsurePlaceholders([]string{url1, url2})
+
+	data, err := os.ReadFile(m.Path(url2))
+	if err != nil {
+		t.Fatalf("EnsurePlaceholders did not create url2 placeholder: %v", err)
+	}
+	if rs := decodeRuleSetFile(t, data); len(rs.Rules) != 0 {
+		t.Fatalf("url2 placeholder is not an empty rule_set: %s", data)
+	}
+
+	m.mu.Lock()
+	task1After := m.active[url1]
+	task2, task2Active := m.active[url2]
+	activeCount := len(m.active)
+	m.mu.Unlock()
+	if task1After != task1 {
+		t.Fatal("EnsurePlaceholders replaced the existing url1 task")
+	}
+	if task2Active || task2 != nil {
+		t.Fatalf("EnsurePlaceholders started url2 (task=%p)", task2)
+	}
+	if activeCount != 1 {
+		t.Fatalf("active tasks = %d, want only url1", activeCount)
+	}
+}
+
+// NODE-023: Sync must preserve the task identity for a URL that is still
+// wanted instead of cancelling and restarting its download.
+func TestRemoteListSyncKeepsTaskForStillWantedURL(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	m := newTestRemoteListManager(t.TempDir(), time.Hour)
+	defer m.Close()
+	url := srv.URL + "/list.txt"
+
+	m.Sync([]string{url})
+	deadline := time.Now().Add(3 * time.Second)
+	for hits.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("fetch did not start, hits=%d", hits.Load())
+	}
+
+	m.mu.Lock()
+	first := m.active[url]
+	m.mu.Unlock()
+	if first == nil {
+		t.Fatal("Sync did not create an active task")
+	}
+
+	m.Sync([]string{url})
+	m.mu.Lock()
+	second := m.active[url]
+	m.mu.Unlock()
+	if second != first {
+		t.Fatalf("still-wanted URL got a new task: %p -> %p", first, second)
+	}
+	if first.id != second.id {
+		t.Fatalf("still-wanted URL task id changed: %d -> %d", first.id, second.id)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("still-wanted URL was fetched again, hits=%d", got)
+	}
+}
+
+// NODE-023: a cancelled task whose response arrives later must not publish the
+// old cache, remove the newer active task, or mark the URL completed.
+func TestRemoteListLateCompletionDoesNotClobberNewTask(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			io.WriteString(w, "old.example\n")
+			return
+		}
+		io.WriteString(w, "new.example\n")
+	}))
+	defer srv.Close()
+
+	m := newTestRemoteListManager(t.TempDir(), time.Hour)
+	defer m.Close()
+	gate := newGatedRemoteListTransport()
+	t.Cleanup(gate.releaseOldResponse)
+	t.Cleanup(gate.releaseNewResponse)
+	m.client = &http.Client{Timeout: remoteListFetchTimeout, Transport: gate}
+	url := srv.URL + "/list.txt"
+
+	m.Sync([]string{url})
+	awaitRemoteListSignal(t, gate.oldReady, "old response")
+	m.mu.Lock()
+	oldTask := m.active[url]
+	m.mu.Unlock()
+	if oldTask == nil {
+		t.Fatal("first Sync did not create an active task")
+	}
+
+	// Cancel the first task and replace it with a new task for the same URL.
+	m.Sync(nil)
+	m.Sync([]string{url})
+	awaitRemoteListSignal(t, gate.newReady, "new response")
+	m.mu.Lock()
+	newTask := m.active[url]
+	completed := m.completed[url]
+	m.mu.Unlock()
+	if newTask == nil || newTask == oldTask {
+		t.Fatalf("second Sync did not install a distinct task: old=%p new=%p", oldTask, newTask)
+	}
+	if newTask.id == oldTask.id {
+		t.Fatalf("new task reused old id %d", oldTask.id)
+	}
+	if completed {
+		t.Fatal("new task was marked completed before its fetch was released")
+	}
+
+	// Let the stale task finish its fetch. In the fixed code it must notice it
+	// no longer owns the active slot and return without touching the cache.
+	gate.releaseOldResponse()
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		active := m.active[url]
+		done := m.completed[url]
+		m.mu.Unlock()
+		if active != newTask || done {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	m.mu.Lock()
+	activeAfterOld := m.active[url]
+	completedAfterOld := m.completed[url]
+	m.mu.Unlock()
+	if activeAfterOld != newTask {
+		t.Fatal("late completion removed or replaced the new active task")
+	}
+	if completedAfterOld {
+		t.Fatal("late completion marked the URL completed")
+	}
+	data, err := os.ReadFile(m.Path(url))
+	if err != nil {
+		t.Fatalf("read cache after late completion: %v", err)
+	}
+	if rs := decodeRuleSetFile(t, data); len(rs.Rules) != 0 {
+		t.Fatalf("late completion wrote the old cache: %s", data)
+	}
+
+	// The new task still owns the slot and must publish its own content.
+	gate.releaseNewResponse()
+	waitForFileDomains(t, m.Path(url), []string{"new.example"}, 3*time.Second)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		_, stillActive := m.active[url]
+		done := m.completed[url]
+		m.mu.Unlock()
+		if !stillActive && done {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("new task did not finish and mark the URL completed")
+}
+
 // A successful fetch whose cache write fails must not end the retry loop: the
 // cached rule_set stays stale until a later write succeeds.
 func TestFetchLoopRetriesAfterWriteFailure(t *testing.T) {
@@ -438,10 +695,15 @@ func TestFetchLoopRetriesAfterWriteFailure(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	url := ts.URL + "/list.txt"
+	task := &listTask{id: 1, cancel: cancel}
+	m.mu.Lock()
+	m.active[url] = task
+	m.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		m.fetchLoop(ctx, ts.URL+"/list.txt", path)
+		m.fetchLoop(ctx, url, path, task)
 	}()
 
 	deadline := time.Now().Add(3 * time.Second)

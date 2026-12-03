@@ -83,33 +83,60 @@ func domainListRuleSetJSON(domains []string) []byte {
 	return data
 }
 
-// writeRuleSetAtomic writes data to path via a temp file + os.Rename so sing-box's
-// LocalRuleSet fswatch observes a single atomic replacement (no partial reads).
-func writeRuleSetAtomic(path string, data []byte) error {
+// writeRuleSetTemp writes data to a temp file in path's directory and returns
+// its name. The caller owns the returned file and must either rename it into
+// place or remove it.
+func writeRuleSetTemp(path string, data []byte) (string, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("mkdir rulesets: %w", err)
+		return "", fmt.Errorf("mkdir rulesets: %w", err)
 	}
 	tmp, err := os.CreateTemp(dir, ".ruleset-*")
 	if err != nil {
-		return fmt.Errorf("create temp ruleset: %w", err)
+		return "", fmt.Errorf("create temp ruleset: %w", err)
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op once renamed
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return fmt.Errorf("write temp ruleset: %w", err)
+		os.Remove(tmpName)
+		return "", fmt.Errorf("write temp ruleset: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp ruleset: %w", err)
+		os.Remove(tmpName)
+		return "", fmt.Errorf("close temp ruleset: %w", err)
 	}
 	if err := os.Chmod(tmpName, 0o644); err != nil {
-		return fmt.Errorf("chmod temp ruleset: %w", err)
+		os.Remove(tmpName)
+		return "", fmt.Errorf("chmod temp ruleset: %w", err)
 	}
+	return tmpName, nil
+}
+
+// commitRuleSetTemp atomically publishes a temp rule_set over path.
+func commitRuleSetTemp(tmpName, path string) error {
 	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
 		return fmt.Errorf("rename ruleset: %w", err)
 	}
 	return nil
+}
+
+// writeRuleSetAtomic writes data to path via a temp file + os.Rename so sing-box's
+// LocalRuleSet fswatch observes a single atomic replacement (no partial reads).
+func writeRuleSetAtomic(path string, data []byte) error {
+	tmpName, err := writeRuleSetTemp(path, data)
+	if err != nil {
+		return err
+	}
+	return commitRuleSetTemp(tmpName, path)
+}
+
+// listTask identifies one fetch/retry goroutine. Sync compares the task stored
+// in the active slot by identity, so a cancelled goroutine that completes late
+// can never commit its result over a newer task for the same URL.
+type listTask struct {
+	cancel context.CancelFunc
+	id     uint64
 }
 
 // RemoteListManager fetches remote plain-text domain lists, caches them as local
@@ -130,7 +157,8 @@ type RemoteListManager struct {
 	mu     sync.Mutex
 	ctx    context.Context
 	cancel context.CancelFunc
-	active map[string]context.CancelFunc // url -> retry goroutine cancel
+	active map[string]*listTask // url -> current fetch/retry task
+	nextID uint64               // monotonically increasing task identity
 	// completed marks URLs whose cache was written successfully. A later Sync
 	// restarts the fetch when the cache file has disappeared (e.g. the
 	// rulesets directory was cleaned out).
@@ -152,7 +180,7 @@ func NewRemoteListManager(dir string, retryInterval time.Duration) *RemoteListMa
 		retryInterval: retryInterval,
 		ctx:           ctx,
 		cancel:        cancel,
-		active:        make(map[string]context.CancelFunc),
+		active:        make(map[string]*listTask),
 		completed:     make(map[string]bool),
 	}
 }
@@ -318,18 +346,11 @@ func (m *RemoteListManager) Path(url string) string {
 	return filepath.Join(m.dir, "rulesets", hex.EncodeToString(sum[:])[:16]+".json")
 }
 
-// Sync reconciles the managed URL set with urls: it cancels retry goroutines for
-// removed URLs, ensures a placeholder exists for every new URL (so the kernel can
-// start immediately) and launches a fetch goroutine for each URL not already running.
-func (m *RemoteListManager) Sync(urls []string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return
-	}
-
-	// Deduplicate and cap the managed URL set. The collector applies the same
-	// cap at config time; this guards direct Sync callers and bounds goroutines.
+// normalizeRemoteListURLs trims, deduplicates and caps urls. The collector
+// applies the same cap at config time; this guards direct callers and bounds
+// goroutines. It returns the wanted set, the ordered unique URLs and the number
+// of URLs dropped by the cap.
+func normalizeRemoteListURLs(urls []string) (map[string]bool, []string, int) {
 	want := make(map[string]bool, len(urls))
 	unique := make([]string, 0, len(urls))
 	skipped := 0
@@ -345,15 +366,62 @@ func (m *RemoteListManager) Sync(urls []string) {
 		want[u] = true
 		unique = append(unique, u)
 	}
+	return want, unique, skipped
+}
+
+// ensurePlaceholdersLocked writes an empty valid rule_set for every URL whose
+// cache file is missing. A placeholder is not a successful download, so it
+// also clears any stale completion marker for that URL; the next Sync then
+// fetches the list again instead of treating the empty file as final.
+// Caller must hold m.mu.
+func (m *RemoteListManager) ensurePlaceholdersLocked(unique []string) {
+	for _, u := range unique {
+		path := m.Path(u)
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			continue
+		}
+		delete(m.completed, u)
+		if werr := writeRuleSetAtomic(path, domainListRuleSetJSON(nil)); werr != nil {
+			nlog.Core().Warn("remote list: write placeholder failed", "url", u, "error", werr)
+		}
+	}
+}
+
+// EnsurePlaceholders writes a valid empty rule_set for every requested URL that
+// has no cache file yet. It never cancels or starts a download and never changes
+// the managed task set; callers use it before a kernel starts so every local
+// rule_set path is loadable even while the real list is still being fetched.
+func (m *RemoteListManager) EnsurePlaceholders(urls []string) {
+	_, unique, _ := normalizeRemoteListURLs(urls)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+	m.ensurePlaceholdersLocked(unique)
+}
+
+// Sync reconciles the managed URL set with urls: it cancels tasks for removed
+// URLs, keeps the task identity of URLs that are still wanted, ensures a
+// placeholder exists for every new URL (so the kernel can start immediately)
+// and launches a fetch goroutine for each URL not already running.
+func (m *RemoteListManager) Sync(urls []string) {
+	want, unique, skipped := normalizeRemoteListURLs(urls)
 	if skipped > 0 {
 		nlog.Core().Warn("remote list: too many URLs for one node, ignoring extra lists",
 			"skipped", skipped, "limit", maxRemoteListURLs)
 	}
 
-	// Cancel goroutines and drop completion markers for URLs no longer referenced.
-	for u, cancel := range m.active {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+
+	// Cancel tasks and drop completion markers for URLs no longer referenced.
+	for u, task := range m.active {
 		if !want[u] {
-			cancel()
+			task.cancel()
 			delete(m.active, u)
 		}
 	}
@@ -362,6 +430,9 @@ func (m *RemoteListManager) Sync(urls []string) {
 			delete(m.completed, u)
 		}
 	}
+
+	m.ensurePlaceholdersLocked(unique)
+
 	for _, u := range unique {
 		path := m.Path(u)
 		if _, running := m.active[u]; running {
@@ -375,16 +446,49 @@ func (m *RemoteListManager) Sync(urls []string) {
 			}
 			delete(m.completed, u)
 		}
-		// Never block startup: ensure a valid file exists before the kernel loads it.
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			if err := writeRuleSetAtomic(path, domainListRuleSetJSON(nil)); err != nil {
-				nlog.Core().Warn("remote list: write placeholder failed", "url", u, "error", err)
-			}
-		}
 		ctx, cancel := context.WithCancel(m.ctx)
-		m.active[u] = cancel
-		go m.fetchLoop(ctx, u, path)
+		m.nextID++
+		task := &listTask{id: m.nextID, cancel: cancel}
+		m.active[u] = task
+		go m.fetchLoop(ctx, u, path, task)
 	}
+}
+
+// taskActive reports whether task still owns the active slot for url.
+func (m *RemoteListManager) taskActive(url string, task *listTask) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.active[url] == task
+}
+
+// writeRuleSetForTask writes data to url's cache via a temp file + rename, but
+// only after confirming under m.mu that task still owns the active slot. The
+// identity check and rename are performed while holding the lock, so a stale
+// task can neither publish a result over a newer task nor clear its active
+// slot. When complete is true a successful commit records completion and
+// removes the task from the active set.
+func (m *RemoteListManager) writeRuleSetForTask(url, path string, task *listTask, data []byte, complete bool) (bool, error) {
+	tmpName, err := writeRuleSetTemp(path, data)
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(tmpName) // no-op once renamed
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active[url] != task {
+		return false, nil
+	}
+	if err := commitRuleSetTemp(tmpName, path); err != nil {
+		return false, err
+	}
+	if complete {
+		delete(m.active, url)
+		if !m.closed {
+			m.completed[url] = true
+		}
+	}
+	return true, nil
 }
 
 // fetchLoop fetches url immediately and retries every retryInterval until both
@@ -392,8 +496,9 @@ func (m *RemoteListManager) Sync(urls []string) {
 // writes the cache and returns (no permanent polling). A successful fetch whose
 // write fails keeps retrying instead of silently leaving a stale/missing cache.
 // On failure it keeps an existing cache or writes an empty placeholder so
-// sing-box always has a valid rule_set to load.
-func (m *RemoteListManager) fetchLoop(ctx context.Context, url, path string) {
+// sing-box always has a valid rule_set to load. Results from a task that no
+// longer owns the active slot are discarded without touching the filesystem.
+func (m *RemoteListManager) fetchLoop(ctx context.Context, url, path string, task *listTask) {
 	// On success the goroutine clears its active entry and records completion;
 	// on failure it retries until ctx is cancelled. Sync uses the completion
 	// marker to avoid re-fetching a valid cache while still re-fetching when
@@ -401,30 +506,35 @@ func (m *RemoteListManager) fetchLoop(ctx context.Context, url, path string) {
 	for {
 		data, err := m.fetch(ctx, url)
 		if err == nil {
+			// A cancelled/replaced task must not write its late result.
+			if !m.taskActive(url, task) {
+				return
+			}
 			domains := parseDomainList(data)
-			if werr := writeRuleSetAtomic(path, domainListRuleSetJSON(domains)); werr != nil {
+			committed, werr := m.writeRuleSetForTask(url, path, task, domainListRuleSetJSON(domains), true)
+			if werr != nil {
 				nlog.Core().Warn("remote list: write cache failed, will retry", "url", url, "error", werr, "retry_interval", m.retryInterval.String())
+			} else if !committed {
+				return
 			} else {
 				nlog.Core().Info("remote list: fetched", "url", url, "domains", len(domains))
-				// Mark completion so Sync can keep the cache without
-				// re-fetching, while still detecting a deleted cache file.
-				m.mu.Lock()
-				delete(m.active, url)
-				if !m.closed {
-					m.completed[url] = true
-				}
-				m.mu.Unlock()
 				return
 			}
 		} else {
 			if ctx.Err() != nil {
 				return
 			}
+			if !m.taskActive(url, task) {
+				return
+			}
 			nlog.Core().Warn("remote list: fetch failed, will retry", "url", url, "error", err, "retry_interval", m.retryInterval.String())
 			// Keep existing cache; only write a placeholder when no cache exists yet.
 			if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
-				if werr := writeRuleSetAtomic(path, domainListRuleSetJSON(nil)); werr != nil {
+				committed, werr := m.writeRuleSetForTask(url, path, task, domainListRuleSetJSON(nil), false)
+				if werr != nil {
 					nlog.Core().Warn("remote list: write placeholder failed", "url", url, "error", werr)
+				} else if !committed {
+					return
 				}
 			}
 		}
@@ -465,8 +575,8 @@ func (m *RemoteListManager) Close() {
 	}
 	m.closed = true
 	m.cancel()
-	for u, cancel := range m.active {
-		cancel()
+	for u, task := range m.active {
+		task.cancel()
 		delete(m.active, u)
 	}
 	for u := range m.completed {

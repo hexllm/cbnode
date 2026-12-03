@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -492,6 +493,72 @@ func TestStartLockedRejectsEmptyUsers(t *testing.T) {
 	}
 	if s.IsRunning() {
 		t.Fatal("kernel must not be running after a rejected empty start")
+	}
+}
+
+// NODE-023: a candidate start failure must not touch the previous generation's
+// remote-list download plan. Placeholders for the candidate may be written, but
+// no old task may be cancelled and no new task may be launched before the new
+// instance has started successfully.
+func TestStartFailureKeepsRemoteListPlan(t *testing.T) {
+	dir := t.TempDir()
+	s := New(config.KernelConfig{LogLevel: "error", ConfigDir: dir})
+	t.Cleanup(s.Stop)
+
+	m := newTestRemoteListManager(dir, time.Hour)
+	s.remoteLists = m
+
+	oldURL := "https://lists.example.com/old.txt"
+	newURL := "https://lists.example.com/new.txt"
+	oldCtx, oldCancel := context.WithCancel(context.Background())
+	defer oldCancel()
+	oldTask := &listTask{id: 1, cancel: oldCancel}
+	m.mu.Lock()
+	m.active[oldURL] = oldTask
+	m.mu.Unlock()
+
+	// Occupy the candidate's listen port so instance.Start() fails after
+	// box.New() succeeded.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	users := []model.UserSpec{{ID: 7, UUID: "00000000-0000-0000-0000-000000000007"}}
+	nc := &model.NodeSpec{
+		Protocol:   "snell",
+		Version:    6,
+		ListenIP:   "127.0.0.1",
+		ServerPort: port,
+		Routes: []model.RouteRule{{
+			ID:          1,
+			Match:       []string{newURL},
+			Action:      "dns",
+			ActionValue: "1.1.1.1",
+		}},
+	}
+	if err := s.Start(nc, users, kernel.TLSCert{}); err == nil {
+		t.Fatal("Start on an occupied port must fail")
+	}
+
+	m.mu.Lock()
+	gotOld := m.active[oldURL]
+	newTask, newActive := m.active[newURL]
+	oldCtxErr := oldCtx.Err()
+	m.mu.Unlock()
+	if gotOld != oldTask {
+		t.Fatal("failed start replaced the previous remote-list task")
+	}
+	if newActive || newTask != nil {
+		t.Fatalf("failed start launched a candidate task: %p", newTask)
+	}
+	if oldCtxErr != nil {
+		t.Fatal("failed start cancelled the previous remote-list task")
+	}
+	if _, err := os.Stat(m.Path(newURL)); err != nil {
+		t.Fatalf("candidate placeholder was not created before box.New: %v", err)
 	}
 }
 

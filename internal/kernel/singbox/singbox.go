@@ -150,15 +150,17 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	// Ensure remote domain-list cache files exist (placeholders if needed) and
-	// reconcile fetch/retry goroutines BEFORE sing-box loads the local rule_sets.
+	// Ensure remote domain-list cache files exist (placeholders if needed)
+	// BEFORE sing-box loads the local rule_sets, but do not start or cancel any
+	// download yet: a failed candidate start must leave the old instance's
+	// download plan untouched.
 	if s.cfg.ConfigDir != "" {
 		if s.remoteLists == nil {
 			// The manager itself owns the "rulesets" subdirectory (see Path),
 			// keeping the write path identical to rule_set.path in the config.
 			s.remoteLists = NewRemoteListManager(s.cfg.ConfigDir, 0)
 		}
-		s.remoteLists.Sync(unlock.listURLs)
+		s.remoteLists.EnsurePlaceholders(unlock.listURLs)
 	}
 
 	nlog.Core().Debug("sing-box config generated", "len", len(data))
@@ -260,6 +262,13 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	// baseline must not inherit the previous generation's cumulative value.
 	s.reported = nil
 	s.registerTracker(ctx)
+
+	// The candidate instance is now the active generation. Only now reconcile
+	// the download plan; every failure path above returns before this point and
+	// therefore leaves the previous plan (and caches) untouched.
+	if s.cfg.ConfigDir != "" && s.remoteLists != nil {
+		s.remoteLists.Sync(unlock.listURLs)
+	}
 
 	// The retired instance keeps authenticating and serving established
 	// connections while it drains. Users revoked in this generation must not
