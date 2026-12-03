@@ -329,27 +329,54 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 	return m
 }
 
+var outboundSettingAliases = []struct {
+	alias     string
+	canonical string
+}{
+	{alias: "serverPort", canonical: "server_port"},
+	{alias: "privateKey", canonical: "private_key"},
+	{alias: "secretKey", canonical: "secret_key"},
+}
+
 // normalizeOutboundSettings normalizes panel wire aliases (camelCase) and
-// coerces string ports to int so sing-box's typed decoder accepts them.
+// coerces string ports to int so sing-box's typed decoder accepts them. The
+// result is independent of Go map iteration order: canonical keys are copied
+// first, then each fixed alias is used only when its canonical key is absent.
+// The validation layer rejects conflicting pairs before this runs; if one
+// bypasses validation, the canonical key still wins deterministically.
 func normalizeOutboundSettings(settings map[string]any) M {
 	out := make(M, len(settings))
+
+	aliasKeys := make(map[string]struct{}, len(outboundSettingAliases))
+	for _, pair := range outboundSettingAliases {
+		aliasKeys[pair.alias] = struct{}{}
+	}
 	for k, v := range settings {
-		switch k {
-		case "serverPort":
-			k = "server_port"
-		case "privateKey":
-			k = "private_key"
-		case "secretKey":
-			k = "secret_key"
+		if _, isAlias := aliasKeys[k]; isAlias {
+			continue
 		}
-		if k == "server_port" {
-			if port, ok := coercePort(v); ok {
-				v = port
-			}
+		out[k] = normalizeOutboundSettingValue(k, v)
+	}
+	for _, pair := range outboundSettingAliases {
+		v, ok := settings[pair.alias]
+		if !ok {
+			continue
 		}
-		out[k] = v
+		if _, exists := settings[pair.canonical]; exists {
+			continue
+		}
+		out[pair.canonical] = normalizeOutboundSettingValue(pair.canonical, v)
 	}
 	return out
+}
+
+func normalizeOutboundSettingValue(key string, value any) any {
+	if key == "server_port" {
+		if port, ok := coercePort(value); ok {
+			return port
+		}
+	}
+	return value
 }
 
 func coercePort(v any) (int, bool) {
@@ -1201,22 +1228,22 @@ func buildRealityConfig(nc *model.NodeSpec) M {
 		reality["short_id"] = v
 	}
 
-	dest := settings.Dest
+	dest := strings.TrimSpace(settings.Dest)
 	if dest == "" {
-		dest = settings.ServerName
+		dest = strings.TrimSpace(settings.ServerName)
 	}
 
 	if dest != "" {
-		handshake := M{"server": dest, "server_port": 443}
-		if parts := strings.SplitN(dest, ":", 2); len(parts) == 2 {
-			handshake["server"] = parts[0]
-			if p, err := strconv.Atoi(parts[1]); err == nil {
-				handshake["server_port"] = p
-			}
-		} else if settings.ServerPort > 0 {
-			handshake["server_port"] = settings.ServerPort
+		fallbackPort := settings.ServerPort
+		if fallbackPort <= 0 {
+			fallbackPort = 443
 		}
-		reality["handshake"] = handshake
+		host, port, err := model.ParseRealityDest(dest, fallbackPort)
+		if err != nil {
+			nlog.Core().Warn("reality: invalid handshake dest, omitting handshake", "error", err)
+		} else {
+			reality["handshake"] = M{"server": host, "server_port": port}
+		}
 	}
 
 	if settings.ServerName != "" {

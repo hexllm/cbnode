@@ -10,6 +10,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1397,6 +1398,34 @@ func validateRealityRequirements(spec *model.NodeSpec) error {
 	}
 	if serverName == "" && dest == "" {
 		return fmt.Errorf("reality tls requires tls_settings.server_name or tls_settings.dest")
+	}
+	if dest != "" {
+		fallbackPort := 443
+		switch value := spec.TLSSettings["server_port"].(type) {
+		case int:
+			if value > 0 {
+				fallbackPort = value
+			}
+		case int32:
+			if value > 0 {
+				fallbackPort = int(value)
+			}
+		case int64:
+			if value > 0 {
+				fallbackPort = int(value)
+			}
+		case float64:
+			if value == float64(int(value)) && value > 0 {
+				fallbackPort = int(value)
+			}
+		case string:
+			if port, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && port > 0 {
+				fallbackPort = port
+			}
+		}
+		if _, _, err := model.ParseRealityDest(dest, fallbackPort); err != nil {
+			return fmt.Errorf("tls_settings.dest is invalid: %w", err)
+		}
 	}
 	return nil
 }

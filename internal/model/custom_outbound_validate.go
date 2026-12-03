@@ -128,6 +128,15 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 	return nil
 }
 
+var outboundSettingAliases = []struct {
+	alias     string
+	canonical string
+}{
+	{alias: "serverPort", canonical: "server_port"},
+	{alias: "privateKey", canonical: "private_key"},
+	{alias: "secretKey", canonical: "secret_key"},
+}
+
 func validateOutboundSettings(index int, settings map[string]any) error {
 	if len(settings) == 0 {
 		return fmt.Errorf("custom_outbounds[%d].settings is required", index)
@@ -154,7 +163,30 @@ func validateOutboundSettings(index int, settings map[string]any) error {
 			return fmt.Errorf("custom_outbounds[%d].settings.serverPort %w", index, err)
 		}
 	}
+	for _, pair := range outboundSettingAliases {
+		canonicalValue, hasCanonical := settings[pair.canonical]
+		aliasValue, hasAlias := settings[pair.alias]
+		if !hasCanonical || !hasAlias {
+			continue
+		}
+		if !outboundSettingAliasValuesEqual(pair.canonical, canonicalValue, aliasValue) {
+			return fmt.Errorf("custom_outbounds[%d].settings.%s conflicts with %s", index, pair.alias, pair.canonical)
+		}
+	}
 	return nil
+}
+
+// outboundSettingAliasValuesEqual compares a canonical/alias pair after the
+// same normalization the config builder applies, so 1080 and "1080" are
+// equivalent and may both appear without ambiguity.
+func outboundSettingAliasValuesEqual(canonical string, canonicalValue, aliasValue any) bool {
+	if canonical == "server_port" {
+		canonicalPort, canonicalErr := asPort(canonicalValue)
+		aliasPort, aliasErr := asPort(aliasValue)
+		return canonicalErr == nil && aliasErr == nil && canonicalPort == aliasPort
+	}
+	return strings.TrimSpace(fmt.Sprintf("%v", canonicalValue)) ==
+		strings.TrimSpace(fmt.Sprintf("%v", aliasValue))
 }
 
 func asPort(value any) (int, error) {

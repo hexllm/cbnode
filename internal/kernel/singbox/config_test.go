@@ -1463,3 +1463,95 @@ func TestOutboundConfigToSingbox_SnellServerPortAlias(t *testing.T) {
 		t.Fatalf("server_port = %d, want 9100", port)
 	}
 }
+
+func TestNormalizeOutboundSettingsDeterministic(t *testing.T) {
+	settings := map[string]any{
+		"server":      "example.com",
+		"server_port": 1080,
+		"serverPort":  "1080",
+		"private_key": "private",
+		"privateKey":  "private",
+		"secret_key":  "secret",
+		"secretKey":   "secret",
+		"cipher":      "aes-128-gcm",
+	}
+
+	var want M
+	for i := 0; i < 100; i++ {
+		got := normalizeOutboundSettings(settings)
+		if want == nil {
+			want = got
+		} else if !reflect.DeepEqual(got, want) {
+			t.Fatalf("iteration %d produced unstable settings: got %#v, want %#v", i, got, want)
+		}
+		for _, alias := range []string{"serverPort", "privateKey", "secretKey"} {
+			if _, exists := got[alias]; exists {
+				t.Fatalf("iteration %d kept alias key %q: %#v", i, alias, got)
+			}
+		}
+		if port, ok := got["server_port"].(int); !ok || port != 1080 {
+			t.Fatalf("server_port = %#v, want int 1080", got["server_port"])
+		}
+		if got["private_key"] != "private" || got["secret_key"] != "secret" {
+			t.Fatalf("canonical key values not preserved: %#v", got)
+		}
+	}
+
+	// When an invalid conflict bypasses validation, the canonical key must win
+	// deterministically instead of depending on Go map iteration order.
+	conflicting := map[string]any{"server_port": 1080, "serverPort": 1081}
+	for i := 0; i < 100; i++ {
+		got := normalizeOutboundSettings(conflicting)
+		if port, ok := got["server_port"].(int); !ok || port != 1080 {
+			t.Fatalf("iteration %d server_port = %#v, want canonical value 1080", i, got["server_port"])
+		}
+	}
+}
+
+func TestBuildRealityConfig_IPv6Dest(t *testing.T) {
+	tests := []struct {
+		name       string
+		dest       string
+		serverPort int
+		wantServer string
+		wantPort   int
+		wantNoHS   bool
+	}{
+		{name: "bare IPv6 default port", dest: "2001:db8::1", wantServer: "2001:db8::1", wantPort: 443},
+		{name: "bare IPv6 settings port", dest: "2001:db8::1", serverPort: 8443, wantServer: "2001:db8::1", wantPort: 8443},
+		{name: "bracketed IPv6 with port", dest: "[2001:db8::1]:8443", wantServer: "2001:db8::1", wantPort: 8443},
+		{name: "bracketed IPv6 without port", dest: "[2001:db8::1]", wantServer: "2001:db8::1", wantPort: 443},
+		{name: "invalid multi colon", dest: "bad::dest::x", wantNoHS: true},
+		{name: "invalid port", dest: "example.com:70000", wantNoHS: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := map[string]any{
+				"private_key": "test-private-key",
+				"dest":        tc.dest,
+			}
+			if tc.serverPort != 0 {
+				settings["server_port"] = tc.serverPort
+			}
+			tls := buildRealityConfig(&model.NodeSpec{TLSSettings: settings})
+			reality, ok := tls["reality"].(M)
+			if !ok {
+				t.Fatalf("reality missing from tls: %#v", tls)
+			}
+			handshake, exists := reality["handshake"]
+			if tc.wantNoHS {
+				if exists {
+					t.Fatalf("invalid dest %q produced handshake: %#v", tc.dest, handshake)
+				}
+				return
+			}
+			hs, ok := handshake.(M)
+			if !ok {
+				t.Fatalf("handshake = %#v, want map", handshake)
+			}
+			assertMapValue(t, hs, "server", tc.wantServer)
+			assertMapValue(t, hs, "server_port", tc.wantPort)
+		})
+	}
+}

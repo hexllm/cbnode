@@ -228,3 +228,57 @@ func TestValidateCustomOutboundsForKernel(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateOutboundSettingsRejectsConflictingAliases(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings map[string]any
+		wantErr  string
+	}{
+		{
+			name:     "different server port alias values",
+			settings: map[string]any{"serverPort": 1080, "server_port": 1081},
+			wantErr:  "custom_outbounds[0].settings.serverPort conflicts with server_port",
+		},
+		{
+			name:     "equivalent server port alias values",
+			settings: map[string]any{"serverPort": 1080, "server_port": "1080"},
+		},
+		{
+			name:     "different private key alias values",
+			settings: map[string]any{"privateKey": "key-a", "private_key": "key-b"},
+			wantErr:  "custom_outbounds[0].settings.privateKey conflicts with private_key",
+		},
+		{
+			name:     "equivalent private key alias values",
+			settings: map[string]any{"privateKey": "key-a", "private_key": "key-a"},
+		},
+		{
+			name:     "different secret key alias values",
+			settings: map[string]any{"secretKey": "key-a", "secret_key": "key-b"},
+			wantErr:  "custom_outbounds[0].settings.secretKey conflicts with secret_key",
+		},
+		{
+			name:     "equivalent secret key alias values",
+			settings: map[string]any{"secretKey": "key-a", "secret_key": "key-a"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateOutboundSettings(0, tc.settings)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("expected conflict error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}

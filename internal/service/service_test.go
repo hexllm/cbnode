@@ -1379,3 +1379,38 @@ func TestRunFailsWithoutConfigWhenCertInvalid(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateRealityRequirementsRejectsInvalidDest(t *testing.T) {
+	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
+	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
+		Protocol: "trojan",
+		TLS:      2,
+		TLSSettings: map[string]any{
+			"private_key": "test-key",
+			"server_name": "example.com",
+			"dest":        "bad::dest::x",
+		},
+	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
+	if err == nil {
+		t.Fatal("expected invalid reality dest to be rejected")
+	}
+	if !strings.Contains(err.Error(), "tls_settings.dest") {
+		t.Fatalf("error %q does not identify tls_settings.dest", err)
+	}
+}
+
+func TestValidateRealityRequirementsAcceptsIPv6Dest(t *testing.T) {
+	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
+	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
+		Protocol: "trojan",
+		TLS:      2,
+		TLSSettings: map[string]any{
+			"private_key": "test-key",
+			"server_name": "example.com",
+			"dest":        "[2001:db8::1]:8443",
+		},
+	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
+	if err != nil {
+		t.Fatalf("expected IPv6 reality dest to pass validation, got %v", err)
+	}
+}
