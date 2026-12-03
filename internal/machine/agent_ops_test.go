@@ -160,6 +160,7 @@ func newTestOps(t *testing.T, ws *panel.WSClient, version string, exits chan int
 	a.collectResources = func() (uint64, uint64, uint64, uint64) { return 8 << 30, 2 << 30, 100 << 30, 40 << 30 }
 	a.probeEgressURL = "http://127.0.0.1:1/trace"
 	a.probeSites = nil
+	a.hostLockPath = filepath.Join(dir, "cbnode-maintenance.lock")
 	return a
 }
 
@@ -986,6 +987,64 @@ func TestAgentOps_MaintenanceLock(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	_ = acks
+}
+
+// TestAgentOps_MaintenanceUsesHostLock verifies that the in-process atomic
+// alone is not enough: a lock held by another AgentOps instance (e.g. the old
+// orchestrator across reload, or a shell installer) must reject the action, and
+// a later request must be able to run once the host lock is released.
+func TestAgentOps_MaintenanceUsesHostLock(t *testing.T) {
+	rec := &ackRecorder{}
+	ws := newConnectedWS(t, rec)
+	exits := make(chan int, 4)
+	a := newTestOps(t, ws, "v1.0.0", exits)
+	a.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+
+	var cmdsMu sync.Mutex
+	var cmds []string
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		cmdsMu.Lock()
+		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		cmdsMu.Unlock()
+		return "ok\n", 0, nil
+	}
+
+	holder := NewHostMaintenanceLock(a.hostLockPath)
+	release, ok, err := holder.TryAcquire()
+	if err != nil || !ok {
+		t.Fatalf("pre-acquire host lock = (%v, %v), want held", ok, err)
+	}
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-held", Action: "sys_upgrade"})
+	ack := rec.wait(t, 1)[0]
+	if ack.Status != "failed" || ack.Message != "another maintenance operation is running on this host" {
+		t.Fatalf("sys_upgrade ack = %+v, want failed host-lock message", ack)
+	}
+	if a.maintenance.Load() {
+		t.Fatal("maintenance bit still set after host-lock rejection")
+	}
+	cmdsMu.Lock()
+	ran := len(cmds)
+	cmdsMu.Unlock()
+	if ran != 0 {
+		t.Fatalf("handler executed %d commands while host lock was held", ran)
+	}
+	assertNoExit(t, exits)
+
+	release()
+
+	a.HandleOp(AgentOpRequest{RequestID: "req-free", Action: "sys_upgrade"})
+	rec.wait(t, 3) // failed + running + succeeded
+	if rec.find("req-free", "running") == nil || rec.find("req-free", "succeeded") == nil {
+		t.Fatalf("sys_upgrade did not run after host lock release: %+v", rec.snapshot())
+	}
+	cmdsMu.Lock()
+	ran = len(cmds)
+	cmdsMu.Unlock()
+	if ran != 2 {
+		t.Fatalf("handler executed %d commands after host lock release, want 2", ran)
+	}
+	assertNoExit(t, exits)
 }
 
 // P2-17: non-maintenance operations are bounded; overflow is rejected instead

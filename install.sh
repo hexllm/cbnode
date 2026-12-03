@@ -23,6 +23,7 @@ DEFAULT_RELEASE_VERSION="latest"
 DEFAULT_DOWNLOAD_BASE="https://github.com/hexllm/cbnode/releases"
 GITHUB_REPO="hexllm/cbnode"
 GITHUB_API_BASE="https://api.github.com/repos/${GITHUB_REPO}"
+HOST_LOCK_PATH="${CB_HOST_LOCK:-/run/cbnode-maintenance.lock}"
 
 ACTION="${DEFAULT_ACTION}"
 PANEL_URL=""
@@ -52,6 +53,7 @@ HAD_CONFIG=0
 HAD_CREDENTIALS=0
 HAD_SERVICE=0
 SERVICE_EXISTED=0
+SERVICE_TOUCHED=0
 CLEANUP_DONE=0
 
 log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
@@ -94,6 +96,13 @@ load_health_port_from_config() {
 
 rollback_install() {
     log_warn "Rolling back installation"
+    # A first install may already have written and started the unit. Stop and
+    # disable this run's unit before restoring or deleting files so rollback
+    # cannot leave a process running from a removed/replaced binary.
+    if [ "$SERVICE_TOUCHED" -eq 1 ] && [ "$SERVICE_EXISTED" -eq 0 ]; then
+        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
     # Only a fully staged backup (BACKUP_READY=1) may be used for restore.
     # Without it, never delete a file that existed before this install: the
     # original is still in place (or the backup did not finish, so removing it
@@ -137,6 +146,9 @@ rollback_install() {
         fi
     else
         systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
+    if [ "$SERVICE_TOUCHED" -eq 1 ] && [ "$SERVICE_EXISTED" -eq 0 ] && systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+        log_warn "Rollback warning: ${SERVICE_NAME} is still active after cleanup"
     fi
     log_warn "Rollback complete"
 }
@@ -308,6 +320,32 @@ ensure_systemd() {
     fi
     if [ ! -d /run/systemd/system ]; then
         log_error "This host does not appear to be running systemd"
+        exit 1
+    fi
+}
+
+# acquire_host_lock serializes this installer with in-process Agent Ops
+# maintenance actions. FD 9 stays open for the rest of the script so the lock is
+# held until exit. CB_HOST_LOCK overrides the default path for testing.
+acquire_host_lock() {
+    if ! command -v flock >/dev/null 2>&1; then
+        log_error "flock is required to serialize host maintenance (install util-linux)"
+        exit 1
+    fi
+    # The lock file lives in world-traversable /run; keep it root-only so a
+    # local user cannot open the same inode and hold LOCK_EX to block all
+    # maintenance (flock allows LOCK_EX on a read-only descriptor).
+    if ! touch "$HOST_LOCK_PATH"; then
+        log_error "Cannot create host maintenance lock: ${HOST_LOCK_PATH}"
+        exit 1
+    fi
+    chmod 600 "$HOST_LOCK_PATH" 2>/dev/null || true
+    if ! exec 9>"$HOST_LOCK_PATH"; then
+        log_error "Cannot open host maintenance lock: ${HOST_LOCK_PATH}"
+        exit 1
+    fi
+    if ! flock -n 9; then
+        log_error "Another cbnode maintenance operation is running on this host (lock: ${HOST_LOCK_PATH})"
         exit 1
     fi
 }
@@ -716,6 +754,9 @@ stop_existing_service() {
 }
 
 install_staged_files() {
+    # From here on this run owns the unit/binary paths; a later failure must
+    # stop what it started even on a first install.
+    SERVICE_TOUCHED=1
     stop_existing_service
     install -m 755 "$TMP_DIR/cbnode" "$BINARY_PATH"
     if [ "$REFRESH_BINARY_ONLY" -eq 0 ]; then
@@ -839,6 +880,7 @@ main() {
 
     check_root
     ensure_systemd
+    acquire_host_lock
 
     case "$ACTION" in
         install)

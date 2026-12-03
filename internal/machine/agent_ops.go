@@ -122,6 +122,10 @@ type AgentOps struct {
 	// maintenance is the single-machine lock shared by the long-running /
 	// interrupting actions (sys_upgrade, upgrade, reboot, uninstall).
 	maintenance atomic.Bool
+	// hostLockPath is the host-wide file lock shared with other cbnode
+	// processes (including a new orchestrator after reload) and with
+	// install.sh. It is created and released per maintenance action.
+	hostLockPath string
 	// opSlots bounds concurrent non-maintenance operations (sysinfo/logs/
 	// probe) so a burst of panel requests cannot spawn unbounded work.
 	opSlots chan struct{}
@@ -169,6 +173,7 @@ func NewAgentOps(ws *panel.WSClient, currentVersion string) *AgentOps {
 		probeEgressURL: "https://www.cloudflare.com/cdn-cgi/trace",
 		probeSites:     defaultProbeSites,
 		opSlots:        make(chan struct{}, maxConcurrentAgentOps),
+		hostLockPath:   defaultHostMaintenanceLockPath,
 	}
 }
 
@@ -192,7 +197,22 @@ func (a *AgentOps) HandleOp(req AgentOpRequest) {
 			})
 			return
 		}
+		release, ok, err := NewHostMaintenanceLock(a.hostLockPath).TryAcquire()
+		if err != nil || !ok {
+			a.maintenance.Store(false)
+			if err != nil {
+				nlog.Core().Warn("agent: host maintenance lock failed", "error", err)
+			}
+			a.sendAck(panel.AgentAck{
+				RequestID: req.RequestID, Action: req.Action, Status: "failed",
+				Message: "another maintenance operation is running on this host",
+			})
+			return
+		}
+		// Release the host file lock before clearing the in-process bit so a
+		// caller that sees the atomic as free can acquire the host lock too.
 		defer a.maintenance.Store(false)
+		defer release()
 	} else if a.opSlots != nil {
 		// Bound non-maintenance work: reject instead of queueing an unbounded
 		// number of sysinfo/logs/probe requests.
