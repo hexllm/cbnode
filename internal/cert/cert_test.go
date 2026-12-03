@@ -705,6 +705,149 @@ func TestStopCancelsACME(t *testing.T) {
 	}
 }
 
+// TestStopAdvancesACMEGeneration is the NODE-036 regression: Stop must move
+// the ACME generation forward so callbacks and in-flight commits captured
+// before Stop are rejected afterwards.
+func TestStopAdvancesACMEGeneration(t *testing.T) {
+	m := NewManager(config.CertConfig{Domain: "example.com"})
+	m.mu.Lock()
+	m.acmeGen = 41
+	m.mu.Unlock()
+
+	m.Stop()
+
+	m.mu.Lock()
+	gen := m.acmeGen
+	m.mu.Unlock()
+	if gen <= 41 {
+		t.Fatalf("Stop did not advance ACME generation: got %d, want > 41", gen)
+	}
+}
+
+// TestStopRejectsLateRenewalCallback covers a callback queued before Stop and
+// delivered afterwards: the recorded generation must be stale, so the handler
+// must not touch storage (nil here) or the current certificate material.
+func TestStopRejectsLateRenewalCallback(t *testing.T) {
+	ctx := context.Background()
+	const domain = "example.com"
+	m := NewManager(config.CertConfig{Domain: domain})
+
+	sentinel := &certMaterial{certPEM: []byte("sentinel-cert"), keyPEM: []byte("sentinel-key")}
+	m.mat.Store(sentinel)
+
+	m.mu.Lock()
+	gen := m.acmeGen
+	m.mu.Unlock()
+
+	m.Stop()
+
+	// Must be ignored by the generation check before loadPEMFromStorage runs.
+	m.handleRenewalEvent(ctx, nil, "", domain, "", gen)
+
+	if got := m.mat.Load(); got != sentinel {
+		t.Fatalf("late renewal callback replaced cert material: %#v", got)
+	}
+	if m.CertRenewed() {
+		t.Fatal("late renewal callback must not mark the certificate renewed")
+	}
+
+	m.mu.Lock()
+	current := m.acmeGen
+	m.mu.Unlock()
+	if current <= gen {
+		t.Fatalf("Stop did not make the callback generation stale: recorded %d, current %d", gen, current)
+	}
+}
+
+// blockingLoadStorage blocks the first Load until release is closed. It embeds
+// FileStorage so the remaining certmagic.Storage methods stay real.
+type blockingLoadStorage struct {
+	*certmagic.FileStorage
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingLoadStorage) Load(ctx context.Context, key string) ([]byte, error) {
+	s.once.Do(func() { close(s.started) })
+	<-s.release
+	return s.FileStorage.Load(ctx, key)
+}
+
+// TestStopWaitsForRunningRenewalCallback ensures Stop and the renewal handler
+// are serialized by m.mu: Stop must not return while the handler is in flight,
+// and once it does return the generation must have advanced.
+func TestStopWaitsForRunningRenewalCallback(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	const domain = "example.com"
+	const issuerKey = "test-issuer"
+
+	certPEM, keyPEM := generateSelfSignedPair(t, domain)
+	fs := &certmagic.FileStorage{Path: dir}
+	if err := fs.Store(ctx, certmagic.StorageKeys.SiteCert(issuerKey, domain), certPEM); err != nil {
+		t.Fatalf("seed cert: %v", err)
+	}
+	if err := fs.Store(ctx, certmagic.StorageKeys.SitePrivateKey(issuerKey, domain), keyPEM); err != nil {
+		t.Fatalf("seed key: %v", err)
+	}
+	storage := &blockingLoadStorage{
+		FileStorage: fs,
+		started:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+
+	m := NewManager(config.CertConfig{Domain: domain, CertDir: dir})
+	m.mu.Lock()
+	m.acmeGen = 13
+	gen := m.acmeGen
+	m.mu.Unlock()
+
+	renewalDone := make(chan struct{})
+	go func() {
+		defer close(renewalDone)
+		m.handleRenewalEvent(ctx, storage, issuerKey, domain, dir, gen)
+	}()
+
+	select {
+	case <-storage.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renewal callback did not reach storage")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		m.Stop()
+	}()
+
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned while the renewal callback still held m.mu")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(storage.release)
+
+	select {
+	case <-renewalDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renewal callback did not finish after release")
+	}
+	select {
+	case <-stopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the renewal callback released m.mu")
+	}
+
+	m.mu.Lock()
+	current := m.acmeGen
+	m.mu.Unlock()
+	if current <= gen {
+		t.Fatalf("Stop did not advance ACME generation: got %d, want > %d", current, gen)
+	}
+}
+
 func TestReconfigureRejectsUnknownModeBeforeTeardown(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

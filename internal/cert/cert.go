@@ -510,10 +510,13 @@ func (m *Manager) startLocked(ctx context.Context) error {
 
 // Stop releases ACME background work: cancels the active obtain/manage
 // context and stops certmagic's cache maintenance goroutines. It takes m.mu so
-// a concurrent Reconfigure cannot race the teardown.
+// a concurrent Reconfigure cannot race the teardown. Waiting for m.mu also
+// serializes with an in-flight renewal callback; the generation bump then
+// invalidates any callback or finishACME commit captured before Stop.
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.acmeGen++
 	if m.acmeCancel != nil {
 		m.acmeCancel()
 		m.acmeCancel = nil
