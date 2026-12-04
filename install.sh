@@ -817,6 +817,125 @@ show_recent_logs() {
     fi
 }
 
+# panel_inventory_is_json_object <file>: lightweight JSON-object shape check.
+# Avoids a jq dependency: the first and last non-space characters must be
+# '{' and '}'. This is deliberately conservative so an HTML challenge page or a
+# non-object JSON array is rejected before looking for the "nodes" key.
+panel_inventory_is_json_object() {
+    local body="$1" first last
+    [ -s "$body" ] || return 1
+    first=$(LC_ALL=C awk '{
+        line = $0
+        gsub(/\r/, "", line)
+        sub(/^[[:space:]]+/, "", line)
+        if (line != "") { print substr(line, 1, 1); exit }
+    }' "$body")
+    last=$(LC_ALL=C awk '{
+        line = $0
+        gsub(/\r/, "", line)
+        sub(/^[[:space:]]+/, "", line)
+        sub(/[[:space:]]+$/, "", line)
+        if (line != "") last = substr(line, length(line), 1)
+    } END { print last }' "$body")
+    [ "$first" = "{" ] && [ "$last" = "}" ]
+}
+
+# check_panel_inventory proves the panel accepted this machine's credentials by
+# requesting the machine node inventory. /healthz only proves the local process
+# is alive; it can return 200 before machine auth and inventory sync happen.
+#
+# Success requires a 2xx JSON object containing a "nodes" key; an empty array
+# ({"nodes":[]}) is valid. Retries are limited to network errors and HTTP
+# 5xx/429. Credential rejections (401/403/422) and malformed/challenge
+# responses fail immediately.
+check_panel_inventory() {
+    if [ "${REFRESH_BINARY_ONLY:-0}" -eq 1 ]; then
+        return 0
+    fi
+    if [ -z "${PANEL_URL:-}" ] || [ -z "${TOKEN:-}" ] || [ -z "${MACHINE_ID:-}" ]; then
+        return 0
+    fi
+    if ! [[ "$MACHINE_ID" =~ ^[0-9]+$ ]] || [ "$MACHINE_ID" -le 0 ]; then
+        log_error "Panel inventory check aborted: MACHINE_ID must be a positive integer"
+        return 1
+    fi
+
+    local url="${PANEL_URL%/}/api/v2/server/machine/nodes"
+    local max_attempts="${READY_MAX_ATTEMPTS:-15}"
+    local interval="${READY_INTERVAL_SECONDS:-2}"
+    local body http_code curl_rc attempt=1
+    local last_error=""
+
+    if ! [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
+        max_attempts=15
+    fi
+    if ! [[ "$interval" =~ ^[0-9]+$ ]]; then
+        interval=2
+    fi
+
+    if ! body=$(mktemp); then
+        log_error "Panel inventory check failed: cannot create temporary response file"
+        return 1
+    fi
+
+    while [ "$attempt" -le "$max_attempts" ]; do
+        http_code=""
+        curl_rc=0
+        # Feed the JSON body through stdin (--data-binary @-) so the machine
+        # token never appears in the local process list. Do not print this
+        # command; stderr is discarded so curl/panel errors cannot echo it.
+        http_code=$(printf '{"token":"%s","machine_id":%s}' "$TOKEN" "$MACHINE_ID" | \
+            curl -sS --max-time 10 -o "$body" -w '%{http_code}' \
+                -X POST \
+                -H 'Content-Type: application/json' \
+                --data-binary @- \
+                "$url" 2>/dev/null) || curl_rc=$?
+
+        if [ "$curl_rc" -ne 0 ]; then
+            last_error="network error (curl exit code ${curl_rc})"
+        elif [ "$http_code" -ge 200 ] 2>/dev/null && [ "$http_code" -lt 300 ]; then
+            if ! panel_inventory_is_json_object "$body"; then
+                rm -f "$body"
+                log_error "Panel inventory check failed: HTTP ${http_code} response body is not a JSON object (possible Cloudflare challenge/WAF page)"
+                log_error "Check the panel address (${PANEL_URL}) and add a Cloudflare Bot Fight Mode / WAF skip rule for /api/v2/server/"
+                return 1
+            fi
+            if ! grep -Eq '"nodes"[[:space:]]*:[[:space:]]*\[' "$body"; then
+                rm -f "$body"
+                log_error "Panel inventory check failed: HTTP ${http_code} JSON response has no \"nodes\" array (possible Cloudflare challenge/WAF rewrite)"
+                log_error "Check the panel address (${PANEL_URL}) and add a Cloudflare Bot Fight Mode / WAF skip rule for /api/v2/server/"
+                return 1
+            fi
+            rm -f "$body"
+            log_info "Panel accepted machine credentials and returned the node inventory"
+            return 0
+        elif [ "$http_code" = "401" ] || [ "$http_code" = "403" ] || [ "$http_code" = "422" ]; then
+            rm -f "$body"
+            log_error "Panel inventory check failed: HTTP ${http_code} - panel rejected the machine credentials"
+            log_error "Verify --token and --machine-id (${MACHINE_ID}); the panel must accept this machine before installation can succeed"
+            return 1
+        elif [ "$http_code" = "429" ] || { [ "$http_code" -ge 500 ] 2>/dev/null && [ "$http_code" -le 599 ]; }; then
+            last_error="HTTP ${http_code}"
+        else
+            rm -f "$body"
+            log_error "Panel inventory check failed: unexpected HTTP ${http_code} from ${url}"
+            log_error "Check the panel address and that /api/v2/server/ is not blocked by a proxy or Cloudflare challenge"
+            return 1
+        fi
+
+        if [ "$attempt" -lt "$max_attempts" ]; then
+            log_warn "Panel inventory attempt ${attempt}/${max_attempts} failed (${last_error}); retrying in ${interval}s"
+            sleep "$interval"
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    rm -f "$body"
+    log_error "Panel inventory check failed after ${max_attempts} attempts (${last_error}): panel unreachable"
+    log_error "Check the panel address (${PANEL_URL}) and that the panel API is reachable at /api/v2/server/"
+    return 1
+}
+
 start_service() {
     if systemctl is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
         systemctl restart "$SERVICE_NAME"
@@ -825,6 +944,13 @@ start_service() {
     fi
     if ! wait_for_health; then
         log_error "Service failed health check"
+        show_recent_logs
+        return 1
+    fi
+    # Liveness alone is not readiness: the panel may still reject this machine's
+    # token or answer with a challenge page. Fail here so on_error rolls back.
+    if ! check_panel_inventory; then
+        log_error "Panel inventory probe failed after the service became healthy"
         show_recent_logs
         return 1
     fi
@@ -908,4 +1034,6 @@ main() {
     esac
 }
 
-main "$@"
+if [ "${CB_INSTALL_LIB_ONLY:-0}" != "1" ]; then
+    main "$@"
+fi

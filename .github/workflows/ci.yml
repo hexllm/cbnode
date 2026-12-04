@@ -33,6 +33,11 @@ jobs:
           CGO_ENABLED: '0'
         run: go test -tags 'with_quic with_utls with_wireguard' ./internal/... ./cmd/...
 
+      - name: Verify install script
+        run: |
+          bash -n install.sh
+          bash tests/shell/install_ready_probe.sh
+
   build:
     name: Build
     runs-on: ubuntu-latest
