@@ -292,6 +292,58 @@ func TestBuildConfig_DNSUnlockMixed(t *testing.T) {
 	unmarshalOptions(t, cfg)
 }
 
+// Panel route match entries pasted from sample lists often carry full-line
+// "#" section headers. They must never reach sing-box as domain entries, and
+// a comment containing "/" must not be classified as ip_cidr (which would
+// fail sing-box config parsing and keep the kernel from starting).
+func TestBuildConfig_PanelRouteIgnoresCommentLines(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{
+				"# ----------- > Global Platform",
+				"# > DAZN",
+				"# 通用 / 流媒体",
+				"dazn.com",
+				"*.dazn.com",
+			}, Action: "dns", ActionValue: "154.83.83.83"},
+			{ID: 2, Match: []string{"# > Ads", "ads.example.com"}, Action: "block"},
+		},
+	}
+	dir := t.TempDir()
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: dir}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if strings.Contains(string(data), "#") {
+		t.Fatalf("comment line leaked into compiled config: %s", data)
+	}
+
+	dnsRules := cfg["dns"].(M)["rules"].([]M)
+	if len(dnsRules) != 1 {
+		t.Fatalf("dns rules: got %#v, want one domain_suffix rule", dnsRules)
+	}
+	assertMapValue(t, dnsRules[0], "domain_suffix", []string{"dazn.com", "dazn.com"})
+
+	foundBlock := false
+	for _, rule := range cfg["route"].(M)["rules"].([]M) {
+		suffixes, _ := rule["domain_suffix"].([]string)
+		if rule["outbound"] == "block" && len(suffixes) == 1 && suffixes[0] == "ads.example.com" {
+			foundBlock = true
+		}
+	}
+	if !foundBlock {
+		t.Fatalf("block route for ads.example.com missing: %#v", cfg["route"].(M)["rules"])
+	}
+
+	// Proves the surviving entries produce a config sing-box accepts.
+	unmarshalOptions(t, cfg)
+}
+
 func TestBuildConfig_DNSUnlockIPv6(t *testing.T) {
 	nc := &panel.NodeConfig{
 		Protocol:   "shadowsocks",

@@ -554,7 +554,9 @@ func compilePanelRouteRuleUnlock(pr model.RouteRule, unlock *dnsUnlockCollector)
 	var domains, cidrs, ruleSets []string
 	for _, item := range pr.Match {
 		item = strings.TrimSpace(item)
-		if item == "" {
+		// Skip blank lines and full-line "#" comments from pasted sample lists;
+		// a comment containing "/" would otherwise become an invalid ip_cidr.
+		if item == "" || strings.HasPrefix(item, "#") {
 			continue
 		}
 		if tag, isGeo := geoRuleSetTag(item); isGeo {

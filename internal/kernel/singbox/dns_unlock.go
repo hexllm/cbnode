@@ -270,15 +270,18 @@ func (c *dnsUnlockCollector) addRemoteList(url string) string {
 	return tag
 }
 
-// classifyDNSMatch partitions match entries into the dnsMatch buckets. Plain
-// domains land in suffixes when asSuffix is true (panel route semantics) or in
-// domains otherwise (structured custom route "domains" matcher). geoip:/geosite:
-// entries become rule_set tags and http(s) URLs become remote-list rule_sets.
+// classifyDNSMatch partitions match entries into the dnsMatch buckets. Blank
+// lines and full-line "#" comments (pasted sample headers such as "# > DAZN")
+// are ignored: a comment containing "/" would otherwise classify as ip_cidr
+// and fail sing-box config parsing. Plain domains land in suffixes when
+// asSuffix is true (panel route semantics) or in domains otherwise (structured
+// custom route "domains" matcher). geoip:/geosite: entries become rule_set
+// tags and http(s) URLs become remote-list rule_sets.
 func classifyDNSMatch(items []string, asSuffix bool, c *dnsUnlockCollector) dnsMatch {
 	var m dnsMatch
 	for _, item := range items {
 		item = strings.TrimSpace(item)
-		if item == "" {
+		if item == "" || strings.HasPrefix(item, "#") {
 			continue
 		}
 		if tag, isGeo := geoRuleSetTag(item); isGeo {
