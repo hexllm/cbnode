@@ -209,6 +209,10 @@ Structured custom route (`custom_route_rules`):
   remote `.srs` rule_sets from SagerNet/sing-geoip & sing-geosite) or an
   `https://` URL pointing to a **remote plain-text domain list** (plain HTTP is
   rejected). A single node may reference at most 32 distinct remote lists.
+- Full-line `# ...` comments and blank lines in a panel route `match` list are
+  ignored, so sample headers can be pasted as-is. Trailing `# ...` comments are
+  **not** stripped (a line like `dazn.com # DAZN` matches nothing); use a remote
+  list URL for annotated lists.
 - Private-IP SSRF blocks always take precedence over unlock `direct` rules.
 
 Remote plain-text lists are managed by the node itself:
