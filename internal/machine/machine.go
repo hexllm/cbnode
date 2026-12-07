@@ -239,12 +239,19 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	done := make(chan struct{})
 	mb := controlplane.NewNodeMailbox()
 	h := &nodeHandle{cancel: cancel, done: done, mailbox: mb}
-	if !o.publishNode(nodeCtx, mn.ID, h) {
+
+	nodeCfg, err := o.cfg.ExpandMachineNode(mn.ID)
+	if err != nil {
+		nlog.Core().Error("machine: prepare node config dir failed",
+			"node_id", mn.ID, "error", err)
 		cancel()
 		return
 	}
 
-	nodeCfg := o.cfg.ExpandMachineNode(mn.ID)
+	if !o.publishNode(nodeCtx, mn.ID, h) {
+		cancel()
+		return
+	}
 
 	perNodeClient := o.client.ForNode(mn.ID)
 

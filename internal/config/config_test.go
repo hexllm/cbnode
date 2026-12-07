@@ -269,23 +269,55 @@ runtime:
 }
 
 func TestExpandMachineNodeIsolatesDirs(t *testing.T) {
+	base := t.TempDir()
 	cfg := &Config{}
-	cfg.Kernel.ConfigDir = "/base"
-	cfg.Cert.CertDir = "/base/certs"
+	cfg.Kernel.ConfigDir = base
+	cfg.Cert.CertDir = filepath.Join(base, "certs")
 
-	n1 := cfg.ExpandMachineNode(1)
-	n2 := cfg.ExpandMachineNode(2)
-	if n1.Kernel.ConfigDir != filepath.Join("/base", "node-1") {
+	n1, err := cfg.ExpandMachineNode(1)
+	if err != nil {
+		t.Fatalf("ExpandMachineNode(1): %v", err)
+	}
+	n2, err := cfg.ExpandMachineNode(2)
+	if err != nil {
+		t.Fatalf("ExpandMachineNode(2): %v", err)
+	}
+	if n1.Kernel.ConfigDir != filepath.Join(base, "node-1") {
 		t.Errorf("node 1 config_dir: got %q", n1.Kernel.ConfigDir)
 	}
-	if n1.Cert.CertDir != filepath.Join("/base", "node-1", "certs") {
+	if n1.Cert.CertDir != filepath.Join(base, "node-1", "certs") {
 		t.Errorf("node 1 cert_dir: got %q", n1.Cert.CertDir)
 	}
 	if n1.Kernel.ConfigDir == n2.Kernel.ConfigDir {
 		t.Error("node dirs must be isolated")
 	}
-	if cfg.Kernel.ConfigDir != "/base" {
+	if cfg.Kernel.ConfigDir != base {
 		t.Errorf("original config mutated: %q", cfg.Kernel.ConfigDir)
+	}
+	// The per-node dirs must exist before sing-box opens
+	// <config_dir>/cache.db for geo rule-set caching.
+	for _, dir := range []string{n1.Kernel.ConfigDir, n1.Cert.CertDir, n2.Kernel.ConfigDir} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Errorf("expected dir %q: %v", dir, err)
+			continue
+		}
+		if !info.IsDir() {
+			t.Errorf("%q is not a directory", dir)
+		}
+	}
+}
+
+func TestExpandMachineNodeCreateDirError(t *testing.T) {
+	base := t.TempDir()
+	// A regular file where node-9 should be makes MkdirAll fail with ENOTDIR.
+	if err := os.WriteFile(filepath.Join(base, "node-9"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("seed file: %v", err)
+	}
+	cfg := &Config{}
+	cfg.Kernel.ConfigDir = base
+	if _, err := cfg.ExpandMachineNode(9); err == nil {
+		t.Fatal("expected an error when the node config dir cannot be created")
 	}
 }
 

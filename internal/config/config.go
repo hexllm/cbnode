@@ -291,12 +291,17 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 }
 
 // ExpandMachineNode returns a copy of the machine config scoped to one
-// discovered node. Every node gets an isolated config/cert directory.
-func (c *Config) ExpandMachineNode(nodeID int, _ ...string) *Config {
+// discovered node. Every node gets an isolated config/cert directory; both are
+// created here because geo routes enable experimental.cache_file under the node
+// config dir and sing-box cannot create that directory itself.
+func (c *Config) ExpandMachineNode(nodeID int, _ ...string) (*Config, error) {
 	nodeCfg := *c
 	nodeCfg.Kernel.ConfigDir = filepath.Join(c.Kernel.ConfigDir, fmt.Sprintf("node-%d", nodeID))
 	nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
-	return &nodeCfg
+	if err := os.MkdirAll(nodeCfg.Cert.CertDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create config dir for node %d: %w", nodeID, err)
+	}
+	return &nodeCfg, nil
 }
 
 func (c *Config) validate() error {
