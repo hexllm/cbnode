@@ -14,6 +14,8 @@ func OutboundSupportMatrix() map[string]KernelOutboundSupport {
 				"hysteria2",
 				"anytls",
 				"snell",
+				GroupProtocolFallback,
+				GroupProtocolURLTest,
 			},
 		},
 	}

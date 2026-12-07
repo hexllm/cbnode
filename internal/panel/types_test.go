@@ -328,3 +328,36 @@ func TestObjectTypesToleratePHPEmptyArray(t *testing.T) {
 		t.Fatalf("MultiplexConfig [] = %+v, err=%v", mc, err)
 	}
 }
+
+// TestNodeConfig_DecodeWeakRawDefaultOutboundAndGroups verifies the production
+// WS/REST weak-decode path keeps the new default_outbound field and group
+// outbound settings (it uses json tags, not field names).
+func TestNodeConfig_DecodeWeakRawDefaultOutboundAndGroups(t *testing.T) {
+	var raw map[string]interface{}
+	input := `{
+		"protocol": "trojan",
+		"server_port": 443,
+		"default_outbound": "cb-group-12",
+		"custom_outbounds": [
+			{"tag": "cb-exit-1", "protocol": "socks", "settings": {"server": "1.2.3.4", "server_port": 1080}},
+			{"tag": "cb-group-12", "protocol": "fallback", "settings": {"members": ["cb-exit-1"], "cooldown_seconds": 30}}
+		]
+	}`
+	if err := json.Unmarshal([]byte(input), &raw); err != nil {
+		t.Fatalf("unmarshal raw: %v", err)
+	}
+	var nc NodeConfig
+	if err := decodeWeakRaw(raw, &nc); err != nil {
+		t.Fatalf("decodeWeakRaw: %v", err)
+	}
+	if nc.DefaultOutbound != "cb-group-12" {
+		t.Fatalf("DefaultOutbound = %q, want cb-group-12", nc.DefaultOutbound)
+	}
+	if len(nc.CustomOutbounds) != 2 {
+		t.Fatalf("custom_outbounds = %d, want 2", len(nc.CustomOutbounds))
+	}
+	members, ok := nc.CustomOutbounds[1].Settings["members"].([]interface{})
+	if !ok || len(members) != 1 || members[0] != "cb-exit-1" {
+		t.Fatalf("group members = %#v, want [cb-exit-1]", nc.CustomOutbounds[1].Settings["members"])
+	}
+}

@@ -1,6 +1,8 @@
 package model
 
 import (
+	"strings"
+
 	"github.com/hexllm/cbnode/internal/config"
 	"github.com/hexllm/cbnode/internal/panel"
 )
@@ -89,6 +91,7 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 		Network:             nc.Network,
 		NetworkSettings:     cloneAnyMap(nc.NetworkSettings),
 		Routes:              routes,
+		DefaultOutbound:     strings.TrimSpace(nc.DefaultOutbound),
 		KernelType:          nc.KernelType,
 		KernelLogLevel:      nc.KernelLogLevel,
 		CustomOutbounds:     outbounds,

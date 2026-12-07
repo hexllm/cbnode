@@ -71,7 +71,9 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 	}
 
 	for i, outbound := range outbounds {
-		if outbound.ProxyTag == "" {
+		if outbound.ProxyTag == "" || IsGroupProtocol(outbound.Protocol) {
+			// Groups carry no detour: fallback/urltest members are their chain.
+			// validateOutboundGroups rejects proxy_tag on them with a clear error.
 			continue
 		}
 		proxyTag := strings.ToLower(strings.TrimSpace(outbound.ProxyTag))
@@ -91,7 +93,7 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 	// rejected above; DFS catches longer chains.
 	proxyOf := make(map[string]string, len(outbounds))
 	for _, outbound := range outbounds {
-		if strings.TrimSpace(outbound.ProxyTag) == "" {
+		if strings.TrimSpace(outbound.ProxyTag) == "" || IsGroupProtocol(outbound.Protocol) {
 			continue
 		}
 		proxyOf[strings.ToLower(strings.TrimSpace(outbound.Tag))] = strings.ToLower(strings.TrimSpace(outbound.ProxyTag))
@@ -123,6 +125,13 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 		if err := visit(tag); err != nil {
 			return err
 		}
+	}
+
+	// Groups are validated last: their member lists must resolve against the
+	// complete tag set (including direct/block and local custom outbounds) and
+	// must not form membership cycles of their own.
+	if err := validateOutboundGroups(outbounds, availableTags); err != nil {
+		return err
 	}
 
 	return nil

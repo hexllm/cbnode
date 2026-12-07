@@ -28,6 +28,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hexllm/cbnode/internal/kernel/singbox"
+	"github.com/hexllm/cbnode/internal/model"
 	"github.com/hexllm/cbnode/internal/monitor"
 	"github.com/hexllm/cbnode/internal/nlog"
 	"github.com/hexllm/cbnode/internal/panel"
@@ -46,6 +48,7 @@ const (
 	ActionSysinfo    = "sysinfo"
 	ActionLogs       = "logs"
 	ActionProbe      = "probe"
+	ActionTestExit   = "test_exit"
 	ActionSysUpgrade = "sys_upgrade"
 	ActionUpgrade    = "upgrade"
 	ActionReboot     = "reboot"
@@ -73,6 +76,7 @@ var agentOpRegistry = map[string]agentOpSpec{
 	ActionSysinfo:    {15 * time.Second, false, (*AgentOps).runSysinfo},
 	ActionLogs:       {15 * time.Second, false, (*AgentOps).runLogs},
 	ActionProbe:      {15 * time.Second, false, (*AgentOps).runProbe},
+	ActionTestExit:   {15 * time.Second, false, (*AgentOps).runTestExit},
 	ActionSysUpgrade: {10 * time.Minute, true, (*AgentOps).runSysUpgrade},
 	ActionUpgrade:    {120 * time.Second, true, (*AgentOps).runUpgrade},
 	ActionReboot:     {30 * time.Second, true, (*AgentOps).runReboot},
@@ -130,6 +134,10 @@ type AgentOps struct {
 	probeResolve   func(ctx context.Context, host string) ([]string, error)
 	probeEgressURL string
 	probeSites     []string
+
+	// testExit runs a protocol-level exit connectivity test in a throwaway
+	// sing-box instance. Injectable so unit tests never open real sockets.
+	testExit func(ctx context.Context, outbound model.OutboundConfig, target string) singbox.ExitTestResult
 
 	// maintenance is the single-machine lock shared by the long-running /
 	// interrupting actions (sys_upgrade, upgrade, reboot, uninstall).
@@ -190,6 +198,7 @@ func NewAgentOps(ws *panel.WSClient, currentVersion string) *AgentOps {
 		probeResolve:   defaultProbeResolve,
 		probeEgressURL: "https://www.cloudflare.com/cdn-cgi/trace",
 		probeSites:     defaultProbeSites,
+		testExit:       singbox.TestExit,
 		opSlots:        make(chan struct{}, maxConcurrentAgentOps),
 		hostLockPath:   defaultHostMaintenanceLockPath,
 	}
@@ -996,6 +1005,181 @@ func defaultProbeDial(network, address string, timeout time.Duration) (net.Conn,
 
 func defaultProbeResolve(ctx context.Context, host string) ([]string, error) {
 	return net.DefaultResolver.LookupHost(ctx, host)
+}
+
+// ─── test_exit ──────────────────────────────────────────────────────────────
+
+// defaultTestExitTarget is the destination used when the panel omits target.
+const defaultTestExitTarget = "cp.cloudflare.com:80"
+
+// runTestExit builds one temporary outbound from panel-supplied protocol
+// settings, dials target through it and issues GET /generate_204. The result is
+// purely diagnostic: no config is written and the node kernel is untouched.
+func (a *AgentOps) runTestExit(ctx context.Context, req AgentOpRequest) {
+	start := time.Now()
+	protocol := strings.ToLower(paramString(req.Params, "protocol"))
+	if protocol == "" {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "failed",
+			Output:  fmt.Sprintf("ok: false\nstage: build\nerror: protocol is required\nduration_ms: %d\n", time.Since(start).Milliseconds()),
+			Message: "protocol is required", DurationMS: time.Since(start).Milliseconds(),
+		})
+		return
+	}
+	if !isTestExitProtocol(protocol) {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "unsupported",
+			Message: fmt.Sprintf("protocol %q is not supported by test_exit", protocol),
+		})
+		return
+	}
+
+	settings, _ := req.Params["settings"].(map[string]any)
+	if testExitUsesProxyTag(req.Params, settings) {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "unsupported",
+			Message: "test_exit does not support proxy_tag or chained outbounds",
+		})
+		return
+	}
+	if len(settings) == 0 {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "failed",
+			Output:  fmt.Sprintf("ok: false\nstage: build\nerror: settings is required\nduration_ms: %d\n", time.Since(start).Milliseconds()),
+			Message: "settings is required", DurationMS: time.Since(start).Milliseconds(),
+		})
+		return
+	}
+
+	outbound := model.OutboundConfig{Tag: singbox.TestExitTag, Protocol: protocol, Settings: settings}
+	if err := model.ValidateCustomOutboundsForKernel([]model.OutboundConfig{outbound}, "singbox", nil); err != nil {
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "failed",
+			Output:  fmt.Sprintf("ok: false\nstage: build\nerror: %v\nduration_ms: %d\n", err, time.Since(start).Milliseconds()),
+			Message: "invalid exit settings", DurationMS: time.Since(start).Milliseconds(),
+		})
+		return
+	}
+
+	target := paramString(req.Params, "target")
+	if target == "" {
+		target = defaultTestExitTarget
+	}
+	result := a.testExit(ctx, outbound, target)
+	if result.DurationMS == 0 {
+		result.DurationMS = time.Since(start).Milliseconds()
+	}
+
+	var output strings.Builder
+	fmt.Fprintf(&output, "protocol: %s\n", protocol)
+	fmt.Fprintf(&output, "target: %s\n", target)
+	fmt.Fprintf(&output, "ok: %t\n", result.OK)
+	if result.StatusCode != 0 {
+		fmt.Fprintf(&output, "status_code: %d\n", result.StatusCode)
+	}
+	fmt.Fprintf(&output, "duration_ms: %d\n", result.DurationMS)
+	if !result.OK {
+		stage := result.Stage
+		if stage == "" {
+			stage = singbox.ExitTestStageBuild
+		}
+		fmt.Fprintf(&output, "stage: %s\n", stage)
+		if result.Err != nil {
+			fmt.Fprintf(&output, "error: %s\n", redactExitError(result.Err, settings))
+		}
+	}
+
+	status, message := "succeeded", "exit test succeeded"
+	if !result.OK {
+		status = "failed"
+		message = "exit test failed at " + string(result.Stage)
+		if result.Stage == "" {
+			message = "exit test failed at build"
+		}
+	}
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: status, Message: message,
+		Output: output.String(), DurationMS: time.Since(start).Milliseconds(),
+	})
+}
+
+// exitSecretSettingKeys are settings whose values must never appear in a
+// test_exit receipt, even if a build/dial error happens to echo them.
+var exitSecretSettingKeys = map[string]struct{}{
+	"password":      {},
+	"psk":           {},
+	"uuid":          {},
+	"token":         {},
+	"auth":          {},
+	"auth_str":      {},
+	"obfs_password": {},
+	"private_key":   {},
+	"privatekey":    {},
+	"secret_key":    {},
+	"secretkey":     {},
+	"short_id":      {},
+}
+
+// redactExitError removes credential settings values from an error string and
+// then applies the generic key=value/JSON/YAML masking. Values are replaced
+// longest-first so one secret cannot survive as a substring of another.
+func redactExitError(err error, settings map[string]any) string {
+	if err == nil {
+		return ""
+	}
+	text := err.Error()
+	type secretValue struct {
+		value  string
+		length int
+	}
+	var secrets []secretValue
+	for key, value := range settings {
+		if _, secret := exitSecretSettingKeys[strings.ToLower(strings.TrimSpace(key))]; !secret {
+			continue
+		}
+		textValue := strings.TrimSpace(fmt.Sprintf("%v", value))
+		if textValue != "" {
+			secrets = append(secrets, secretValue{value: textValue, length: len(textValue)})
+		}
+	}
+	sort.Slice(secrets, func(i, j int) bool { return secrets[i].length > secrets[j].length })
+	for _, secret := range secrets {
+		text = strings.ReplaceAll(text, secret.value, "***")
+	}
+	return maskSecrets(text)
+}
+
+// isTestExitProtocol reports whether protocol is a concrete proxy outbound that
+// test_exit can build. Group protocols are deliberately excluded.
+func isTestExitProtocol(protocol string) bool {
+	if model.IsGroupProtocol(protocol) {
+		return false
+	}
+	support, ok := model.OutboundSupportMatrix()["singbox"]
+	if !ok {
+		return false
+	}
+	for _, candidate := range support.Protocols {
+		if strings.EqualFold(candidate, protocol) {
+			return true
+		}
+	}
+	return false
+}
+
+// testExitUsesProxyTag reports whether proxy_tag/detour was supplied either at
+// the request top level or inside settings. test_exit does not chain outbounds.
+func testExitUsesProxyTag(params, settings map[string]any) bool {
+	keys := []string{"proxy_tag", "proxyTag", "detour"}
+	for _, key := range keys {
+		if value, ok := params[key]; ok && strings.TrimSpace(fmt.Sprintf("%v", value)) != "" {
+			return true
+		}
+		if value, ok := settings[key]; ok && strings.TrimSpace(fmt.Sprintf("%v", value)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // ─── sys_upgrade ────────────────────────────────────────────────────────────

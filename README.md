@@ -34,9 +34,10 @@ always `singbox`.
   hot reload (see below)
 - **Custom outbounds**: panel-managed chain proxies — `shadowsocks` / `trojan` /
   `anytls` / `snell` verified against sing-box options, plus vmess, vless, socks,
-  http, tuic, hysteria2
+  http, tuic, hysteria2; node-level `default_outbound` (`route.final`) and
+  `fallback` / `urltest` outbound groups
 - **Remote operations**: unified `agent.op` whitelist (`sysinfo` / `logs` /
-  `probe` / `sys_upgrade` / `upgrade` / `reboot` / `uninstall`) over the machine
+  `probe` / `test_exit` / `sys_upgrade` / `upgrade` / `reboot` / `uninstall`) over the machine
   WS connection, with SHA256-verified self-upgrade on bare metal
 - **Deployment**: one process = one panel machine (Machine mode); nodes bound to
   the machine are discovered dynamically and managed automatically.
@@ -264,7 +265,7 @@ still accepted and mapped to the `upgrade` action; `agent.restart` was removed).
 ```json
 {
   "request_id": "uuid",
-  "action": "sysinfo | logs | probe | sys_upgrade | upgrade | reboot | uninstall",
+  "action": "sysinfo | logs | probe | test_exit | sys_upgrade | upgrade | reboot | uninstall",
   "params": {}
 }
 ```
@@ -297,6 +298,7 @@ Actions:
 | `sysinfo` | regular | — | OS / kernel / host uptime / TCP congestion / reboot-required / memory & root disk / issued certs (domain + expiry). |
 | `logs` | regular | `lines` (default 100, clamped 50–300) | `journalctl -u cbnode -n <lines> --no-pager`; secrets masked; `unsupported` without journalctl. |
 | `probe` | regular | `target` (optional) | Empty: concurrent egress IPv4/IPv6 + TCP/TLS latency to common sites. Set: resolve once, 5 serial TCP connects (1s each), success/loss + min/avg/max. |
+| `test_exit` | regular | `protocol`, `settings`, `target` (default `cp.cloudflare.com:80`) | Builds one temporary outbound with the same converter as node configs, dials `target`, sends `GET /generate_204`; reports `ok`, `duration_ms`, failure stage (`build`/`dial`/`http`), status code and masked error. `proxy_tag`/chains return `unsupported`; no config is written and the node kernel is untouched. |
 | `sys_upgrade` | maintenance | — | `apt-get update && apt-get … full-upgrade`; reports `reboot_required`, **never auto-reboots**; `unsupported` without apt-get. |
 | `upgrade` | maintenance | `version` (empty = latest) | GitHub release download + `checksums.txt` SHA256 verify + atomic binary swap + graceful exit. |
 | `reboot` | maintenance | — | ack `accepted`, `sync` + `systemctl reboot` (fallback `/sbin/reboot`). |
@@ -305,8 +307,8 @@ Actions:
 The four maintenance actions (`sys_upgrade`, `upgrade`, `reboot`, `uninstall`)
 share a single-machine concurrency lock: a duplicate while one is running is
 rejected with `failed` / `"another maintenance operation is already running"`.
-Each action runs under a `context.WithTimeout` (sysinfo/logs/probe 15s, upgrade
-120s, sys_upgrade 10min).
+Each action runs under a `context.WithTimeout` (sysinfo/logs/probe/test_exit
+15s, upgrade 120s, sys_upgrade 10min).
 
 Release assets published by CI: `cbnode-linux-amd64`, `cbnode-linux-arm64`,
 `checksums.txt`.

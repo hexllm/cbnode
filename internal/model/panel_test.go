@@ -30,6 +30,23 @@ func TestNodeSpecFromPanelValidated(t *testing.T) {
 		}
 	})
 
+	t.Run("default outbound is copied", func(t *testing.T) {
+		node, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
+			Protocol:        "shadowsocks",
+			ServerPort:      8388,
+			DefaultOutbound: "  cb-group  ",
+			CustomOutbounds: []panel.OutboundConfig{{
+				Tag: "cb-group", Protocol: "fallback", Settings: map[string]any{"members": []any{"direct"}},
+			}},
+		}, config.KernelConfig{Type: "singbox"})
+		if err != nil {
+			t.Fatalf("NodeSpecFromPanelValidated: %v", err)
+		}
+		if node.DefaultOutbound != "cb-group" {
+			t.Fatalf("DefaultOutbound = %q, want cb-group", node.DefaultOutbound)
+		}
+	})
+
 	t.Run("invalid custom outbounds", func(t *testing.T) {
 		_, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
 			Protocol:   "shadowsocks",

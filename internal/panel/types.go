@@ -185,6 +185,7 @@ type NodeConfig struct {
 	// Kernel settings (CloudBox extension)
 	KernelType       string            `json:"kernel_type,omitempty"`      // Legacy panel hint, ignored (sing-box only)
 	KernelLogLevel   string            `json:"kernel_log_level,omitempty"` // "info", "warn", etc.
+	DefaultOutbound  string            `json:"default_outbound,omitempty"` // route.final tag; empty/direct = direct
 	CustomOutbounds  []OutboundConfig  `json:"custom_outbounds,omitempty"`
 	CustomRoutes     []map[string]any  `json:"custom_routes,omitempty"`
 	CustomRouteRules []CustomRouteRule `json:"custom_route_rules,omitempty"`

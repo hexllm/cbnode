@@ -167,9 +167,11 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ctx = include.Context(ctx)
-	// Add cbnode's multi-PSK Snell v6 inbound ("cb-snell-multi") to this
-	// instance's registry before options are unmarshaled.
+	// Add cbnode's multi-PSK Snell v6 inbound ("cb-snell-multi") and the
+	// custom fallback outbound group to this instance's registry before
+	// options are unmarshaled.
 	registerSnellMultiInbound(ctx)
+	registerFallbackOutbound(ctx)
 
 	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
 	if err != nil {

@@ -10,6 +10,12 @@ type NodeSpec struct {
 	NetworkSettings map[string]any
 	Routes          []RouteRule
 
+	// DefaultOutbound is the tag used for route.final. Empty (the panel
+	// default) keeps the historical "direct" final. A tag that does not exist
+	// in the final outbound list is ignored with a warning at config build
+	// time so a stale panel value can never prevent the kernel from starting.
+	DefaultOutbound string
+
 	KernelType       string // Legacy panel hint, ignored (sing-box only)
 	KernelLogLevel   string
 	CustomOutbounds  []OutboundConfig

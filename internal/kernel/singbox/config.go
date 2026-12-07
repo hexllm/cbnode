@@ -27,6 +27,15 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 // buildConfigPlan is buildConfig plus the DNS unlock plan, which the runtime
 // (SingBox.startLocked) uses to drive the remote plain-text domain list manager.
 func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, *dnsUnlockCollector) {
+	// Load the local custom config once: its static outbounds are part of the
+	// final outbound list that default_outbound must resolve against, and
+	// mergeCustomSingbox below reuses the same decoded document.
+	customConfig, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
+	if err != nil {
+		nlog.Core().Error("failed to load custom sing-box config", "error", err)
+		customConfig = nil
+	}
+
 	var outbounds []M
 	tags := make(map[string]bool)
 
@@ -74,7 +83,8 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 
 	// Merge panel routes and static config routes, collecting the DNS unlock plan.
 	unlock := newDNSUnlockCollector(kcfg.ConfigDir)
-	cfg["route"] = buildRoutesUnlock(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), unlock)
+	availableTags := outboundTagSet(nc, kcfg, customConfig)
+	cfg["route"] = buildRoutesWithFinal(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), nc.DefaultOutbound, availableTags, unlock)
 
 	// Automatically enable rule_set caching (cache_file) when panel routes
 	// reference geoip:/geosite: entries so that the downloaded .srs rule_set
@@ -88,7 +98,7 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 		}
 	}
 
-	mergeCustomSingbox(cfg, kcfg)
+	mergeCustomSingboxConfig(cfg, customConfig)
 	// Generate the DNS unlock section, merging unlock servers/rules into a
 	// custom dns section instead of replacing it.
 	applyDNSUnlock(cfg, unlock)
@@ -148,6 +158,13 @@ func normalizeOutboundTagReferences(cfg M) {
 	}
 
 	for _, ob := range outbounds {
+		obType, _ := ob["type"].(string)
+		switch strings.ToLower(strings.TrimSpace(obType)) {
+		case model.GroupProtocolFallback:
+			resolveGroupMemberTags(ob, "members", resolve)
+		case model.GroupProtocolURLTest:
+			resolveGroupMemberTags(ob, "outbounds", resolve)
+		}
 		detour, _ := ob["detour"].(string)
 		if detour == "" {
 			continue
@@ -177,6 +194,30 @@ func normalizeOutboundTagReferences(cfg M) {
 		if outbound, _ := action["outbound"].(string); outbound != "" {
 			if tag, ok := resolve(outbound); ok {
 				action["outbound"] = tag
+			}
+		}
+	}
+}
+
+// resolveGroupMemberTags rewrites a fallback/urltest member list to the actual
+// tag spelling declared by the final outbound list. The panel validation layer
+// compares tags case-insensitively, while sing-box resolves them exactly.
+func resolveGroupMemberTags(ob M, field string, resolve func(string) (string, bool)) {
+	switch members := ob[field].(type) {
+	case []string:
+		for i, member := range members {
+			if tag, ok := resolve(member); ok {
+				members[i] = tag
+			}
+		}
+	case []any:
+		for i, member := range members {
+			text, ok := member.(string)
+			if !ok {
+				continue
+			}
+			if tag, ok := resolve(text); ok {
+				members[i] = tag
 			}
 		}
 	}
@@ -295,6 +336,11 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 	protocol := strings.ToLower(strings.TrimSpace(oc.Protocol))
 	tag := strings.ToLower(strings.TrimSpace(oc.Tag))
 	proxyTag := strings.ToLower(strings.TrimSpace(oc.ProxyTag))
+	if model.IsGroupProtocol(protocol) {
+		// Groups are emitted before the concrete-protocol transform: their
+		// settings are a fixed, validated schema rather than dialer options.
+		return groupOutboundToSingbox(protocol, tag, oc.Settings)
+	}
 	m := M{
 		"type": protocol,
 		"tag":  tag,
@@ -325,6 +371,81 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 		// sing-box DialerOptions chains via "detour"; "proxy_tag" is only the
 		// panel/model wire key and is rejected by option.Options unmarshal.
 		m["detour"] = proxyTag
+	}
+	return m
+}
+
+// outboundTagSet returns every tag that can appear in the final outbound list:
+// panel/static custom outbounds, outbounds merged from custom_config, and the
+// built-ins. It is computed before route compilation so default_outbound can be
+// resolved without depending on the later merge order.
+func outboundTagSet(nc *model.NodeSpec, kcfg config.KernelConfig, custom map[string]any) map[string]struct{} {
+	tags := map[string]struct{}{"direct": {}, "block": {}}
+	add := func(tag string) {
+		if tag = strings.ToLower(strings.TrimSpace(tag)); tag != "" {
+			tags[tag] = struct{}{}
+		}
+	}
+	if nc != nil {
+		for _, outbound := range nc.CustomOutbounds {
+			add(outbound.Tag)
+		}
+	}
+	for _, outbound := range kcfg.CustomOutbound {
+		tag, _ := outbound["tag"].(string)
+		add(tag)
+	}
+	if items, ok := model.ToSliceOfMaps(custom["outbounds"]); ok {
+		for _, item := range items {
+			tag, _ := item["tag"].(string)
+			add(tag)
+		}
+	}
+	return tags
+}
+
+// groupOutboundToSingbox emits the flat sing-box representation of a fallback
+// or urltest group. Validation has already checked every field; defaults are
+// applied here so an omitted optional setting still yields a valid outbound.
+func groupOutboundToSingbox(protocol, tag string, settings map[string]any) M {
+	m := M{"type": protocol, "tag": tag}
+	switch protocol {
+	case model.GroupProtocolFallback:
+		members, _ := model.ParseGroupMemberList(settings["members"])
+		m["members"] = members
+		cooldown := model.DefaultFallbackCooldownSeconds
+		if value, ok := settings["cooldown_seconds"]; ok {
+			if parsed, err := model.ParseFallbackCooldownSeconds(value); err == nil {
+				cooldown = parsed
+			}
+		}
+		m["cooldown_seconds"] = cooldown
+	case model.GroupProtocolURLTest:
+		members, _ := model.ParseGroupMemberList(settings["outbounds"])
+		m["outbounds"] = members
+		url := model.DefaultURLTestURL
+		if value, ok := settings["url"].(string); ok && strings.TrimSpace(value) != "" {
+			url = strings.TrimSpace(value)
+		}
+		m["url"] = url
+		interval := model.DefaultURLTestInterval
+		if value, ok := settings["interval"]; ok {
+			if text, isString := value.(string); isString && strings.TrimSpace(text) != "" {
+				// Pass a validated duration string through unchanged: the
+				// panel's "3m" stays "3m" instead of becoming "3m0s".
+				interval = strings.TrimSpace(text)
+			} else if parsed, err := model.ParseURLTestInterval(value); err == nil {
+				interval = parsed.String()
+			}
+		}
+		m["interval"] = interval
+		tolerance := model.DefaultURLTestTolerance
+		if value, ok := settings["tolerance"]; ok {
+			if parsed, err := model.ParseURLTestTolerance(value); err == nil {
+				tolerance = parsed
+			}
+		}
+		m["tolerance"] = tolerance
 	}
 	return m
 }
@@ -476,7 +597,19 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 	return buildRoutesUnlock(panelRoutes, customRules, custom, newDNSUnlockCollector(""))
 }
 
+// buildRoutesUnlock is buildRoutes plus the DNS unlock collector. It keeps the
+// historical direct final; node-level final selection lives in
+// buildRoutesWithFinal.
 func buildRoutesUnlock(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, unlock *dnsUnlockCollector) M {
+	return buildRoutesWithFinal(panelRoutes, customRules, custom, "", nil, unlock)
+}
+
+// buildRoutesWithFinal compiles the route section. defaultOutbound is the
+// panel's node-level route.final override: it is used only when the tag exists
+// in availableTags (the final outbound list). A stale/misspelled tag is ignored
+// with a warning and the historical "direct" final is kept, so a bad panel
+// value can never stop the kernel from starting.
+func buildRoutesWithFinal(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, defaultOutbound string, availableTags map[string]struct{}, unlock *dnsUnlockCollector) M {
 	var rules []M
 	var unlockRules []M
 
@@ -520,8 +653,18 @@ func buildRoutesUnlock(panelRoutes []model.RouteRule, customRules []model.Custom
 		rules = append(rules, compilePanelRouteRuleUnlock(pr, unlock)...)
 	}
 
+	final := "direct"
+	if defaultTag := strings.ToLower(strings.TrimSpace(defaultOutbound)); defaultTag != "" {
+		if _, exists := availableTags[defaultTag]; exists {
+			final = defaultTag
+		} else {
+			nlog.Core().Warn("default_outbound is not in the final outbound list, falling back to direct",
+				"default_outbound", defaultOutbound)
+		}
+	}
+
 	return M{
-		"final": "direct",
+		"final": final,
 		"rules": rules,
 	}
 }
@@ -837,12 +980,19 @@ func copyStrings(src []string) []string {
 	return out
 }
 
+// mergeCustomSingbox loads kcfg.CustomConfig and merges it into cfg. Kept as
+// the standalone entry point for callers that do not already hold the decoded
+// document; buildConfigPlan loads it once and calls mergeCustomSingboxConfig.
 func mergeCustomSingbox(cfg M, kcfg config.KernelConfig) {
 	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
 	if err != nil {
 		nlog.Core().Error("failed to load custom sing-box config", "error", err)
 		return
 	}
+	mergeCustomSingboxConfig(cfg, custom)
+}
+
+func mergeCustomSingboxConfig(cfg M, custom map[string]any) {
 	if custom == nil {
 		return
 	}
