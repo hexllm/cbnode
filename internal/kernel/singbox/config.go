@@ -29,7 +29,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, *dnsUnlockCollector) {
 	// Load the local custom config once: its static outbounds are part of the
 	// final outbound list that default_outbound must resolve against, and
-	// mergeCustomSingbox below reuses the same decoded document.
+	// mergeCustomSingboxConfig below reuses the same decoded document.
 	customConfig, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
 	if err != nil {
 		nlog.Core().Error("failed to load custom sing-box config", "error", err)
@@ -240,7 +240,7 @@ func routeUsesDNSOut(route M) bool {
 
 // ensureGeoRuleSets injects remote .srs rule_set definitions for every
 // geoip-*/geosite-* tag referenced by route rules. It runs after
-// mergeCustomSingbox so rule_sets already declared via custom_config are
+// mergeCustomSingboxConfig so rule_sets already declared via custom_config are
 // neither overridden nor duplicated. Injected definitions are deduplicated
 // and sorted by tag for a stable config.
 func ensureGeoRuleSets(cfg M) {
@@ -991,18 +991,7 @@ func copyStrings(src []string) []string {
 	return out
 }
 
-// mergeCustomSingbox loads kcfg.CustomConfig and merges it into cfg. Kept as
-// the standalone entry point for callers that do not already hold the decoded
-// document; buildConfigPlan loads it once and calls mergeCustomSingboxConfig.
-func mergeCustomSingbox(cfg M, kcfg config.KernelConfig) {
-	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
-	if err != nil {
-		nlog.Core().Error("failed to load custom sing-box config", "error", err)
-		return
-	}
-	mergeCustomSingboxConfig(cfg, custom)
-}
-
+// mergeCustomSingboxConfig merges an already-decoded custom_config document.
 func mergeCustomSingboxConfig(cfg M, custom map[string]any) {
 	if custom == nil {
 		return

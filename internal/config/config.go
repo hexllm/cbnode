@@ -294,7 +294,7 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 // discovered node. Every node gets an isolated config/cert directory; both are
 // created here because geo routes enable experimental.cache_file under the node
 // config dir and sing-box cannot create that directory itself.
-func (c *Config) ExpandMachineNode(nodeID int, _ ...string) (*Config, error) {
+func (c *Config) ExpandMachineNode(nodeID int) (*Config, error) {
 	nodeCfg := *c
 	nodeCfg.Kernel.ConfigDir = filepath.Join(c.Kernel.ConfigDir, fmt.Sprintf("node-%d", nodeID))
 	nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")

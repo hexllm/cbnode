@@ -508,7 +508,7 @@ func mergeDNSList(v any) ([]M, bool) {
 }
 
 // ensureRemoteListRuleSets injects local source rule_set definitions for every
-// remote plain-text list referenced by the plan. It runs after mergeCustomSingbox
+// remote plain-text list referenced by the plan. It runs after mergeCustomSingboxConfig
 // so rule_sets already declared via custom_config are neither overridden nor
 // duplicated. The on-disk files are managed by RemoteListManager and hot-reloaded
 // by sing-box's native fswatch (type local, format source).
