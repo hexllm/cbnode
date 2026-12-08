@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/hexllm/cbnode/internal/kernel"
 	"github.com/hexllm/cbnode/internal/limiter"
 	"github.com/hexllm/cbnode/internal/model"
+	"github.com/hexllm/cbnode/internal/panel"
 	"github.com/hexllm/cbnode/internal/tracker"
 	"golang.org/x/time/rate"
 )
@@ -1412,5 +1414,226 @@ func TestValidateRealityRequirementsAcceptsIPv6Dest(t *testing.T) {
 	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
 	if err != nil {
 		t.Fatalf("expected IPv6 reality dest to pass validation, got %v", err)
+	}
+}
+
+// scriptedReportSink returns errors in call order and records every payload.
+// It lets the report-retry tests distinguish terminal 4xx handling from the
+// existing restore-and-retry path without real network timing.
+type scriptedReportSink struct {
+	*fakeSource
+	mu       sync.Mutex
+	errs     []error
+	payloads []controlplane.ReportPayload
+}
+
+func (s *scriptedReportSink) SupportsReporting() bool { return true }
+
+func (s *scriptedReportSink) ReportWithContext(_ context.Context, payload controlplane.ReportPayload) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	call := len(s.payloads)
+	s.payloads = append(s.payloads, payload)
+	if call < len(s.errs) {
+		return s.errs[call]
+	}
+	return nil
+}
+
+func (s *scriptedReportSink) snapshot() []controlplane.ReportPayload {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]controlplane.ReportPayload(nil), s.payloads...)
+}
+
+func newScriptedReportService(sink *scriptedReportSink, tr *tracker.Tracker) *Service {
+	return &Service{
+		kernel:       &fakeKernel{},
+		tracker:      tr,
+		speedTracker: limiter.NewSpeedTracker(limiter.New()),
+		source:       sink.fakeSource,
+		sink:         sink,
+	}
+}
+
+func waitAsyncReport(t *testing.T, s *Service) {
+	t.Helper()
+	if !s.waitPushIdle(5 * time.Second) {
+		t.Fatal("async report did not finish")
+	}
+}
+
+// J1b: a terminal 4xx must drop the rejected batch instead of restoring it.
+// Otherwise FlushTrafficBatch keeps returning the same old batch forever and
+// newly accumulated traffic is never sent.
+func TestPushReportAsyncTerminal4xxDropsBatchAndSendsNewTraffic(t *testing.T) {
+	const ip = "198.51.100.7"
+	sink := &scriptedReportSink{
+		fakeSource: &fakeSource{},
+		errs: []error{&panel.HTTPStatusError{
+			StatusCode: 400,
+			Body:       "node disabled",
+			Prefix:     "status",
+		}},
+	}
+	tr := tracker.New()
+	alive := map[int]map[string]bool{1: {ip: true}}
+	tr.Process(map[int][2]int64{1: {10, 20}}, alive, 1)
+	s := newScriptedReportService(sink, tr)
+
+	s.pushReportAsync()
+	waitAsyncReport(t, s)
+
+	if got := tr.PendingReportID(); got != "" {
+		t.Fatalf("terminal 400 batch was restored as retry_id %q, want it cleared", got)
+	}
+
+	tr.Process(map[int][2]int64{1: {15, 25}}, alive, 1)
+	s.pushReportAsync()
+	waitAsyncReport(t, s)
+
+	payloads := sink.snapshot()
+	if len(payloads) != 2 {
+		t.Fatalf("report calls = %d, want 2 (rejected batch + new traffic)", len(payloads))
+	}
+	first, second := payloads[0], payloads[1]
+	if first.Traffic[1] != [2]int64{10, 20} || first.ReportID == "" {
+		t.Fatalf("first payload = %+v, want the rejected batch", first)
+	}
+	if second.Traffic[1] != [2]int64{5, 5} {
+		t.Fatalf("second payload traffic = %v, want the fresh delta [5 5]", second.Traffic)
+	}
+	if second.ReportID == "" || second.ReportID == first.ReportID {
+		t.Fatalf("second report_id = %q, want a fresh id", second.ReportID)
+	}
+	if got := second.Alive[1]; len(got) != 1 || got[0] != ip {
+		t.Fatalf("second alive = %v, want the failed report's alive IP restored", second.Alive)
+	}
+	if got := tr.PendingReportID(); got != "" {
+		t.Fatalf("successful second batch left retry_id %q", got)
+	}
+}
+
+// J1b: 5xx/408/429/network errors keep the original batch and report_id for a
+// later retry.
+func TestPushReportAsyncRestoresRetryableFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "500", err: &panel.HTTPStatusError{StatusCode: 500, Body: "panel error", Prefix: "status"}},
+		{name: "408", err: &panel.HTTPStatusError{StatusCode: 408, Body: "timeout", Prefix: "status"}},
+		{name: "429", err: &panel.HTTPStatusError{StatusCode: 429, Body: "rate limited", Prefix: "status"}},
+		{name: "network", err: errors.New("connection reset")},
+		{name: "context deadline", err: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &scriptedReportSink{fakeSource: &fakeSource{}, errs: []error{tc.err}}
+			tr := tracker.New()
+			tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+			s := newScriptedReportService(sink, tr)
+
+			s.pushReportAsync()
+			waitAsyncReport(t, s)
+
+			payloads := sink.snapshot()
+			if len(payloads) != 1 {
+				t.Fatalf("report calls = %d, want 1", len(payloads))
+			}
+			retry := tr.FlushTrafficBatch()
+			if retry.ReportID == "" || retry.ReportID != payloads[0].ReportID {
+				t.Fatalf("retry report_id = %q, want original %q", retry.ReportID, payloads[0].ReportID)
+			}
+			if !reflect.DeepEqual(retry.Traffic, payloads[0].Traffic) {
+				t.Fatalf("retry traffic = %v, want original %v", retry.Traffic, payloads[0].Traffic)
+			}
+		})
+	}
+}
+
+func TestReportTerminalStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		status   int
+		terminal bool
+	}{
+		{name: "400", err: &panel.HTTPStatusError{StatusCode: 400}, status: 400, terminal: true},
+		{name: "403", err: &panel.HTTPStatusError{StatusCode: 403}, status: 403, terminal: true},
+		{name: "404", err: &panel.HTTPStatusError{StatusCode: 404}, status: 404, terminal: true},
+		{name: "408", err: &panel.HTTPStatusError{StatusCode: 408}, status: 408},
+		{name: "429", err: &panel.HTTPStatusError{StatusCode: 429}, status: 429},
+		{name: "500", err: &panel.HTTPStatusError{StatusCode: 500}, status: 500},
+		{name: "wrapped 400", err: fmt.Errorf("post report: %w", &panel.HTTPStatusError{StatusCode: 400}), status: 400, terminal: true},
+		{name: "plain error", err: errors.New("network down")},
+		{name: "nil", err: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, terminal := reportTerminalStatus(tc.err)
+			if status != tc.status || terminal != tc.terminal {
+				t.Fatalf("reportTerminalStatus(%v) = (%d, %v), want (%d, %v)",
+					tc.err, status, terminal, tc.status, tc.terminal)
+			}
+		})
+	}
+}
+
+// J1b: the shutdown path must also discard a terminal 4xx batch and continue
+// with the already-queued pending traffic under a fresh report_id.
+func TestPushReportSyncTerminal4xxDropsBatchAndFlushesPending(t *testing.T) {
+	sink := &scriptedReportSink{
+		fakeSource: &fakeSource{},
+		errs:       []error{&panel.HTTPStatusError{StatusCode: 400, Body: "disabled", Prefix: "status"}},
+	}
+	tr := tracker.New()
+	tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+	failed := tr.FlushTrafficBatch()
+	tr.RestoreTrafficBatch(failed)
+	tr.Process(map[int][2]int64{1: {15, 25}}, nil, 1)
+	s := newScriptedReportService(sink, tr)
+
+	s.pushReportSync()
+
+	payloads := sink.snapshot()
+	if len(payloads) != 2 {
+		t.Fatalf("report calls = %d, want 2 (dropped retry + pending flush)", len(payloads))
+	}
+	if payloads[0].ReportID != failed.ReportID || payloads[0].Traffic[1] != [2]int64{10, 20} {
+		t.Fatalf("first payload = %+v, want rejected retry batch %+v", payloads[0], failed)
+	}
+	if payloads[1].ReportID == "" || payloads[1].ReportID == failed.ReportID {
+		t.Fatalf("second report_id = %q, want a fresh id", payloads[1].ReportID)
+	}
+	if payloads[1].Traffic[1] != [2]int64{5, 5} {
+		t.Fatalf("second payload traffic = %v, want pending delta [5 5]", payloads[1].Traffic)
+	}
+	if got := tr.PendingReportID(); got != "" {
+		t.Fatalf("terminal retry batch left pending id %q", got)
+	}
+}
+
+func TestPushReportSyncDropsTerminalSecondBatch(t *testing.T) {
+	sink := &scriptedReportSink{
+		fakeSource: &fakeSource{},
+		errs: []error{
+			nil,
+			&panel.HTTPStatusError{StatusCode: 403, Body: "forbidden", Prefix: "status"},
+		},
+	}
+	tr := tracker.New()
+	tr.Process(map[int][2]int64{1: {10, 20}}, nil, 1)
+	failed := tr.FlushTrafficBatch()
+	tr.RestoreTrafficBatch(failed)
+	tr.Process(map[int][2]int64{1: {15, 25}}, nil, 1)
+	s := newScriptedReportService(sink, tr)
+
+	s.pushReportSync()
+
+	payloads := sink.snapshot()
+	if len(payloads) != 2 {
+		t.Fatalf("report calls = %d, want 2", len(payloads))
+	}
+	if got := tr.PendingReportID(); got != "" {
+		t.Fatalf("terminal second batch was restored as retry_id %q, want it cleared", got)
 	}
 }

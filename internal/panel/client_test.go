@@ -935,3 +935,34 @@ func TestReportAliveEmptyVsNil(t *testing.T) {
 		t.Fatal("nil alive map must omit the alive field")
 	}
 }
+
+// P2 J1b: Report must expose a machine-checkable HTTP status error so the
+// service can tell a terminal 4xx (disabled/migrated node) from a retryable
+// 5xx/network failure. Error text stays compatible with the previous format.
+func TestReportHTTPStatusError(t *testing.T) {
+	for _, code := range []int{400, 403, 404, 408, 429, 500} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v2/server/report" {
+					t.Errorf("unexpected path: %s", r.URL.Path)
+				}
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte("denied"))
+			})
+			defer ts.Close()
+
+			err := client.Report(map[int][2]int64{1: {10, 20}}, nil, nil, 0,
+				[2]uint64{}, [2]uint64{}, [2]uint64{}, nil)
+			var statusErr *HTTPStatusError
+			if !errors.As(err, &statusErr) {
+				t.Fatalf("Report error = %v, want *HTTPStatusError", err)
+			}
+			if statusErr.StatusCode != code {
+				t.Fatalf("StatusCode = %d, want %d", statusErr.StatusCode, code)
+			}
+			if got, want := err.Error(), fmt.Sprintf("status %d: denied", code); got != want {
+				t.Fatalf("error text = %q, want %q", got, want)
+			}
+		})
+	}
+}

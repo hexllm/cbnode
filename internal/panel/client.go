@@ -619,12 +619,44 @@ func (c *Client) postJSONWithHeadersContext(ctx context.Context, path string, pa
 	return nil
 }
 
+// HTTPStatusError is returned when the panel replies with a non-200 status.
+// It keeps the historical "prefix status: body" text while exposing the code
+// so callers can distinguish a terminal 4xx (disabled/migrated node) from a
+// retryable 5xx, timeout or transport failure.
+type HTTPStatusError struct {
+	StatusCode int
+	Body       string
+	Prefix     string
+	// ReadErr records a body read failure. The response status is still known,
+	// so callers can keep applying status-based policy.
+	ReadErr error
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.ReadErr != nil {
+		return fmt.Sprintf("%s %d: %v", e.Prefix, e.StatusCode, e.ReadErr)
+	}
+	return fmt.Sprintf("%s %d: %s", e.Prefix, e.StatusCode, e.Body)
+}
+
+// Unwrap exposes a body read failure so errors.Is can still match context
+// cancellation/deadline errors on an interrupted status response.
+func (e *HTTPStatusError) Unwrap() error { return e.ReadErr }
+
 func readHTTPStatusError(resp *http.Response, prefix string) error {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
-		return fmt.Errorf("%s %d: %w", prefix, resp.StatusCode, safeBodyReadError(err))
+		return &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Prefix:     prefix,
+			ReadErr:    safeBodyReadError(err),
+		}
 	}
-	return fmt.Errorf("%s %d: %s", prefix, resp.StatusCode, body)
+	return &HTTPStatusError{
+		StatusCode: resp.StatusCode,
+		Body:       string(body),
+		Prefix:     prefix,
+	}
 }
 
 // safeBodyReadError preserves context errors without exposing read-error text.

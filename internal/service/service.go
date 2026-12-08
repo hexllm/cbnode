@@ -26,6 +26,7 @@ import (
 	"github.com/hexllm/cbnode/internal/model"
 	"github.com/hexllm/cbnode/internal/monitor"
 	"github.com/hexllm/cbnode/internal/nlog"
+	"github.com/hexllm/cbnode/internal/panel"
 	"github.com/hexllm/cbnode/internal/tracker"
 )
 
@@ -946,6 +947,34 @@ func (s *Service) buildReportPayload(traffic map[int][2]int64, reportID string, 
 	}
 }
 
+// reportTerminalStatus reports whether err is an HTTP 4xx that the panel will
+// keep rejecting for this batch. 408 and 429 are explicitly retryable, and
+// non-HTTP errors retain the existing retry path.
+func reportTerminalStatus(err error) (int, bool) {
+	var statusErr *panel.HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return 0, false
+	}
+	code := statusErr.StatusCode
+	if code < 400 || code > 499 || code == 408 || code == 429 {
+		return code, false
+	}
+	return code, true
+}
+
+// warnTerminalReportDropped records the discarded batch. The panel has
+// definitively rejected it, so retrying the same payload would only block all
+// newer traffic behind an idempotency key that can never succeed.
+func warnTerminalReportDropped(batch tracker.ReportBatch, status int) {
+	var bytes int64
+	for _, delta := range batch.Traffic {
+		bytes += delta[0] + delta[1]
+	}
+	nlog.Core().Warn("panel terminal status, dropping traffic batch",
+		"report_id", batch.ReportID, "status", status,
+		"users", len(batch.Traffic), "bytes", bytes)
+}
+
 // pushReportAsync sends the report in a background goroutine so the select
 // loop is never blocked by slow HTTP. Only one push runs at a time.
 func (s *Service) pushReportAsync() {
@@ -977,15 +1006,25 @@ func (s *Service) pushReportAsync() {
 		defer s.finishPush(done)
 		if err := s.reportWithContext(context.Background(), payload); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
-			if len(traffic) > 0 {
-				// Re-queue the immutable failed batch so the retry resends the
-				// exact same payload under its original idempotency key.
-				s.tracker.RestoreTrafficBatch(batch)
+			status, terminal := reportTerminalStatus(err)
+			if terminal {
+				// The panel will never accept this batch (disabled or migrated
+				// node). Clear the retry slot so the next flush can send newer
+				// traffic under a fresh report_id.
+				s.tracker.CompleteTrafficReport(batch.ReportID)
+				warnTerminalReportDropped(batch, status)
+				s.pushBackoff.onSuccess()
+			} else {
+				if len(traffic) > 0 {
+					// Re-queue the immutable failed batch so the retry resends the
+					// exact same payload under its original idempotency key.
+					s.tracker.RestoreTrafficBatch(batch)
+				}
+				s.pushBackoff.onFailure()
 			}
 			if aliveIPs != nil {
 				s.tracker.RestoreAliveIPs(tracker.ConsumerReport, aliveIPs)
 			}
-			s.pushBackoff.onFailure()
 			return
 		}
 		s.tracker.CompleteTrafficReport(batch.ReportID)
@@ -1034,7 +1073,13 @@ func (s *Service) pushReportSync() {
 
 	if err := s.reportWithContext(ctx, payload); err != nil {
 		nlog.Core().Warn("failed to push final report", "error", err)
-		if len(traffic) > 0 {
+		status, terminal := reportTerminalStatus(err)
+		if terminal {
+			// The panel permanently rejected this batch. Drop it so the
+			// pending flush below can still deliver newer traffic.
+			s.tracker.CompleteTrafficReport(batch.ReportID)
+			warnTerminalReportDropped(batch, status)
+		} else if len(traffic) > 0 {
 			// Keep the immutable failed batch (and its report_id) for a
 			// possible retry instead of dropping the final traffic.
 			s.tracker.RestoreTrafficBatch(batch)
@@ -1042,9 +1087,12 @@ func (s *Service) pushReportSync() {
 		if aliveIPs != nil {
 			s.tracker.RestoreAliveIPs(tracker.ConsumerReport, aliveIPs)
 		}
-		return
+		if !terminal {
+			return
+		}
+	} else {
+		s.tracker.CompleteTrafficReport(batch.ReportID)
 	}
-	s.tracker.CompleteTrafficReport(batch.ReportID)
 
 	// If the first flush drained a queued retryBatch, any newer deltas that
 	// accumulated in pendingTraffic while the retry was waiting must also be
@@ -1055,7 +1103,12 @@ func (s *Service) pushReportSync() {
 		defer nextCancel()
 		if err := s.reportWithContext(nextCtx, nextPayload); err != nil {
 			nlog.Core().Warn("failed to push final pending report", "error", err)
-			s.tracker.RestoreTrafficBatch(next)
+			if status, terminal := reportTerminalStatus(err); terminal {
+				s.tracker.CompleteTrafficReport(next.ReportID)
+				warnTerminalReportDropped(next, status)
+			} else {
+				s.tracker.RestoreTrafficBatch(next)
+			}
 			return
 		}
 		s.tracker.CompleteTrafficReport(next.ReportID)
