@@ -650,7 +650,7 @@ func buildRoutesWithFinal(panelRoutes []model.RouteRule, customRules []model.Cus
 	rules = append(rules, unlockRules...)
 
 	for _, pr := range panelRoutes {
-		rules = append(rules, compilePanelRouteRuleUnlock(pr, unlock)...)
+		rules = append(rules, compilePanelRouteRuleUnlock(pr, availableTags, unlock)...)
 	}
 
 	final := "direct"
@@ -675,7 +675,7 @@ func isDNSRouteAction(action string) bool {
 	return strings.EqualFold(strings.TrimSpace(action), "dns")
 }
 
-func compilePanelRouteRuleUnlock(pr model.RouteRule, unlock *dnsUnlockCollector) []M {
+func compilePanelRouteRuleUnlock(pr model.RouteRule, availableTags map[string]struct{}, unlock *dnsUnlockCollector) []M {
 	if len(pr.Match) == 0 {
 		return nil
 	}
@@ -726,6 +726,17 @@ func compilePanelRouteRuleUnlock(pr model.RouteRule, unlock *dnsUnlockCollector)
 		outbound = "direct"
 	case "proxy":
 		if v := strings.ToLower(strings.TrimSpace(pr.ActionValue)); v != "" {
+			// A stale or misspelled panel tag cannot be resolved by sing-box.
+			// Skip only this route (the rest of the config and the final
+			// outbound stay intact) instead of emitting an invalid outbound.
+			// A nil set means the legacy helper had no outbound context; keep
+			// its historical pass-through behaviour.
+			if availableTags != nil {
+				if _, ok := availableTags[v]; !ok {
+					nlog.Core().Warn("panel route: unknown outbound tag, skipping rule", "tag", v)
+					return nil
+				}
+			}
 			outbound = v
 		}
 	}

@@ -1,7 +1,9 @@
 package singbox
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +14,7 @@ import (
 	"github.com/hexllm/cbnode/internal/config"
 	"github.com/hexllm/cbnode/internal/kernel"
 	"github.com/hexllm/cbnode/internal/model"
+	"github.com/hexllm/cbnode/internal/nlog"
 	"github.com/hexllm/cbnode/internal/panel"
 )
 
@@ -1553,5 +1556,70 @@ func TestBuildRealityConfig_IPv6Dest(t *testing.T) {
 			assertMapValue(t, hs, "server", tc.wantServer)
 			assertMapValue(t, hs, "server_port", tc.wantPort)
 		})
+	}
+}
+
+// J2b: an unknown action_value for action=proxy is a stale panel reference. It
+// must skip only that rule (with a warning) rather than emit an outbound tag
+// that does not exist in the final outbound list. Known tags, including group
+// tags and the built-ins, must survive case/whitespace normalisation.
+func TestBuildRoutesWithFinalSkipsUnknownProxyTag(t *testing.T) {
+	var logs bytes.Buffer
+	nlog.Init(&logs, slog.LevelDebug, false)
+	t.Cleanup(func() { nlog.Init(os.Stdout, slog.LevelInfo, false) })
+
+	tags := map[string]struct{}{
+		"direct":     {},
+		"block":      {},
+		"custom-up":  {},
+		"cb-group-1": {},
+	}
+	routes := []model.RouteRule{
+		{ID: 1, Match: []string{"unknown.example"}, Action: "proxy", ActionValue: "missing-tag"},
+		{ID: 2, Match: []string{"custom.example"}, Action: "proxy", ActionValue: "  CUSTOM-UP  "},
+		{ID: 3, Match: []string{"group.example"}, Action: "proxy", ActionValue: "cb-group-1"},
+		{ID: 4, Match: []string{"direct.example"}, Action: "direct"},
+		{ID: 5, Match: []string{"block.example"}, Action: "block"},
+		{ID: 6, Match: []string{"proxy-direct.example"}, Action: "proxy", ActionValue: "direct"},
+		{ID: 7, Match: []string{"proxy-block.example"}, Action: "proxy", ActionValue: "block"},
+		{ID: 8, Match: []string{"empty-value.example"}, Action: "proxy"},
+	}
+
+	route := buildRoutesWithFinal(routes, nil, nil, "custom-up", tags, newDNSUnlockCollector(""))
+	assertMapValue(t, route, "final", "custom-up")
+
+	rules := route["rules"].([]M)
+	// Two SSRF blocks plus the seven rules that were not skipped.
+	if len(rules) != 9 {
+		t.Fatalf("rules count = %d, want 9 (2 SSRF + 7 compiled): %v", len(rules), rules)
+	}
+
+	byDomain := make(map[string]string, len(rules))
+	for _, rule := range rules {
+		domains, _ := rule["domain_suffix"].([]string)
+		outbound, _ := rule["outbound"].(string)
+		for _, domain := range domains {
+			byDomain[domain] = outbound
+		}
+	}
+	if got, ok := byDomain["unknown.example"]; ok {
+		t.Fatalf("unknown proxy tag rule was not skipped: outbound=%q", got)
+	}
+	for domain, want := range map[string]string{
+		"custom.example":       "custom-up",
+		"group.example":        "cb-group-1",
+		"direct.example":       "direct",
+		"block.example":        "block",
+		"proxy-direct.example": "direct",
+		"proxy-block.example":  "block",
+		"empty-value.example":  "block",
+	} {
+		if got := byDomain[domain]; got != want {
+			t.Errorf("outbound for %s = %q, want %q", domain, got, want)
+		}
+	}
+
+	if got := logs.String(); !strings.Contains(got, "panel route: unknown outbound tag") || !strings.Contains(got, "missing-tag") {
+		t.Fatalf("missing unknown-tag warning: %q", got)
 	}
 }
