@@ -543,3 +543,74 @@ func TestTrackerAddDelta(t *testing.T) {
 		}
 	})
 }
+
+// J3: a new kernel generation starts its cumulative counters at zero. The old
+// generation's tail is delivered through AddDelta, so the Process baseline must
+// be cleared when the generation switches; otherwise the first sample of the
+// new generation is measured relative to the old cumulative value and the
+// bytes already accumulated by the new generation are lost.
+func TestResetTrafficBaseline(t *testing.T) {
+	t.Run("new generation first sample is reported in full", func(t *testing.T) {
+		tr := New()
+		tr.Process(map[int][2]int64{1: {1000, 2000}}, nil, 1)
+		tr.FlushTrafficBatch()
+
+		tr.ResetTrafficBaseline()
+		tr.Process(map[int][2]int64{1: {1500, 2500}}, nil, 1)
+
+		got := tr.FlushTrafficBatch().Traffic[1]
+		if want := [2]int64{1500, 2500}; got != want {
+			t.Fatalf("first post-reset sample = %v, want full cumulative %v", got, want)
+		}
+	})
+
+	t.Run("AddDelta does not become a Process baseline across reset", func(t *testing.T) {
+		tr := New()
+		tr.Process(map[int][2]int64{1: {1000, 2000}}, nil, 1)
+		tr.FlushTrafficBatch()
+
+		tr.AddDelta(map[int][2]int64{1: {7, 8}})
+		tr.ResetTrafficBaseline()
+		tr.AddDelta(map[int][2]int64{1: {3, 4}})
+		tr.Process(map[int][2]int64{1: {1500, 2500}}, nil, 1)
+
+		got := tr.FlushTrafficBatch().Traffic[1]
+		if want := [2]int64{1510, 2512}; got != want {
+			t.Fatalf("traffic = %v, want preserved AddDelta [10 12] + full sample [1500 2500]", got)
+		}
+	})
+
+	t.Run("retry and pending batches survive reset", func(t *testing.T) {
+		tr := New()
+		tr.Process(map[int][2]int64{1: {100, 200}}, nil, 1)
+		failed := tr.FlushTrafficBatch()
+		tr.RestoreTrafficBatch(failed)
+		tr.Process(map[int][2]int64{1: {150, 250}}, nil, 1)
+
+		tr.ResetTrafficBaseline()
+
+		retry := tr.FlushTrafficBatch()
+		if retry.ReportID != failed.ReportID || retry.Traffic[1] != [2]int64{100, 200} {
+			t.Fatalf("retry batch = %+v, want original %+v", retry, failed)
+		}
+		pending := tr.FlushTrafficBatch()
+		if pending.Traffic[1] != [2]int64{50, 50} {
+			t.Fatalf("pending batch = %+v, want [50 50]", pending)
+		}
+	})
+
+	t.Run("alive and online state survive reset", func(t *testing.T) {
+		tr := New()
+		tr.Process(map[int][2]int64{1: {100, 200}}, map[int]map[string]bool{1: {"198.51.100.7": true}}, 1)
+
+		tr.ResetTrafficBaseline()
+
+		if got := tr.CurrentOnline()[1]; got != 1 {
+			t.Fatalf("online count = %d, want 1", got)
+		}
+		alive := tr.FlushAliveIPs()
+		if ips := alive[1]; len(ips) != 1 || ips[0] != "198.51.100.7" {
+			t.Fatalf("alive = %v, want the pre-reset snapshot", alive)
+		}
+	})
+}

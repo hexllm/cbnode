@@ -50,6 +50,12 @@ type fakeKernel struct {
 	// stopTraffic is injected through trafficSink by the first Stop call.
 	stopTraffic map[int][2]int64
 
+	trafficResetSink func()
+	resetCalls       int
+	// users mirrors the generation's installed identity set so UpdateUsers can
+	// distinguish a restart-worthy identity change from a limit-only refresh.
+	users []model.UserSpec
+
 	speedLimitFunc  func(string) *rate.Limiter
 	deviceLimitFunc func(string) (int, bool)
 	logLevel        string
@@ -66,6 +72,7 @@ func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	if f.startErr != nil {
 		return f.startErr
 	}
+	f.users = append([]model.UserSpec(nil), users...)
 	f.running = true
 	return nil
 }
@@ -104,13 +111,24 @@ func (f *fakeKernel) UpdateUsers(users []model.UserSpec) (int, int, error) {
 	if f.updateErr != nil {
 		return 0, 0, f.updateErr
 	}
-	return len(users), 0, nil
+	toAdd, toRemove := kernel.UserDiff(f.users, users)
+	f.users = append([]model.UserSpec(nil), users...)
+	if len(toAdd) == 0 && len(toRemove) == 0 {
+		return 0, 0, nil
+	}
+	// A real kernel applies an identity change through a generation switch.
+	if f.trafficResetSink != nil {
+		f.trafficResetSink()
+	}
+	f.resetCalls++
+	return len(toAdd), len(toRemove), nil
 }
 func (f *fakeKernel) GetUserTraffic(ctx context.Context) (map[int][2]int64, map[int]map[string]bool, int, error) {
 	_ = ctx
 	return nil, nil, 0, nil
 }
 func (f *fakeKernel) SetTrafficSink(fn func(map[int][2]int64))             { f.trafficSink = fn }
+func (f *fakeKernel) SetTrafficResetSink(fn func())                        { f.trafficResetSink = fn }
 func (f *fakeKernel) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) { f.speedLimitFunc = fn }
 func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool))  { f.deviceLimitFunc = fn }
 func (f *fakeKernel) SetLogLevel(level string)                             { f.logLevel = level }
@@ -1635,5 +1653,50 @@ func TestPushReportSyncDropsTerminalSecondBatch(t *testing.T) {
 	}
 	if got := tr.PendingReportID(); got != "" {
 		t.Fatalf("terminal second batch was restored as retry_id %q, want it cleared", got)
+	}
+}
+
+// J3: a kernel identity change restarts the generation, so the tracker baseline
+// registered through the kernel reset sink must be cleared. A limit-only update
+// does not restart and must keep the baseline.
+func TestApplyUserUpdateResetsTrafficBaselineOnlyOnIdentityChange(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	tr := tracker.New()
+	s.tracker = tr
+	s.lastConfig = &model.NodeSpec{Protocol: "trojan"}
+	s.registerTrackerSinks()
+
+	oldUsers := []model.UserSpec{{ID: 1, UUID: "uuid-old", SpeedLimit: 4}}
+	s.updateUserState(oldUsers)
+	k.users = append([]model.UserSpec(nil), oldUsers...)
+
+	tr.Process(map[int][2]int64{1: {1000, 2000}}, nil, 1)
+	tr.FlushTrafficBatch()
+
+	newIdentity := []model.UserSpec{{ID: 1, UUID: "uuid-new", SpeedLimit: 4}}
+	if !s.applyUserUpdate(context.Background(), newIdentity, computeUserHash(newIdentity)) {
+		t.Fatal("identity update failed")
+	}
+	if k.resetCalls != 1 {
+		t.Fatalf("reset calls after identity change = %d, want 1", k.resetCalls)
+	}
+	tr.Process(map[int][2]int64{1: {1500, 2500}}, nil, 1)
+	if got := tr.FlushTrafficBatch().Traffic[1]; got != [2]int64{1500, 2500} {
+		t.Fatalf("first sample after restart = %v, want full cumulative [1500 2500]", got)
+	}
+
+	// Same identity, only the speed limit changes: UpdateUsers must not restart
+	// or reset the baseline.
+	limitOnly := []model.UserSpec{{ID: 1, UUID: "uuid-new", SpeedLimit: 9}}
+	if !s.applyUserUpdate(context.Background(), limitOnly, computeUserHash(limitOnly)) {
+		t.Fatal("limit-only update failed")
+	}
+	if k.resetCalls != 1 {
+		t.Fatalf("reset calls after limit-only change = %d, want 1", k.resetCalls)
+	}
+	tr.Process(map[int][2]int64{1: {1800, 2800}}, nil, 1)
+	if got := tr.FlushTrafficBatch().Traffic[1]; got != [2]int64{300, 300} {
+		t.Fatalf("limit-only delta = %v, want baseline-preserving [300 300]", got)
 	}
 }

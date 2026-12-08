@@ -1075,3 +1075,73 @@ func TestSingBoxStopPushesFinalDeltas(t *testing.T) {
 		t.Fatalf("pushed traffic = %v, want %v (baseline must not be recounted)", got, want)
 	}
 }
+
+// J3: the reset sink may only run after the new generation is fully installed.
+// A failed candidate start must leave the previous generation's baseline (and
+// therefore the callback) untouched.
+func TestTrafficResetSinkOnlyAfterSuccessfulStart(t *testing.T) {
+	s := New(config.KernelConfig{LogLevel: "error"})
+	t.Cleanup(s.Stop)
+	resets := 0
+	s.SetTrafficResetSink(func() { resets++ })
+
+	users := []model.UserSpec{{ID: 7, UUID: "00000000-0000-0000-0000-000000000007"}}
+
+	// Occupy the candidate port so instance.Start() fails after box.New().
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	defer ln.Close()
+
+	failedCfg := &model.NodeSpec{Protocol: "snell", Version: 6, ListenIP: "127.0.0.1", ServerPort: port}
+	if err := s.Start(failedCfg, users, kernel.TLSCert{}); err == nil {
+		t.Fatal("Start on an occupied port must fail")
+	}
+	if resets != 0 {
+		t.Fatalf("reset sink ran on failed start: %d calls", resets)
+	}
+
+	okCfg := &model.NodeSpec{Protocol: "snell", Version: 6, ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
+	if err := s.Start(okCfg, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("start test box: %v", err)
+	}
+	if resets != 1 {
+		t.Fatalf("reset sink calls after successful start = %d, want 1", resets)
+	}
+}
+
+// J3: a rollback rebuild restores the previous logical generation; it is part
+// of the failed-switch path and must not fire the reset notification.
+func TestTrafficResetSinkNotCalledOnRollback(t *testing.T) {
+	s := New(config.KernelConfig{LogLevel: "error"})
+	t.Cleanup(s.Stop)
+	users := []model.UserSpec{{ID: 7, UUID: "00000000-0000-0000-0000-000000000007"}}
+
+	goodCfg := &model.NodeSpec{Protocol: "snell", Version: 6, ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
+	if err := s.Start(goodCfg, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("initial start: %v", err)
+	}
+
+	resets := 0
+	s.SetTrafficResetSink(func() { resets++ })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	badCfg := &model.NodeSpec{Protocol: "snell", Version: 6, ListenIP: "127.0.0.1", ServerPort: ln.Addr().(*net.TCPAddr).Port}
+
+	err = s.Start(badCfg, users, kernel.TLSCert{})
+	if err == nil {
+		t.Fatal("start on occupied port must fail")
+	}
+	if !errors.Is(err, kernel.ErrRolledBack) {
+		t.Fatalf("start error = %v, want a successful rollback", err)
+	}
+	if resets != 0 {
+		t.Fatalf("reset sink ran on rollback: %d calls", resets)
+	}
+}

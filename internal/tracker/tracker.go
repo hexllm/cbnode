@@ -181,6 +181,17 @@ func (t *Tracker) Process(
 	})
 }
 
+// ResetTrafficBaseline clears the cumulative-counter baseline after the kernel
+// switches to a fresh generation whose counters start at zero. Pending traffic,
+// the retry batch and alive/online state are preserved: the retiring
+// generation's tail is delivered through AddDelta and must not be lost, while
+// the next Process call reports the new generation's full cumulative value.
+func (t *Tracker) ResetTrafficBaseline() {
+	t.mu.Lock()
+	t.lastSeen = make(map[int][2]int64)
+	t.mu.Unlock()
+}
+
 // AddDelta adds traffic that the kernel has already reduced to a delta
 // (typically the tail of a retired kernel generation) directly to the pending
 // report batch. It deliberately does not touch lastSeen or the speed

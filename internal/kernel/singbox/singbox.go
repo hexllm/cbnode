@@ -65,6 +65,9 @@ type SingBox struct {
 	// generation accumulated after its last GetUserTraffic delivery. It is
 	// protected by mu; calls are serialised by trafficSinkMu.
 	trafficSink func(map[int][2]int64)
+	// trafficResetSink notifies the tracker that a fresh generation (with
+	// cumulative counters restarting at zero) is now active. Protected by mu.
+	trafficResetSink func()
 	// reported is the cumulative traffic of the current generation that has
 	// already been handed to GetUserTraffic callers. Retired generations use
 	// their own snapshot so a counter reset starts from a fresh baseline.
@@ -137,6 +140,14 @@ func (s *SingBox) SetLogLevel(level string) {
 
 // startLocked performs a full (re)start. Caller must hold s.mu.
 func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	return s.startLockedWithReset(nodeConfig, users, tls, true)
+}
+
+// startLockedWithReset is startLocked plus control over the generation-reset
+// notification. The rollback rebuild is a recovery of the previous logical
+// generation, not a user/config-driven switch, so it must not reset the
+// baseline that the failed attempt was measured against.
+func (s *SingBox) startLockedWithReset(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, notifyReset bool) error {
 	// Never start a user-less inbound. For SS2022 this would make sing-box
 	// accept the server_key as a single implicit user (traffic attributed to
 	// nobody); for other protocols it fails deep inside the config build.
@@ -240,7 +251,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 			s.customHash = ""
 			if prevNodeConfig != nil {
 				nlog.Core().Error("sing-box: start failed, attempting rollback to previous config", "error", err)
-				if rbErr := s.startLocked(prevNodeConfig, prevUsers, prevTLS); rbErr != nil {
+				if rbErr := s.startLockedWithReset(prevNodeConfig, prevUsers, prevTLS, false); rbErr != nil {
 					nlog.Core().Error("sing-box: rollback start also failed, node offline", "error", rbErr)
 					return fmt.Errorf("start sing-box: %w (rollback failed: %v)", err, rbErr)
 				}
@@ -283,6 +294,13 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 					"user_id", uid, "connections", closed)
 			}
 		}
+	}
+
+	// The new generation is live and its tracker is installed. Clear the
+	// traffic baseline only after every failure/rollback path has been left
+	// behind; the retired generation's tail still flows through AddDelta.
+	if notifyReset && s.trafficResetSink != nil {
+		s.trafficResetSink()
 	}
 
 	nlog.Core().Debug("sing-box started", "users", len(users))
@@ -669,6 +687,14 @@ func (s *SingBox) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, a
 func (s *SingBox) SetTrafficSink(fn func(map[int][2]int64)) {
 	s.mu.Lock()
 	s.trafficSink = fn
+	s.mu.Unlock()
+}
+
+// SetTrafficResetSink registers the callback invoked after a successful
+// generation switch so the consumer can reset its cumulative traffic baseline.
+func (s *SingBox) SetTrafficResetSink(fn func()) {
+	s.mu.Lock()
+	s.trafficResetSink = fn
 	s.mu.Unlock()
 }
 

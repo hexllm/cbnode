@@ -191,8 +191,16 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	}
 	// Retired kernel generations hand their undelivered tail to the same
 	// pending batch as the regular tracking ticks.
-	s.kernel.SetTrafficSink(s.tracker.AddDelta)
+	s.registerTrackerSinks()
 	return s
+}
+
+// registerTrackerSinks wires the tracker to kernel generation lifecycle events:
+// retired tails are added as deltas, and a successful generation switch clears
+// only the cumulative Process baseline.
+func (s *Service) registerTrackerSinks() {
+	s.kernel.SetTrafficSink(s.tracker.AddDelta)
+	s.kernel.SetTrafficResetSink(s.tracker.ResetTrafficBaseline)
 }
 
 func (s *Service) Run(ctx context.Context) error {

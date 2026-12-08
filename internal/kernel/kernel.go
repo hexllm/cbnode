@@ -87,6 +87,12 @@ type Kernel interface {
 	// have not yet been delivered by GetUserTraffic. The kernel serialises
 	// calls to fn and may invoke it from a drain goroutine or from Stop.
 	SetTrafficSink(fn func(map[int][2]int64))
+	// SetTrafficResetSink registers a callback invoked after a successful
+	// generation switch. The new generation's cumulative counters start at
+	// zero, so the tracker must clear its Process baseline; pending traffic and
+	// the retired generation's tail delivered through the traffic sink are
+	// unaffected. The callback is not invoked on failed/rolled-back starts.
+	SetTrafficResetSink(fn func())
 	// SetSpeedLimitFunc configures per-user bandwidth throttling.
 	// The function resolves a user UUID to a *rate.Limiter (nil = unlimited).
 	SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter)
