@@ -102,6 +102,31 @@ func TestBuildInbound_Shadowsocks(t *testing.T) {
 	assertMapValue(t, users[0], "password", "aaaaaaaa-1111-2222-3333-444444444444")
 }
 
+// Shadowsocks inbounds must carry the panel multiplex block just like Trojan;
+// sing-box's ShadowsocksInboundOptions supports it, so silently dropping it
+// would make a configured mux/padding setup behave differently from the panel.
+func TestBuildInbound_ShadowsocksMultiplex(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		Multiplex:  &panel.MultiplexConfig{Enabled: true, Padding: true},
+	}
+	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	mux, ok := inbound["multiplex"].(M)
+	if !ok {
+		t.Fatalf("multiplex = %#v, want a configured multiplex block", inbound["multiplex"])
+	}
+	assertMapValue(t, mux, "enabled", true)
+	assertMapValue(t, mux, "padding", true)
+
+	nc.Multiplex = &panel.MultiplexConfig{Enabled: false, Padding: true}
+	inbound = buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if _, exists := inbound["multiplex"]; exists {
+		t.Fatalf("disabled multiplex must not be emitted, got %#v", inbound["multiplex"])
+	}
+}
+
 func TestBuildInbound_Shadowsocks2022(t *testing.T) {
 	nc := &panel.NodeConfig{
 		Protocol:   "shadowsocks",
