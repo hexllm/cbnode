@@ -144,9 +144,9 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 }
 
 // startLockedWithReset is startLocked plus control over the generation-reset
-// notification. The rollback rebuild is a recovery of the previous logical
-// generation, not a user/config-driven switch, so it must not reset the
-// baseline that the failed attempt was measured against.
+// notification. A successful rollback rebuild still installs a fresh kernel
+// generation whose cumulative counters restart at zero, so its caller must
+// reset the tracker baseline as well.
 func (s *SingBox) startLockedWithReset(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, notifyReset bool) error {
 	// Never start a user-less inbound. For SS2022 this would make sing-box
 	// accept the server_key as a single implicit user (traffic attributed to
@@ -251,7 +251,7 @@ func (s *SingBox) startLockedWithReset(nodeConfig *model.NodeSpec, users []model
 			s.customHash = ""
 			if prevNodeConfig != nil {
 				nlog.Core().Error("sing-box: start failed, attempting rollback to previous config", "error", err)
-				if rbErr := s.startLockedWithReset(prevNodeConfig, prevUsers, prevTLS, false); rbErr != nil {
+				if rbErr := s.startLockedWithReset(prevNodeConfig, prevUsers, prevTLS, true); rbErr != nil {
 					nlog.Core().Error("sing-box: rollback start also failed, node offline", "error", rbErr)
 					return fmt.Errorf("start sing-box: %w (rollback failed: %v)", err, rbErr)
 				}

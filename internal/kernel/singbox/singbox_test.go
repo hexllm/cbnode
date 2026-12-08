@@ -1112,9 +1112,10 @@ func TestTrafficResetSinkOnlyAfterSuccessfulStart(t *testing.T) {
 	}
 }
 
-// J3: a rollback rebuild restores the previous logical generation; it is part
-// of the failed-switch path and must not fire the reset notification.
-func TestTrafficResetSinkNotCalledOnRollback(t *testing.T) {
+// J3: a successful rollback rebuild installs a fresh generation whose counters
+// restart at zero, so it must fire the reset notification just like any other
+// successful generation switch.
+func TestTrafficResetSinkCalledOnSuccessfulRollback(t *testing.T) {
 	s := New(config.KernelConfig{LogLevel: "error"})
 	t.Cleanup(s.Stop)
 	users := []model.UserSpec{{ID: 7, UUID: "00000000-0000-0000-0000-000000000007"}}
@@ -1141,7 +1142,7 @@ func TestTrafficResetSinkNotCalledOnRollback(t *testing.T) {
 	if !errors.Is(err, kernel.ErrRolledBack) {
 		t.Fatalf("start error = %v, want a successful rollback", err)
 	}
-	if resets != 0 {
-		t.Fatalf("reset sink ran on rollback: %d calls", resets)
+	if resets != 1 {
+		t.Fatalf("reset sink calls = %d, want 1 after a successful rollback generation", resets)
 	}
 }

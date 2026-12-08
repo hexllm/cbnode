@@ -91,7 +91,8 @@ type Kernel interface {
 	// generation switch. The new generation's cumulative counters start at
 	// zero, so the tracker must clear its Process baseline; pending traffic and
 	// the retired generation's tail delivered through the traffic sink are
-	// unaffected. The callback is not invoked on failed/rolled-back starts.
+	// unaffected. The callback is not invoked on a failed start, but a
+	// successful rollback generation does trigger it.
 	SetTrafficResetSink(fn func())
 	// SetSpeedLimitFunc configures per-user bandwidth throttling.
 	// The function resolves a user UUID to a *rate.Limiter (nil = unlimited).
