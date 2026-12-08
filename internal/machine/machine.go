@@ -78,6 +78,12 @@ type Orchestrator struct {
 	wsDone   chan struct{}
 	agentOps *AgentOps
 
+	// upgradeAckMu serialises the pending-upgrade receipt. The status callback
+	// sends it asynchronously so WS setup never waits on the 2s ack timeout
+	// before the writer loop starts; the mutex keeps duplicate status events
+	// from reading/clearing the same marker twice.
+	upgradeAckMu sync.Mutex
+
 	// dispatchSlots bounds in-flight agent.op goroutines created by
 	// onWSEvent. It is initialized once by New and never replaced.
 	dispatchSlots chan struct{}
@@ -560,6 +566,9 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 // the restarted process has a live WS session. A version mismatch leaves the
 // marker for manual inspection and returns silently.
 func (o *Orchestrator) reportPendingUpgrade() {
+	o.upgradeAckMu.Lock()
+	defer o.upgradeAckMu.Unlock()
+
 	o.mu.Lock()
 	ops, ws := o.agentOps, o.ws
 	o.mu.Unlock()
@@ -574,7 +583,10 @@ func (o *Orchestrator) reportPendingUpgrade() {
 // onWSStatus broadcasts WS connectivity changes to all registered nodes.
 func (o *Orchestrator) onWSStatus(status panel.WSStatusChange) {
 	if status.Connected {
-		o.reportPendingUpgrade()
+		// Do not block WS setup: this callback runs before the writer loop is
+		// started, and SendAgentAck waits up to 2s for that loop. The receipt
+		// is best-effort and will be sent as soon as the session is writable.
+		go o.reportPendingUpgrade()
 	}
 	change := controlplane.StatusChange{Connected: status.Connected}
 	o.eventsMu.RLock()
