@@ -8,10 +8,6 @@ import "sync"
 // install.sh. The installer uses the same path with flock(1).
 const defaultHostMaintenanceLockPath = "/run/cbnode-maintenance.lock"
 
-// DefaultHostMaintenanceLockPath is the exported form of the default host-wide
-// maintenance lock path.
-const DefaultHostMaintenanceLockPath = defaultHostMaintenanceLockPath
-
 // HostMaintenanceLock serializes host maintenance across AgentOps instances on
 // platforms without flock(2). It is a process-local no-op with respect to the
 // filesystem: it keeps the same TryAcquire contract so callers compile and

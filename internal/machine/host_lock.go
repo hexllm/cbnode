@@ -14,10 +14,6 @@ import (
 // install.sh. The installer uses the same path with flock(1).
 const defaultHostMaintenanceLockPath = "/run/cbnode-maintenance.lock"
 
-// DefaultHostMaintenanceLockPath is the exported form of the default host-wide
-// maintenance lock path.
-const DefaultHostMaintenanceLockPath = defaultHostMaintenanceLockPath
-
 // HostMaintenanceLock serializes host maintenance across processes and across
 // AgentOps instances (including a new orchestrator started after a reload). On
 // Unix it is backed by flock(2); closing the descriptor releases the lock.
