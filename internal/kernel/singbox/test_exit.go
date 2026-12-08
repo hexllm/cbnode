@@ -47,9 +47,9 @@ type ExitTestResult struct {
 // dials target through it and issues GET /generate_204. Nothing is written to
 // disk and the instance is closed before returning; the node's running kernel
 // is never touched.
-func TestExit(ctx context.Context, oc model.OutboundConfig, target string) ExitTestResult {
+func TestExit(ctx context.Context, oc model.OutboundConfig, target string) (result ExitTestResult) {
 	start := time.Now()
-	result := ExitTestResult{Stage: ExitTestStageBuild}
+	result = ExitTestResult{Stage: ExitTestStageBuild}
 	defer func() {
 		result.DurationMS = time.Since(start).Milliseconds()
 	}()
@@ -58,7 +58,7 @@ func TestExit(ctx context.Context, oc model.OutboundConfig, target string) ExitT
 	host, port, err := splitExitTarget(target)
 	if err != nil {
 		result.Err = err
-		return result
+		return
 	}
 	target = net.JoinHostPort(host, strconv.Itoa(port))
 
@@ -70,37 +70,37 @@ func TestExit(ctx context.Context, oc model.OutboundConfig, target string) ExitT
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
 		result.Err = fmt.Errorf("marshal test outbound: %w", err)
-		return result
+		return
 	}
 
 	ctx = include.Context(ctx)
 	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
 	if err != nil {
 		result.Err = fmt.Errorf("parse test outbound options: %w", err)
-		return result
+		return
 	}
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
 	if err != nil {
 		result.Err = fmt.Errorf("create test instance: %w", err)
-		return result
+		return
 	}
 	defer instance.Close()
 	if err := instance.Start(); err != nil {
 		result.Err = fmt.Errorf("start test instance: %w", err)
-		return result
+		return
 	}
 
 	outbound, loaded := instance.Outbound().Outbound(TestExitTag)
 	if !loaded {
 		result.Err = fmt.Errorf("test outbound %q was not created", TestExitTag)
-		return result
+		return
 	}
 
 	result.Stage = ExitTestStageDial
 	conn, err := outbound.DialContext(ctx, "tcp", metadata.ParseSocksaddr(target))
 	if err != nil {
 		result.Err = fmt.Errorf("dial %s: %w", target, err)
-		return result
+		return
 	}
 	defer conn.Close()
 
@@ -127,21 +127,21 @@ func TestExit(ctx context.Context, oc model.OutboundConfig, target string) ExitT
 	result.Stage = ExitTestStageHTTP
 	if err := req.Write(conn); err != nil {
 		result.Err = fmt.Errorf("write HTTP request: %w", err)
-		return result
+		return
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
 	if err != nil {
 		result.Err = fmt.Errorf("read HTTP response: %w", err)
-		return result
+		return
 	}
 	defer resp.Body.Close()
 	result.StatusCode = resp.StatusCode
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		result.Err = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
-		return result
+		return
 	}
 	result.OK = true
-	return result
+	return
 }
 
 // splitExitTarget parses host:port and validates the port range. The host is
