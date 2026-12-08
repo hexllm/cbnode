@@ -33,10 +33,14 @@ import (
 // Shutdown report flush timeouts. Each of the two sequential final flushes
 // gets its own context: a slow first report (retryBatch + pending) must not
 // consume the deadline of the second one (deltas accumulated meanwhile).
-// Package-level so tests can shorten them; production values stay 5s/3s.
+// Package-level so tests can shorten them; production values stay 3s/2s.
+//
+// Worst case is kernel drain (5s) + waitPushIdle (3s) + first flush (3s) +
+// second flush (2s) = 13s, leaving 2s of the orchestrator's 15s node-stop
+// budget for scheduling and teardown overhead.
 var (
-	finalReportTimeout      = 5 * time.Second
-	finalReportBatchTimeout = 3 * time.Second
+	finalReportTimeout      = 3 * time.Second
+	finalReportBatchTimeout = 2 * time.Second
 )
 
 type Service struct {

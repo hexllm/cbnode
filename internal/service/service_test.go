@@ -801,6 +801,24 @@ func (s *slowFlushSink) ReportWithContext(ctx context.Context, payload controlpl
 	return nil
 }
 
+// The orchestrator allows 15s for one node stop. Kernel drain (5s) runs first,
+// then shutdown reporting may spend waitPushIdle + first flush + second flush.
+// Production timeouts must fit in the remaining 10s or the last batch can be
+// truncated when the orchestrator kills the process.
+func TestShutdownReportBudgetFitsNodeStopTimeout(t *testing.T) {
+	const (
+		// Mirrors internal/kernel/singbox.drainTimeout.
+		kernelDrainBudget = 5 * time.Second
+		// Mirrors internal/machine.defaultNodeStopTimeout.
+		nodeStopBudget = 15 * time.Second
+	)
+	total := kernelDrainBudget + 2*finalReportTimeout + finalReportBatchTimeout
+	if total > nodeStopBudget {
+		t.Fatalf("shutdown report worst case = %v (drain %v + wait %v + first %v + second %v), want <= %v",
+			total, kernelDrainBudget, finalReportTimeout, finalReportTimeout, finalReportBatchTimeout, nodeStopBudget)
+	}
+}
+
 func TestPushReportSyncSecondBatchUsesFreshContext(t *testing.T) {
 	oldFirst, oldSecond := finalReportTimeout, finalReportBatchTimeout
 	finalReportTimeout = 200 * time.Millisecond
