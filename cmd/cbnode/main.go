@@ -50,6 +50,32 @@ func main() {
 	runWithReload(cfg, *configPath)
 }
 
+// startHealthServer builds and binds the loopback health endpoint. Binding is
+// deliberately separated from serving so a port conflict is returned as an
+// ordinary error: the optional probe must never take the proxy process down.
+func startHealthServer(port int) (*http.Server, net.Listener, error) {
+	// Bind loopback only: the health endpoint must not be exposed on
+	// 0.0.0.0 to the public internet.
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return nil, nil, err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"status":"ok"}`))
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		nlog.Core().Debug(fmt.Sprintf("health check listening on 127.0.0.1:%d", port))
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			nlog.Core().Warn("health check server stopped", "error", err)
+		}
+	}()
+	return srv, ln, nil
+}
+
 // runWithReload runs the single machine-mode orchestrator and restarts it when
 // the config file changes.
 func runWithReload(initial *config.Config, configPath string) {
@@ -67,33 +93,25 @@ func runWithReload(initial *config.Config, configPath string) {
 
 	startHealth := func(port int) {
 		if port <= 0 {
+			// Disabling the probe must also release an existing listener.
+			if healthSrv != nil {
+				healthSrv.Close()
+				healthSrv = nil
+			}
 			// Reset the remembered port so disabling and later re-enabling
 			// the same port is not skipped by the healthPort comparison.
 			healthPort = 0
 			return
 		}
-		// Bind loopback only: the health endpoint must not be exposed on
-		// 0.0.0.0 to the public internet.
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		srv, _, err := startHealthServer(port)
 		if err != nil {
-			nlog.Core().Error("failed to start health check listener", "port", port, "error", err)
-			os.Exit(1)
+			nlog.Core().Error("failed to start health check listener, continuing without health endpoint",
+				"port", port, "error", err)
+			healthPort = 0
+			return
 		}
-		mux := http.NewServeMux()
-		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"status":"ok"}`))
-		})
-		healthSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		srv := healthSrv
+		healthSrv = srv
 		healthPort = port
-		go func(s *http.Server, l net.Listener) {
-			nlog.Core().Debug(fmt.Sprintf("health check listening on 127.0.0.1:%d", port))
-			if err := s.Serve(l); err != nil && err != http.ErrServerClosed {
-				nlog.Core().Warn("health check server stopped", "error", err)
-			}
-		}(srv, ln)
 	}
 
 	startHealth(initial.HealthPort)

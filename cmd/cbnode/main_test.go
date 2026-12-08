@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -272,4 +276,59 @@ log:
 			}
 		})
 	}
+}
+
+// J7: binding the optional health listener must return an error instead of
+// exiting the process. The caller logs it and keeps the proxy running.
+func TestStartHealthServer(t *testing.T) {
+	t.Run("occupied port returns error", func(t *testing.T) {
+		occupied, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer occupied.Close()
+
+		srv, ln, err := startHealthServer(occupied.Addr().(*net.TCPAddr).Port)
+		if err == nil {
+			t.Fatal("startHealthServer must fail on an occupied port")
+		}
+		if srv != nil || ln != nil {
+			t.Fatalf("failed bind returned server=%v listener=%v, want nil", srv, ln)
+		}
+	})
+
+	t.Run("serves healthz", func(t *testing.T) {
+		reserve, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve port: %v", err)
+		}
+		port := reserve.Addr().(*net.TCPAddr).Port
+		reserve.Close()
+
+		srv, ln, err := startHealthServer(port)
+		if err != nil {
+			t.Fatalf("startHealthServer: %v", err)
+		}
+		defer srv.Close()
+		defer ln.Close()
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", port))
+		if err != nil {
+			t.Fatalf("GET /healthz: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read /healthz: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if got, want := string(body), `{"status":"ok"}`; got != want {
+			t.Fatalf("body = %q, want %q", got, want)
+		}
+		if got := resp.Header.Get("Content-Type"); got != "application/json" {
+			t.Fatalf("Content-Type = %q, want application/json", got)
+		}
+	})
 }
