@@ -793,10 +793,10 @@ func (s *Service) applyUserUpdateWithRollback(_ context.Context, users []model.U
 
 	if len(users) == 0 {
 		// Zero users means there is nothing to serve: stop the kernel instead
-		// of calling UpdateUsers/RemoveUsers, which would rebuild the inbound
-		// with an empty user set (and starts SS2022 with a server_key-only
-		// implicit user). Persist the empty state so a later user push starts
-		// the kernel again from scratch.
+		// of calling UpdateUsers, which would rebuild the inbound with an
+		// empty user set (and starts SS2022 with a server_key-only implicit
+		// user). Persist the empty state so a later user push starts the
+		// kernel again from scratch.
 		s.prepareUserState(users)
 		s.kernel.Stop()
 		if s.tracker != nil {

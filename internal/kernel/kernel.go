@@ -34,9 +34,9 @@ func (t TLSCert) HasCert() bool {
 // Kernel is the interface for the proxy kernel backend (sing-box).
 //
 // The interface is split into lifecycle, user management, and observability
-// groups. User operations (AddUsers/RemoveUsers) are designed to be atomic
-// and non-disruptive — they MUST NOT restart listeners or drop existing
-// connections. Only Start and Reload may (re)bind ports.
+// groups. UpdateUsers replaces the user set atomically; identity changes go
+// through a smooth restart, while limit-only changes update the tracker in
+// place. Only Start and Reload may (re)bind ports.
 //
 // Implementors: singbox.SingBox
 type Kernel interface {
@@ -59,18 +59,9 @@ type Kernel interface {
 	// Existing connections MAY be briefly interrupted.
 	Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls TLSCert) error
 
-	// ─── User management (non-disruptive) ───────────────────────────────
-	// AddUsers registers new users with the running kernel.
-	// Existing connections are unaffected. Returns the count actually added
-	// (duplicates are silently skipped).
-	AddUsers(users []model.UserSpec) (added int, err error)
-	// RemoveUsers deregisters users from the running kernel.
-	// Active connections of removed users are terminated. Returns the count
-	// actually removed (unknown IDs are silently skipped).
-	RemoveUsers(users []model.UserSpec) (removed int, err error)
-	// UpdateUsers replaces the entire user set atomically.
-	// This is equivalent to computing the diff and calling Add/Remove, but
-	// may be more efficient for bulk changes. Returns (added, removed) counts.
+	// ─── User management ────────────────────────────────────────────────
+	// UpdateUsers replaces the entire user set atomically. Returns
+	// (added, removed) counts; identity changes go through a smooth restart.
 	UpdateUsers(users []model.UserSpec) (added, removed int, err error)
 
 	// ─── Observability ──────────────────────────────────────────────────

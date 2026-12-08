@@ -79,8 +79,8 @@ func TestMailboxDeltaAddStartsKernelOnFirstUsers(t *testing.T) {
 	if k.startCalls != 1 {
 		t.Fatalf("Start call count = %d, want 1", k.startCalls)
 	}
-	if k.addCalls != 0 || k.updateCalls != 0 {
-		t.Fatalf("stopped kernel must be started via Start, not Add/UpdateUsers (add=%d update=%d)", k.addCalls, k.updateCalls)
+	if k.updateCalls != 0 {
+		t.Fatalf("stopped kernel must be started via Start, not UpdateUsers (update=%d)", k.updateCalls)
 	}
 	if k.startConfig != cfg {
 		t.Fatalf("Start config = %#v, want lastConfig", k.startConfig)
@@ -281,9 +281,9 @@ func TestMailboxDeltaRemoveWhileStoppedStartsWithRemainingUsers(t *testing.T) {
 	applyMailboxUserDelta(ctx, s, "remove", base[:1])
 
 	// The full snapshot can start a stopped kernel once config and users are available.
-	if !k.IsRunning() || k.startCalls != 1 || k.removeCalls != 0 || k.updateCalls != 0 {
-		t.Fatalf("expected a single start with the remaining users (running=%v start=%d remove=%d update=%d)",
-			k.IsRunning(), k.startCalls, k.removeCalls, k.updateCalls)
+	if !k.IsRunning() || k.startCalls != 1 || k.updateCalls != 0 {
+		t.Fatalf("expected a single start with the remaining users (running=%v start=%d update=%d)",
+			k.IsRunning(), k.startCalls, k.updateCalls)
 	}
 	want := base[1:]
 	if !slices.Equal(k.startUsers, want) || !slices.Equal(s.snapshotUsers(), want) {
@@ -330,9 +330,9 @@ func TestApplyUserUpdateZeroUsersStopsRunningKernel(t *testing.T) {
 	if k.IsRunning() {
 		t.Fatal("kernel must be stopped when the user set reaches zero")
 	}
-	if k.updateCalls != 0 || k.removeCalls != 0 || k.startCalls != 0 {
-		t.Fatalf("zero users must not touch UpdateUsers/RemoveUsers/Start (update=%d remove=%d start=%d)",
-			k.updateCalls, k.removeCalls, k.startCalls)
+	if k.updateCalls != 0 || k.startCalls != 0 {
+		t.Fatalf("zero users must not touch UpdateUsers/Start (update=%d start=%d)",
+			k.updateCalls, k.startCalls)
 	}
 	if len(s.lastUsers) != 0 {
 		t.Fatalf("lastUsers = %#v, want empty", s.lastUsers)
@@ -361,9 +361,9 @@ func TestMailboxDeltaRemoveLastUserStopsKernel(t *testing.T) {
 	if k.IsRunning() || k.stopCalls != 1 {
 		t.Fatalf("last-user removal must stop the kernel once (running=%v stops=%d)", k.IsRunning(), k.stopCalls)
 	}
-	if k.removeCalls != 0 || k.updateCalls != 0 || k.startCalls != 0 {
-		t.Fatalf("last-user removal must not restart the kernel (remove=%d update=%d start=%d)",
-			k.removeCalls, k.updateCalls, k.startCalls)
+	if k.updateCalls != 0 || k.startCalls != 0 {
+		t.Fatalf("last-user removal must not restart the kernel (update=%d start=%d)",
+			k.updateCalls, k.startCalls)
 	}
 	if users := s.snapshotUsers(); users == nil || len(users) != 0 || !s.hasUserBaseline() {
 		t.Fatal("last-user removal must save an explicit empty snapshot and baseline")

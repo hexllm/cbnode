@@ -34,8 +34,6 @@ type fakeKernel struct {
 	stopCalls   int
 	reloadCalls int
 	updateCalls int
-	addCalls    int
-	removeCalls int
 
 	// startConfig/startUsers capture the arguments of the last Start call.
 	startConfig *model.NodeSpec
@@ -94,14 +92,6 @@ func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, 
 		f.onReload()
 	}
 	return f.reloadErr
-}
-func (f *fakeKernel) AddUsers(users []model.UserSpec) (int, error) {
-	f.addCalls++
-	return len(users), nil
-}
-func (f *fakeKernel) RemoveUsers(users []model.UserSpec) (int, error) {
-	f.removeCalls++
-	return len(users), nil
 }
 func (f *fakeKernel) UpdateUsers(users []model.UserSpec) (int, int, error) {
 	f.updateCalls++
