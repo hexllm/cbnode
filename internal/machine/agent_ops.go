@@ -1558,6 +1558,20 @@ func (a *AgentOps) runUninstall(ctx context.Context, req AgentOpRequest) {
 		errs = append(errs, fmt.Sprintf("resolve executable: %v", err))
 	}
 
+	// Drop the pending-upgrade marker so a later reinstall cannot load the
+	// previous request_id and acknowledge it as a fresh upgrade success. This
+	// is best-effort: cleanup failure is logged but does not change the
+	// uninstall result, since the service and unit are already gone.
+	upgradeMarker := pendingUpgradeFile(a.pendingUpgradePath)
+	if err := ClearPendingUpgrade(a.pendingUpgradePath); err != nil {
+		nlog.Core().Warn("agent: failed to clear pending upgrade marker", "path", upgradeMarker, "error", err)
+	} else if stateDir := filepath.Dir(upgradeMarker); stateDir != "." && stateDir != string(filepath.Separator) {
+		if err := os.Remove(stateDir); err != nil && !os.IsNotExist(err) {
+			// Most commonly the state dir still holds unrelated files.
+			nlog.Core().Debug("agent: state dir not removed after upgrade marker cleanup", "path", stateDir, "error", err)
+		}
+	}
+
 	status, message := "succeeded", "cbnode uninstalled"
 	if len(errs) > 0 {
 		status, message = "failed", strings.Join(errs, "; ")

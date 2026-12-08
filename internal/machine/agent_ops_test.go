@@ -1098,6 +1098,70 @@ func TestAgentOps_Uninstall(t *testing.T) {
 	}
 }
 
+// Uninstall must drop the pending-upgrade marker before exiting: otherwise a
+// reinstall would see the old request_id and could emit a stale success ack.
+// An empty state directory is removed as well, while unrelated state is kept.
+func TestAgentOps_UninstallClearsPendingUpgradeMarker(t *testing.T) {
+	tests := []struct {
+		name        string
+		keepState   bool
+		wantStateOK bool
+	}{
+		{name: "empty state dir removed", wantStateOK: false},
+		{name: "non-empty state dir preserved", keepState: true, wantStateOK: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &ackRecorder{}
+			ws := newConnectedWS(t, rec)
+			exits := make(chan int, 1)
+			a := newTestOps(t, ws, "v1.0.0", exits)
+			a.execCommand = func(context.Context, string, ...string) (string, int, error) {
+				return "", 0, nil
+			}
+
+			stateDir := filepath.Join(filepath.Dir(a.pendingUpgradePath), "var-lib-cbnode")
+			a.pendingUpgradePath = filepath.Join(stateDir, "upgrade-pending.json")
+			if err := SavePendingUpgrade(a.pendingUpgradePath, PendingUpgrade{
+				RequestID:     "req-stale",
+				TargetVersion: "v1.1.0",
+				StartedAt:     time.Now(),
+			}); err != nil {
+				t.Fatalf("seed pending upgrade: %v", err)
+			}
+			if tc.keepState {
+				if err := os.WriteFile(filepath.Join(stateDir, "keep.txt"), []byte("state"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			a.HandleOp(AgentOpRequest{RequestID: "req-uninstall", Action: ActionUninstall})
+			acks := rec.wait(t, 2)
+			if acks[1].Status != "succeeded" {
+				t.Fatalf("final uninstall ack = %+v, want succeeded", acks[1])
+			}
+			assertExitZero(t, exits)
+
+			if _, err := os.Stat(a.pendingUpgradePath); !os.IsNotExist(err) {
+				t.Fatalf("uninstall must remove the pending upgrade marker (err=%v)", err)
+			}
+			_, err := os.Stat(stateDir)
+			if tc.wantStateOK {
+				if err != nil {
+					t.Fatalf("non-empty state dir must be preserved: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(stateDir, "keep.txt")); err != nil {
+					t.Fatalf("unrelated state file must be preserved: %v", err)
+				}
+				return
+			}
+			if !os.IsNotExist(err) {
+				t.Fatalf("empty state dir must be removed (err=%v)", err)
+			}
+		})
+	}
+}
+
 // ─── maintenance concurrency lock ───────────────────────────────────────────
 
 func TestAgentOps_MaintenanceLock(t *testing.T) {
