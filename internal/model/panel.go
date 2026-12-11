@@ -94,6 +94,8 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 		DefaultOutbound:     strings.TrimSpace(nc.DefaultOutbound),
 		KernelType:          nc.KernelType,
 		KernelLogLevel:      nc.KernelLogLevel,
+		BlockBitTorrent:     nc.BlockBitTorrent,
+		BlockWebRTC:         nc.BlockWebRTC,
 		CustomOutbounds:     outbounds,
 		CustomRoutes:        cloneMapSlice(nc.CustomRoutes),
 		CustomRouteRules:    customRouteRules,

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -96,6 +97,46 @@ func TestNodeSpecFromPanelValidated(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), `custom_route_rules[0].action.target references unknown outbound "missing"`) {
 			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+// TestNodeSpecFromPanel_SniffBlockToggles verifies the panel JSON fields that
+// drive always-on sniffing and the BitTorrent/WebRTC blocks reach NodeSpec,
+// including the false defaults when the panel omits them.
+func TestNodeSpecFromPanel_SniffBlockToggles(t *testing.T) {
+	t.Run("enabled", func(t *testing.T) {
+		const payload = `{"protocol":"trojan","server_port":443,"kernel_log_level":"debug","block_bittorrent":true,"block_webrtc":true}`
+		var nc panel.NodeConfig
+		if err := json.Unmarshal([]byte(payload), &nc); err != nil {
+			t.Fatalf("unmarshal node config: %v", err)
+		}
+		node := NodeSpecFromPanel(&nc)
+		if node == nil {
+			t.Fatal("NodeSpecFromPanel returned nil")
+		}
+		if node.KernelLogLevel != "debug" {
+			t.Errorf("KernelLogLevel = %q, want debug", node.KernelLogLevel)
+		}
+		if !node.BlockBitTorrent {
+			t.Error("BlockBitTorrent = false, want true")
+		}
+		if !node.BlockWebRTC {
+			t.Error("BlockWebRTC = false, want true")
+		}
+	})
+
+	t.Run("defaults", func(t *testing.T) {
+		var nc panel.NodeConfig
+		if err := json.Unmarshal([]byte(`{"protocol":"trojan","server_port":443}`), &nc); err != nil {
+			t.Fatalf("unmarshal node config: %v", err)
+		}
+		node := NodeSpecFromPanel(&nc)
+		if node == nil {
+			t.Fatal("NodeSpecFromPanel returned nil")
+		}
+		if node.BlockBitTorrent || node.BlockWebRTC {
+			t.Errorf("block toggles = (%v, %v), want (false, false)", node.BlockBitTorrent, node.BlockWebRTC)
 		}
 	})
 }

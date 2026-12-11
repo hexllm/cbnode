@@ -84,7 +84,7 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 	// Merge panel routes and static config routes, collecting the DNS unlock plan.
 	unlock := newDNSUnlockCollector(kcfg.ConfigDir)
 	availableTags := outboundTagSet(nc, kcfg, customConfig)
-	cfg["route"] = buildRoutesWithFinal(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), nc.DefaultOutbound, availableTags, unlock)
+	cfg["route"] = buildRoutesWithFinal(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), nc.DefaultOutbound, availableTags, unlock, nc.BlockBitTorrent, nc.BlockWebRTC)
 
 	// Automatically enable rule_set caching (cache_file) when panel routes
 	// reference geoip:/geosite: entries so that the downloaded .srs rule_set
@@ -601,21 +601,49 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 // historical direct final; node-level final selection lives in
 // buildRoutesWithFinal.
 func buildRoutesUnlock(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, unlock *dnsUnlockCollector) M {
-	return buildRoutesWithFinal(panelRoutes, customRules, custom, "", nil, unlock)
+	return buildRoutesWithFinal(panelRoutes, customRules, custom, "", nil, unlock, false, false)
 }
 
-// buildRoutesWithFinal compiles the route section. defaultOutbound is the
-// panel's node-level route.final override: it is used only when the tag exists
-// in availableTags (the final outbound list). A stale/misspelled tag is ignored
-// with a warning and the historical "direct" final is kept, so a bad panel
-// value can never stop the kernel from starting.
-func buildRoutesWithFinal(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, defaultOutbound string, availableTags map[string]struct{}, unlock *dnsUnlockCollector) M {
-	var rules []M
+// buildRoutesWithFinal compiles the route section. The unconditional sniff rule
+// and the optional protocol reject rules are always emitted first, ahead of all
+// configured business rules. defaultOutbound is the panel's node-level
+// route.final override: it is used only when the tag exists in availableTags
+// (the final outbound list). A stale/misspelled tag is ignored with a warning
+// and the historical "direct" final is kept, so a bad panel value can never
+// stop the kernel from starting.
+func buildRoutesWithFinal(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, defaultOutbound string, availableTags map[string]struct{}, unlock *dnsUnlockCollector, blockBitTorrent, blockWebRTC bool) M {
+	sniffers := []string{"tls", "http", "quic"}
+	if blockBitTorrent {
+		sniffers = append(sniffers, "bittorrent")
+	}
+	if blockWebRTC {
+		sniffers = append(sniffers, "stun", "dtls")
+	}
+
+	rules := []M{{
+		"action":  "sniff",
+		"sniffer": sniffers,
+		"timeout": "300ms",
+	}}
+	if blockBitTorrent {
+		rules = append(rules, M{
+			"protocol": []string{"bittorrent"},
+			"action":   "reject",
+		})
+	}
+	if blockWebRTC {
+		rules = append(rules, M{
+			"protocol": []string{"stun", "dtls"},
+			"action":   "reject",
+		})
+	}
+
 	var unlockRules []M
 
-	// Structured custom routes now take the highest priority for panel-managed
-	// overrides. DNS unlock rules are the exception: their resolve+direct egress
-	// is deferred below the private-IP blocks so SSRF protection always wins.
+	// Structured custom routes take the highest priority among the configured
+	// business rules. DNS unlock rules are the exception: their resolve+direct
+	// egress is deferred below the private-IP blocks so SSRF protection always
+	// wins.
 	for _, rule := range customRules {
 		if rule.Disabled {
 			continue
