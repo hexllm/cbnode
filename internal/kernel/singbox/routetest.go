@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"path/filepath"
 	"strings"
+	"sync"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
@@ -20,6 +22,10 @@ import (
 	"github.com/hexllm/cbnode/internal/kernel"
 	"github.com/hexllm/cbnode/internal/model"
 )
+
+// routeTestMu serializes throwaway instances so two route tests cannot share
+// the same rule-set cache file or multiply memory use.
+var routeTestMu sync.Mutex
 
 // RouteTestResult is the outcome of matching one target against a node's
 // effective sing-box route. RuleIndex is the zero-based position in the
@@ -61,12 +67,22 @@ func RouteTest(kcfg config.KernelConfig, spec *model.NodeSpec, target string) (R
 		return RouteTestResult{}, fmt.Errorf("route test: target exceeds 255 bytes")
 	}
 
+	routeTestMu.Lock()
+	defer routeTestMu.Unlock()
+
 	// Use the production config builder so panel routes, raw custom routes,
 	// structured custom routes, geosite/geoip expansion and default_outbound
 	// behave exactly as they do for the real kernel. The node's user list is
 	// irrelevant to routing; an empty list avoids building user material.
 	full, _ := buildConfigPlan(kcfg, spec, nil, kernel.TLSCert{})
-	routeCfg := routeTestConfig(full)
+	cachePath := ""
+	if strings.TrimSpace(kcfg.ConfigDir) != "" {
+		// Keep the downloaded .srs rule sets between diagnostics without
+		// touching the production cache_file (which is exclusively locked by
+		// the running kernel).
+		cachePath = filepath.Join(kcfg.ConfigDir, "routetest-cache.db")
+	}
+	routeCfg := routeTestConfig(full, cachePath)
 
 	data, err := json.Marshal(routeCfg)
 	if err != nil {
@@ -150,10 +166,10 @@ func RouteTest(kcfg config.KernelConfig, spec *model.NodeSpec, target string) (R
 // Listener/stateful experimental blocks are dropped as well:
 //   - clash_api / v2ray_api open HTTP or gRPC listeners;
 //   - experimental.debug can open a pprof listener;
-//   - cache_file takes an exclusive bbolt lock that the running node already
-//     holds, so keeping it would make the throwaway instance contend (and
-//     potentially fail) with production.
-func routeTestConfig(full M) M {
+//   - the production cache_file takes an exclusive bbolt lock that the running
+//     node already holds, so it is replaced with a dedicated route-test cache
+//     path (cachePath) when one is available.
+func routeTestConfig(full M, cachePath string) M {
 	out := M{}
 	for _, key := range []string{"log", "dns", "outbounds", "route"} {
 		if value, ok := full[key]; ok {
@@ -170,9 +186,14 @@ func routeTestConfig(full M) M {
 				safe[key] = value
 			}
 		}
+		if cachePath != "" {
+			safe["cache_file"] = M{"enabled": true, "path": cachePath}
+		}
 		if len(safe) > 0 {
 			out["experimental"] = safe
 		}
+	} else if cachePath != "" {
+		out["experimental"] = M{"cache_file": M{"enabled": true, "path": cachePath}}
 	}
 	return out
 }
