@@ -18,6 +18,8 @@ type NodeSpec struct {
 
 	KernelType       string // Legacy panel hint, ignored (sing-box only)
 	KernelLogLevel   string
+	BlockBitTorrent  bool
+	BlockWebRTC      bool
 	CustomOutbounds  []OutboundConfig
 	CustomRoutes     []map[string]any
 	CustomRouteRules []CustomRouteRule

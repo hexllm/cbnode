@@ -467,11 +467,117 @@ func TestBuildRoutes_Default(t *testing.T) {
 	assertMapValue(t, route, "final", "direct")
 
 	rules := route["rules"].([]M)
-	if len(rules) < 2 {
-		t.Fatalf("expected at least 2 default rules, got %d", len(rules))
+	if len(rules) < 3 {
+		t.Fatalf("expected sniff + at least 2 default rules, got %d", len(rules))
 	}
-	assertMapValue(t, rules[0], "outbound", "block")
+	assertMapValue(t, rules[0], "action", "sniff")
 	assertMapValue(t, rules[1], "outbound", "block")
+	assertMapValue(t, rules[2], "outbound", "block")
+}
+
+// Sniffing is unconditional: with both protocol blocks disabled the route table
+// still starts with the sniff rule and carries no protocol reject rules.
+func TestBuildRoutes_DefaultSniffOnly(t *testing.T) {
+	route := buildRoutesWithFinal(nil, nil, nil, "", nil, newDNSUnlockCollector(""), false, false)
+	rules := route["rules"].([]M)
+
+	assertSniffRule(t, rules[0], []string{"tls", "http", "quic"})
+	for _, rule := range rules[1:] {
+		if _, ok := rule["protocol"]; ok {
+			t.Fatalf("unexpected protocol rule with both blocks disabled: %#v", rule)
+		}
+	}
+}
+
+func TestBuildRoutes_BlockBitTorrent(t *testing.T) {
+	route := buildRoutesWithFinal(nil, nil, nil, "", nil, newDNSUnlockCollector(""), true, false)
+	rules := route["rules"].([]M)
+
+	assertSniffRule(t, rules[0], []string{"tls", "http", "quic", "bittorrent"})
+	assertProtocolRejectRule(t, rules[1], []string{"bittorrent"})
+	for _, rule := range rules[2:] {
+		protocols, _ := rule["protocol"].([]string)
+		if slices.Contains(protocols, "stun") || slices.Contains(protocols, "dtls") {
+			t.Fatalf("unexpected WebRTC reject rule with block_webrtc disabled: %#v", rule)
+		}
+	}
+}
+
+func TestBuildRoutes_BlockWebRTC(t *testing.T) {
+	route := buildRoutesWithFinal(nil, nil, nil, "", nil, newDNSUnlockCollector(""), false, true)
+	rules := route["rules"].([]M)
+
+	assertSniffRule(t, rules[0], []string{"tls", "http", "quic", "stun", "dtls"})
+	assertProtocolRejectRule(t, rules[1], []string{"stun", "dtls"})
+	for _, rule := range rules[2:] {
+		protocols, _ := rule["protocol"].([]string)
+		if slices.Contains(protocols, "bittorrent") {
+			t.Fatalf("unexpected BitTorrent reject rule with block_bittorrent disabled: %#v", rule)
+		}
+	}
+}
+
+func TestBuildRoutes_BothProtocolBlocksOrder(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:        "shadowsocks",
+		ServerPort:      111,
+		Cipher:          "aes-128-gcm",
+		BlockBitTorrent: true,
+		BlockWebRTC:     true,
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"business.example"}, Action: "direct"},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	rules := cfg["route"].(M)["rules"].([]M)
+
+	assertSniffRule(t, rules[0], []string{"tls", "http", "quic", "bittorrent", "stun", "dtls"})
+	assertProtocolRejectRule(t, rules[1], []string{"bittorrent"})
+	assertProtocolRejectRule(t, rules[2], []string{"stun", "dtls"})
+
+	// Business rules follow the two reject rules. The built-in SSRF blocks sit
+	// between them and panel routes, so locate the panel rule by content.
+	var business M
+	for _, rule := range rules[3:] {
+		suffixes, ok := rule["domain_suffix"].([]string)
+		if ok && slices.Contains(suffixes, "business.example") {
+			business = rule
+			break
+		}
+	}
+	if business == nil {
+		t.Fatalf("panel business rule not found after protocol reject rules: %#v", rules)
+	}
+	assertMapValue(t, business, "outbound", "direct")
+}
+
+// No panel/custom routes still yields sniff plus the enabled protocol blocks.
+func TestBuildRoutes_ProtocolBlocksWithoutRoutes(t *testing.T) {
+	route := buildRoutesWithFinal(nil, nil, nil, "", nil, newDNSUnlockCollector(""), true, true)
+	rules := route["rules"].([]M)
+
+	// sniff + BitTorrent reject + WebRTC reject + two SSRF blocks.
+	if len(rules) != 5 {
+		t.Fatalf("rules count: got %d, want 5: %#v", len(rules), rules)
+	}
+	assertSniffRule(t, rules[0], []string{"tls", "http", "quic", "bittorrent", "stun", "dtls"})
+	assertProtocolRejectRule(t, rules[1], []string{"bittorrent"})
+	assertProtocolRejectRule(t, rules[2], []string{"stun", "dtls"})
+	assertMapValue(t, rules[3], "outbound", "block")
+	assertMapValue(t, rules[4], "outbound", "block")
+}
+
+func assertSniffRule(t *testing.T, rule M, wantSniffers []string) {
+	t.Helper()
+	assertMapValue(t, rule, "action", "sniff")
+	assertMapValue(t, rule, "sniffer", wantSniffers)
+	assertMapValue(t, rule, "timeout", "300ms")
+}
+
+func assertProtocolRejectRule(t *testing.T, rule M, wantProtocols []string) {
+	t.Helper()
+	assertMapValue(t, rule, "action", "reject")
+	assertMapValue(t, rule, "protocol", wantProtocols)
 }
 
 func TestBuildRoutes_WithCustomRules(t *testing.T) {
@@ -483,17 +589,17 @@ func TestBuildRoutes_WithCustomRules(t *testing.T) {
 	route := buildRoutes(testRouteRules(rules), nil, nil)
 	allRules := route["rules"].([]M)
 
-	if len(allRules) != 5 {
-		t.Fatalf("rules count: got %d, want 5", len(allRules))
-	}
-
-	assertMapValue(t, allRules[2], "outbound", "block")
-	if _, ok := allRules[2]["domain_suffix"]; !ok {
-		t.Error("domain rule should use domain_suffix")
+	if len(allRules) != 6 {
+		t.Fatalf("rules count: got %d, want 6", len(allRules))
 	}
 
 	assertMapValue(t, allRules[3], "outbound", "block")
-	if _, ok := allRules[3]["ip_cidr"]; !ok {
+	if _, ok := allRules[3]["domain_suffix"]; !ok {
+		t.Error("domain rule should use domain_suffix")
+	}
+
+	assertMapValue(t, allRules[4], "outbound", "block")
+	if _, ok := allRules[4]["ip_cidr"]; !ok {
 		t.Error("IP rule should use ip_cidr")
 	}
 }
@@ -508,31 +614,31 @@ func TestBuildRoutes_MultiMatch(t *testing.T) {
 	route := buildRoutes(testRouteRules(rules), nil, nil)
 	allRules := route["rules"].([]M)
 
-	// 2 default private-IP rules + 1 domain rule + 1 CIDR rule + 1 domain rule = 5
-	if len(allRules) != 5 {
-		t.Fatalf("rules count: got %d, want 5", len(allRules))
+	// sniff + 2 default private-IP rules + 1 domain rule + 1 CIDR rule + 1 domain rule = 6
+	if len(allRules) != 6 {
+		t.Fatalf("rules count: got %d, want 6", len(allRules))
 	}
 
-	// Rule #2 (index 2): domains from first route (wildcards stripped)
-	domains := allRules[2]["domain_suffix"].([]string)
+	// Rule #3 (index 3): domains from first route (wildcards stripped)
+	domains := allRules[3]["domain_suffix"].([]string)
 	if len(domains) != 2 || domains[0] != "evil.com" || domains[1] != "bad.org" {
 		t.Errorf("domain_suffix: got %v, want [evil.com bad.org]", domains)
 	}
-	assertMapValue(t, allRules[2], "outbound", "block")
+	assertMapValue(t, allRules[3], "outbound", "block")
 
-	// Rule #3 (index 3): CIDRs from first route
-	cidrs := allRules[3]["ip_cidr"].([]string)
+	// Rule #4 (index 4): CIDRs from first route
+	cidrs := allRules[4]["ip_cidr"].([]string)
 	if len(cidrs) != 1 || cidrs[0] != "192.168.1.0/24" {
 		t.Errorf("ip_cidr: got %v, want [192.168.1.0/24]", cidrs)
 	}
-	assertMapValue(t, allRules[3], "outbound", "block")
+	assertMapValue(t, allRules[4], "outbound", "block")
 
-	// Rule #4 (index 4): direct rule (wildcard stripped)
-	directDomains := allRules[4]["domain_suffix"].([]string)
+	// Rule #5 (index 5): direct rule (wildcard stripped)
+	directDomains := allRules[5]["domain_suffix"].([]string)
 	if len(directDomains) != 1 || directDomains[0] != "bypass.com" {
 		t.Errorf("direct domain_suffix: got %v, want [bypass.com]", directDomains)
 	}
-	assertMapValue(t, allRules[4], "outbound", "direct")
+	assertMapValue(t, allRules[5], "outbound", "direct")
 }
 
 func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
@@ -553,11 +659,11 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 	}
 	route := buildRoutes(nil, customRules, nil)
 	allRules := route["rules"].([]M)
-	// ONE combined AND rule (all match fields merged) + 2 front SSRF blocks.
-	if len(allRules) != 3 {
-		t.Fatalf("rules count: got %d, want 3", len(allRules))
+	// ONE combined AND rule (all match fields merged) + sniff + 2 front SSRF blocks.
+	if len(allRules) != 4 {
+		t.Fatalf("rules count: got %d, want 4", len(allRules))
 	}
-	combined := allRules[0]
+	combined := allRules[1]
 	if combined["domain"].([]string)[0] != "full.example.com" {
 		t.Fatalf("unexpected exact domain matcher: %v", combined)
 	}
@@ -621,10 +727,10 @@ func TestBuildRoutes_CustomRuleFieldsAreAND(t *testing.T) {
 				Action: model.RouteAction{Type: "route", Target: "proxy-out"},
 			}}, nil)
 			allRules := route["rules"].([]M)
-			if len(allRules) != 3 {
-				t.Fatalf("expected exactly one compiled rule besides SSRF blocks, got %d: %#v", len(allRules)-2, allRules)
+			if len(allRules) != 4 {
+				t.Fatalf("expected exactly one compiled rule besides sniff and SSRF blocks, got %d: %#v", len(allRules)-3, allRules)
 			}
-			combined := allRules[0]
+			combined := allRules[1]
 			for _, key := range tc.keys {
 				if _, ok := combined[key]; !ok {
 					t.Fatalf("combined rule missing AND key %q: %#v", key, combined)
@@ -646,11 +752,11 @@ func TestBuildRoutes_CustomRuleGeoMixKeepsANDFields(t *testing.T) {
 		Action: model.RouteAction{Type: "direct"},
 	}}, nil)
 	allRules := route["rules"].([]M)
-	// plain branch + geo branch + 2 SSRF blocks.
-	if len(allRules) != 4 {
-		t.Fatalf("rules count: got %d, want 4: %#v", len(allRules), allRules)
+	// sniff + plain branch + geo branch + 2 SSRF blocks.
+	if len(allRules) != 5 {
+		t.Fatalf("rules count: got %d, want 5: %#v", len(allRules), allRules)
 	}
-	plain, geo := allRules[0], allRules[1]
+	plain, geo := allRules[1], allRules[2]
 	if plain["domain"].([]string)[0] != "a.example" {
 		t.Fatalf("plain branch lost domain: %#v", plain)
 	}
@@ -673,11 +779,11 @@ func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
 	}}
 	route := buildRoutes(nil, custom, raw)
 	allRules := route["rules"].([]M)
-	if allRules[0]["outbound"] != "direct" {
-		t.Fatalf("expected structured route first, got %v", allRules[0]["outbound"])
+	if allRules[1]["outbound"] != "direct" {
+		t.Fatalf("expected structured route first after sniff, got %v", allRules[1]["outbound"])
 	}
-	if allRules[1]["outbound"] != "raw-tag" {
-		t.Fatalf("expected raw custom route second, got %v", allRules[1]["outbound"])
+	if allRules[2]["outbound"] != "raw-tag" {
+		t.Fatalf("expected raw custom route second after sniff, got %v", allRules[2]["outbound"])
 	}
 }
 
@@ -787,15 +893,15 @@ func TestBuildRoutes_CustomDNSAction(t *testing.T) {
 	}
 	route := buildRoutes(nil, custom, nil)
 	allRules := route["rules"].([]M)
-	// 2 front private-IP blocks + per domain: resolve + 2 SSRF blocks + direct.
-	if len(allRules) != 10 {
-		t.Fatalf("rules count: got %d, want 10", len(allRules))
+	// sniff + 2 front private-IP blocks + per domain: resolve + 2 SSRF blocks + direct.
+	if len(allRules) != 11 {
+		t.Fatalf("rules count: got %d, want 11", len(allRules))
 	}
-	assertMapValue(t, allRules[2], "action", "resolve")
-	assertMapValue(t, allRules[2], "domain_suffix", []string{"a.example"})
-	assertMapValue(t, allRules[5], "outbound", "direct")
-	assertMapValue(t, allRules[6], "action", "resolve")
-	assertMapValue(t, allRules[9], "outbound", "direct")
+	assertMapValue(t, allRules[3], "action", "resolve")
+	assertMapValue(t, allRules[3], "domain_suffix", []string{"a.example"})
+	assertMapValue(t, allRules[6], "outbound", "direct")
+	assertMapValue(t, allRules[7], "action", "resolve")
+	assertMapValue(t, allRules[10], "outbound", "direct")
 	// DNS rebinding guard: private IPv4/IPv6 blocks must sit AFTER resolve and
 	// BEFORE direct for every unlock match (resolve -> SSRF block -> direct).
 	assertSSRFBlocksBetweenResolveAndDirect(t, allRules)
@@ -882,15 +988,15 @@ func TestBuildConfig_GeoPanelRoutes(t *testing.T) {
 	route := cfg["route"].(M)
 	rules := route["rules"].([]M)
 
-	// 2 private-IP blocks + domain_suffix + ip_cidr + rule_set
-	if len(rules) != 5 {
-		t.Fatalf("rules count: got %d, want 5", len(rules))
+	// sniff + 2 private-IP blocks + domain_suffix + ip_cidr + rule_set
+	if len(rules) != 6 {
+		t.Fatalf("rules count: got %d, want 6", len(rules))
 	}
 	assertNoGeoMatchEntries(t, rules)
-	assertMapValue(t, rules[2], "domain_suffix", []string{"ads.example.com"})
-	assertMapValue(t, rules[3], "ip_cidr", []string{"203.0.113.0/24"})
-	assertMapValue(t, rules[4], "rule_set", []string{"geoip-cn", "geosite-category-ads-all"})
-	assertMapValue(t, rules[4], "outbound", "block")
+	assertMapValue(t, rules[3], "domain_suffix", []string{"ads.example.com"})
+	assertMapValue(t, rules[4], "ip_cidr", []string{"203.0.113.0/24"})
+	assertMapValue(t, rules[5], "rule_set", []string{"geoip-cn", "geosite-category-ads-all"})
+	assertMapValue(t, rules[5], "outbound", "block")
 
 	// Definitions are sorted by tag: geoip-cn before geosite-category-ads-all.
 	ruleSets := route["rule_set"].([]M)
@@ -933,17 +1039,17 @@ func TestBuildConfig_GeoCustomRouteRules(t *testing.T) {
 	route := cfg["route"].(M)
 	rules := route["rules"].([]M)
 
-	// AND semantics: one plain branch (domain + domain_suffix + ip_cidr) +
+	// AND semantics: sniff + one plain branch (domain + domain_suffix + ip_cidr) +
 	// one merged rule_set branch + 2 private-IP blocks.
-	if len(rules) != 4 {
-		t.Fatalf("rules count: got %d, want 4", len(rules))
+	if len(rules) != 5 {
+		t.Fatalf("rules count: got %d, want 5", len(rules))
 	}
 	assertNoGeoMatchEntries(t, rules)
-	assertMapValue(t, rules[0], "domain", []string{"full.example.com"})
-	assertMapValue(t, rules[0], "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rules[0], "ip_cidr", []string{"1.1.1.0/24"})
-	assertMapValue(t, rules[1], "rule_set", []string{"geosite-netflix", "geoip-us"})
-	assertMapValue(t, rules[1], "outbound", "direct")
+	assertMapValue(t, rules[1], "domain", []string{"full.example.com"})
+	assertMapValue(t, rules[1], "domain_suffix", []string{"example.org"})
+	assertMapValue(t, rules[1], "ip_cidr", []string{"1.1.1.0/24"})
+	assertMapValue(t, rules[2], "rule_set", []string{"geosite-netflix", "geoip-us"})
+	assertMapValue(t, rules[2], "outbound", "direct")
 
 	ruleSets := route["rule_set"].([]M)
 	if len(ruleSets) != 2 {
@@ -1020,14 +1126,14 @@ func TestBuildRoutes_GeoCaseInsensitiveAndEmptyCode(t *testing.T) {
 	}, nil, nil)
 	rules := route["rules"].([]M)
 
-	// 2 private-IP blocks + domain_suffix + rule_set (empty codes skipped)
-	if len(rules) != 4 {
-		t.Fatalf("rules count: got %d, want 4", len(rules))
+	// sniff + 2 private-IP blocks + domain_suffix + rule_set (empty codes skipped)
+	if len(rules) != 5 {
+		t.Fatalf("rules count: got %d, want 5", len(rules))
 	}
 	assertNoGeoMatchEntries(t, rules)
-	assertMapValue(t, rules[2], "domain_suffix", []string{"plain.example.com"})
-	assertMapValue(t, rules[3], "rule_set", []string{"geoip-cn", "geosite-category-ads-all"})
-	assertMapValue(t, rules[3], "outbound", "direct")
+	assertMapValue(t, rules[3], "domain_suffix", []string{"plain.example.com"})
+	assertMapValue(t, rules[4], "rule_set", []string{"geoip-cn", "geosite-category-ads-all"})
+	assertMapValue(t, rules[4], "outbound", "direct")
 }
 
 func TestBuildConfig_NoGeoRoutesNoRuleSet(t *testing.T) {
@@ -1283,12 +1389,12 @@ func TestBuildRoutes_CustomRuleNetworksLowercased(t *testing.T) {
 		Action: model.RouteAction{Type: "direct"},
 	}}, nil)
 	compiled, ok := rules["rules"].([]M)
-	if !ok || len(compiled) < 1 {
-		t.Fatalf("compiled rules = %#v, want at least one rule", rules["rules"])
+	if !ok || len(compiled) < 2 {
+		t.Fatalf("compiled rules = %#v, want at least two rules", rules["rules"])
 	}
-	networks, ok := compiled[0]["network"].([]string)
+	networks, ok := compiled[1]["network"].([]string)
 	if !ok {
-		t.Fatalf("network = %#v, want []string", compiled[0]["network"])
+		t.Fatalf("network = %#v, want []string", compiled[1]["network"])
 	}
 	if len(networks) != 2 || networks[0] != "tcp" || networks[1] != "udp" {
 		t.Fatalf("network = %v, want [tcp udp]", networks)
@@ -1610,13 +1716,13 @@ func TestBuildRoutesWithFinalSkipsUnknownProxyTag(t *testing.T) {
 		{ID: 8, Match: []string{"empty-value.example"}, Action: "proxy"},
 	}
 
-	route := buildRoutesWithFinal(routes, nil, nil, "custom-up", tags, newDNSUnlockCollector(""))
+	route := buildRoutesWithFinal(routes, nil, nil, "custom-up", tags, newDNSUnlockCollector(""), false, false)
 	assertMapValue(t, route, "final", "custom-up")
 
 	rules := route["rules"].([]M)
-	// Two SSRF blocks plus the seven rules that were not skipped.
-	if len(rules) != 9 {
-		t.Fatalf("rules count = %d, want 9 (2 SSRF + 7 compiled): %v", len(rules), rules)
+	// Sniff plus two SSRF blocks plus the seven rules that were not skipped.
+	if len(rules) != 10 {
+		t.Fatalf("rules count = %d, want 10 (sniff + 2 SSRF + 7 compiled): %v", len(rules), rules)
 	}
 
 	byDomain := make(map[string]string, len(rules))
