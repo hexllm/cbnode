@@ -49,6 +49,8 @@ const (
 	ActionLogs       = "logs"
 	ActionProbe      = "probe"
 	ActionTestExit   = "test_exit"
+	ActionRouteTest  = "route_test"
+	ActionUnlockTest = "unlock_test"
 	ActionSysUpgrade = "sys_upgrade"
 	ActionUpgrade    = "upgrade"
 	ActionReboot     = "reboot"
@@ -77,6 +79,8 @@ var agentOpRegistry = map[string]agentOpSpec{
 	ActionLogs:       {15 * time.Second, false, (*AgentOps).runLogs},
 	ActionProbe:      {15 * time.Second, false, (*AgentOps).runProbe},
 	ActionTestExit:   {15 * time.Second, false, (*AgentOps).runTestExit},
+	ActionRouteTest:  {20 * time.Second, false, (*AgentOps).runRouteTest},
+	ActionUnlockTest: {unlockTestTimeout, false, (*AgentOps).runUnlockTest},
 	ActionSysUpgrade: {10 * time.Minute, true, (*AgentOps).runSysUpgrade},
 	ActionUpgrade:    {120 * time.Second, true, (*AgentOps).runUpgrade},
 	ActionReboot:     {30 * time.Second, true, (*AgentOps).runReboot},
@@ -138,6 +142,11 @@ type AgentOps struct {
 	// testExit runs a protocol-level exit connectivity test in a throwaway
 	// sing-box instance. Injectable so unit tests never open real sockets.
 	testExit func(ctx context.Context, outbound model.OutboundConfig, target string) singbox.ExitTestResult
+
+	// routeTest matches a target against one running node's effective route.
+	// The orchestrator installs the production implementation; nil means this
+	// AgentOps cannot serve route_test (unit tests replace it).
+	routeTest func(nodeID int, target string) (singbox.RouteTestResult, error)
 
 	// maintenance is the single-machine lock shared by the long-running /
 	// interrupting actions (sys_upgrade, upgrade, reboot, uninstall).
