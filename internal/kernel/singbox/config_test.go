@@ -534,9 +534,21 @@ func TestBuildRoutes_BothProtocolBlocksOrder(t *testing.T) {
 	assertSniffRule(t, rules[0], []string{"tls", "http", "quic", "bittorrent", "stun", "dtls"})
 	assertProtocolRejectRule(t, rules[1], []string{"bittorrent"})
 	assertProtocolRejectRule(t, rules[2], []string{"stun", "dtls"})
-	// Business rules follow the two reject rules.
-	assertMapValue(t, rules[3], "domain_suffix", []string{"business.example"})
-	assertMapValue(t, rules[3], "outbound", "direct")
+
+	// Business rules follow the two reject rules. The built-in SSRF blocks sit
+	// between them and panel routes, so locate the panel rule by content.
+	var business M
+	for _, rule := range rules[3:] {
+		suffixes, ok := rule["domain_suffix"].([]string)
+		if ok && slices.Contains(suffixes, "business.example") {
+			business = rule
+			break
+		}
+	}
+	if business == nil {
+		t.Fatalf("panel business rule not found after protocol reject rules: %#v", rules)
+	}
+	assertMapValue(t, business, "outbound", "direct")
 }
 
 // No panel/custom routes still yields sniff plus the enabled protocol blocks.
