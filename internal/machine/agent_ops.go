@@ -50,6 +50,7 @@ const (
 	ActionProbe      = "probe"
 	ActionTestExit   = "test_exit"
 	ActionRouteTest  = "route_test"
+	ActionUnlockTest = "unlock_test"
 	ActionSysUpgrade = "sys_upgrade"
 	ActionUpgrade    = "upgrade"
 	ActionReboot     = "reboot"
@@ -79,6 +80,7 @@ var agentOpRegistry = map[string]agentOpSpec{
 	ActionProbe:      {15 * time.Second, false, (*AgentOps).runProbe},
 	ActionTestExit:   {15 * time.Second, false, (*AgentOps).runTestExit},
 	ActionRouteTest:  {20 * time.Second, false, (*AgentOps).runRouteTest},
+	ActionUnlockTest: {unlockTestTimeout, false, (*AgentOps).runUnlockTest},
 	ActionSysUpgrade: {10 * time.Minute, true, (*AgentOps).runSysUpgrade},
 	ActionUpgrade:    {120 * time.Second, true, (*AgentOps).runUpgrade},
 	ActionReboot:     {30 * time.Second, true, (*AgentOps).runReboot},
