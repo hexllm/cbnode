@@ -207,6 +207,22 @@ func (s *Service) registerTrackerSinks() {
 	s.kernel.SetTrafficResetSink(s.tracker.ResetTrafficBaseline)
 }
 
+// LastConfig returns the node spec most recently applied by this service. The
+// returned pointer is read-only for callers: the service replaces the pointer
+// when a new snapshot is applied and never mutates an applied spec in place.
+func (s *Service) LastConfig() *model.NodeSpec {
+	s.metricsMu.RLock()
+	defer s.metricsMu.RUnlock()
+	return s.lastConfig
+}
+
+// KernelConfig returns this node's kernel configuration. Machine nodes carry
+// an isolated config dir, so route tests must use the service's copy rather
+// than the machine-level config to resolve rule-set/cache paths correctly.
+func (s *Service) KernelConfig() config.KernelConfig {
+	return s.cfg.Kernel
+}
+
 func (s *Service) Run(ctx context.Context) error {
 	// Start cert manager (handles auto-TLS or manual cert verification). A
 	// local failure is deferred instead of fatal: the panel bootstrap may carry

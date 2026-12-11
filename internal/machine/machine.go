@@ -41,6 +41,10 @@ type nodeHandle struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	mailbox *controlplane.NodeMailbox
+	// svc is the running node service. It is set before the handle is
+	// published and never replaced, so route_test can read the applied
+	// NodeSpec/kernel config without copying service state.
+	svc *service.Service
 	// status is registered by the service after preparing its initial snapshot
 	// and is guarded by eventsMu along with the mux slot it owns.
 	status chan<- controlplane.StatusChange
@@ -240,6 +244,16 @@ func (o *Orchestrator) publishNode(ctx context.Context, nodeID int, h *nodeHandl
 	return true
 }
 
+// canPublishNode reports whether startNode may still build a service. It
+// mirrors publishNode's guards so a node discovered while the orchestrator is
+// stopping does not even create its per-node panel client; publishNode still
+// performs the authoritative check after the service exists.
+func (o *Orchestrator) canPublishNode(ctx context.Context, nodeID int) bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return !o.stopping && ctx.Err() == nil && o.nodes[nodeID] == nil
+}
+
 func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	nodeCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -253,8 +267,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 		cancel()
 		return
 	}
-
-	if !o.publishNode(nodeCtx, mn.ID, h) {
+	if !o.canPublishNode(nodeCtx, mn.ID) {
 		cancel()
 		return
 	}
@@ -276,7 +289,14 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	}
 
 	cp := controlplane.NewMachinePanelControlPlane(perNodeClient, nodeCfg.Kernel, push, mb, registerStatus)
-	svc := service.NewWithControlPlane(nodeCfg, cp)
+	h.svc = service.NewWithControlPlane(nodeCfg, cp)
+
+	// Publish only after the service exists so a route_test for a freshly
+	// discovered node either sees the complete handle or reports unknown node.
+	if !o.publishNode(nodeCtx, mn.ID, h) {
+		cancel()
+		return
+	}
 
 	nlog.Core().Info(fmt.Sprintf("machine: starting node %d (%s/%s)",
 		mn.ID, mn.Type, mn.Name))
@@ -293,7 +313,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 		if nodeCtx.Err() != nil {
 			return
 		}
-		if err := svc.Run(nodeCtx); err != nil {
+		if err := h.svc.Run(nodeCtx); err != nil {
 			nlog.Core().Error("machine node exited with error",
 				"node_id", mn.ID, "error", err)
 		}
@@ -464,6 +484,7 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 	// Stop nodes WITHOUT tearing down the shared WS: uninstall/reboot must
 	// still be able to flush their terminal agent.ack before requestExit.
 	ops.stopNodes = o.stopNodesOnly
+	ops.routeTest = o.routeTestForNode
 	ops.certDirs = func() []string {
 		dirs := []string{o.cfg.Cert.CertDir}
 		if matches, err := filepath.Glob(filepath.Join(o.cfg.Kernel.ConfigDir, "node-*", "certs")); err == nil {
