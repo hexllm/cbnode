@@ -2,14 +2,12 @@ package singbox
 
 import (
 	"encoding/base64"
-	"fmt"
 	"net/netip"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/go-viper/mapstructure/v2"
 	"github.com/hexllm/cbnode/internal/config"
 	"github.com/hexllm/cbnode/internal/kernel"
 	"github.com/hexllm/cbnode/internal/model"
@@ -1210,11 +1208,9 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 		if tls := buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
 		}
-	} else if nc.TLS == 2 {
-		base["tls"] = buildRealityConfig(nc)
 	}
 
-	// If still no TLS/Reality but cert paths exist, enable TLS (panel may omit tls=1).
+	// If still no TLS but cert paths exist, enable TLS (panel may omit tls=1).
 	if _, ok := base["tls"]; !ok {
 		if tls := buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
@@ -1222,7 +1218,7 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 	}
 
 	if base["tls"] == nil {
-		nlog.Core().Warn("trojan inbound has no TLS (no certificate paths and no Reality); sing-box may refuse to start until cert_mode provides cert/key or Reality is configured")
+		nlog.Core().Warn("trojan inbound has no TLS (no certificate paths); sing-box may refuse to start until cert_mode provides cert/key")
 	}
 
 	return base
@@ -1368,72 +1364,6 @@ func buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
 	t["key"] = []string{string(tc.KeyPEM)}
 
 	return t
-}
-
-func buildRealityConfig(nc *model.NodeSpec) M {
-	tls := M{"enabled": true}
-	if nc.TLSSettings == nil {
-		return tls
-	}
-
-	reality := M{"enabled": true}
-	var settings struct {
-		PrivateKey string `mapstructure:"private_key"`
-		ShortID    any    `mapstructure:"short_id"`
-		Dest       string `mapstructure:"dest"`
-		ServerName string `mapstructure:"server_name"`
-		ServerPort int    `mapstructure:"server_port"`
-	}
-
-	decoderConfig := &mapstructure.DecoderConfig{
-		Metadata:         nil,
-		Result:           &settings,
-		WeaklyTypedInput: true,
-	}
-	decoder, _ := mapstructure.NewDecoder(decoderConfig)
-	_ = decoder.Decode(nc.TLSSettings)
-
-	if settings.PrivateKey != "" {
-		reality["private_key"] = settings.PrivateKey
-	}
-
-	switch v := settings.ShortID.(type) {
-	case string:
-		reality["short_id"] = []string{v}
-	case []any:
-		ids := make([]string, 0, len(v))
-		for _, item := range v {
-			ids = append(ids, fmt.Sprintf("%v", item))
-		}
-		reality["short_id"] = ids
-	case []string:
-		reality["short_id"] = v
-	}
-
-	dest := strings.TrimSpace(settings.Dest)
-	if dest == "" {
-		dest = strings.TrimSpace(settings.ServerName)
-	}
-
-	if dest != "" {
-		fallbackPort := settings.ServerPort
-		if fallbackPort <= 0 {
-			fallbackPort = 443
-		}
-		host, port, err := model.ParseRealityDest(dest, fallbackPort)
-		if err != nil {
-			nlog.Core().Warn("reality: invalid handshake dest, omitting handshake", "error", err)
-		} else {
-			reality["handshake"] = M{"server": host, "server_port": port}
-		}
-	}
-
-	if settings.ServerName != "" {
-		tls["server_name"] = settings.ServerName
-	}
-
-	tls["reality"] = reality
-	return tls
 }
 
 func applyMultiplex(base M, nc *model.NodeSpec) {

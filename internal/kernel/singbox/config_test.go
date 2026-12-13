@@ -239,31 +239,6 @@ func TestBuildInbound_Trojan_WithHTTPUpgrade(t *testing.T) {
 
 // --- Trojan ---
 
-func TestBuildInbound_Trojan_Reality(t *testing.T) {
-	nc := &panel.NodeConfig{
-		Protocol:   "trojan",
-		ServerPort: 443,
-		TLS:        2,
-		TLSSettings: map[string]interface{}{
-			"private_key": "test-private-key",
-			"dest":        "gateway.example.com:8443",
-			"server_name": "cdn.example.com",
-		},
-	}
-	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	tls := inbound["tls"].(M)
-	assertMapValue(t, tls, "enabled", true)
-	assertMapValue(t, tls, "server_name", "cdn.example.com")
-
-	reality := tls["reality"].(M)
-	assertMapValue(t, reality, "enabled", true)
-	assertMapValue(t, reality, "private_key", "test-private-key")
-
-	handshake := reality["handshake"].(M)
-	assertMapValue(t, handshake, "server", "gateway.example.com")
-	assertMapValue(t, handshake, "server_port", 8443)
-}
-
 func TestBuildInbound_Trojan_NoTLS(t *testing.T) {
 	nc := &panel.NodeConfig{
 		Protocol:   "trojan",
@@ -271,7 +246,7 @@ func TestBuildInbound_Trojan_NoTLS(t *testing.T) {
 		TLS:        0,
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	// Without certificate paths there is no TLS layer; sing-box trojan needs certs or Reality.
+	// Without certificate paths there is no TLS layer; sing-box trojan needs certs.
 	if _, exists := inbound["tls"]; exists {
 		t.Fatal("expected no tls when cert paths are empty and tls=0")
 	}
@@ -287,25 +262,6 @@ func TestBuildInbound_Trojan_WithTLS(t *testing.T) {
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
 	tls := inbound["tls"].(M)
 	assertMapValue(t, tls, "enabled", true)
-}
-
-func TestBuildInbound_Trojan_Reality_ShortIDArray(t *testing.T) {
-	nc := &panel.NodeConfig{
-		Protocol:   "trojan",
-		ServerPort: 443,
-		TLS:        2,
-		TLSSettings: map[string]interface{}{
-			"private_key": "pk",
-			"short_id":    []interface{}{"id1", "id2"},
-			"dest":        "example.com",
-		},
-	}
-	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	reality := inbound["tls"].(M)["reality"].(M)
-	ids := reality["short_id"].([]string)
-	if len(ids) != 2 {
-		t.Errorf("short_id: got %d entries, want 2", len(ids))
-	}
 }
 
 // --- AnyTLS ---
@@ -1639,54 +1595,6 @@ func TestNormalizeOutboundSettingsDeterministic(t *testing.T) {
 		if port, ok := got["server_port"].(int); !ok || port != 1080 {
 			t.Fatalf("iteration %d server_port = %#v, want canonical value 1080", i, got["server_port"])
 		}
-	}
-}
-
-func TestBuildRealityConfig_IPv6Dest(t *testing.T) {
-	tests := []struct {
-		name       string
-		dest       string
-		serverPort int
-		wantServer string
-		wantPort   int
-		wantNoHS   bool
-	}{
-		{name: "bare IPv6 default port", dest: "2001:db8::1", wantServer: "2001:db8::1", wantPort: 443},
-		{name: "bare IPv6 settings port", dest: "2001:db8::1", serverPort: 8443, wantServer: "2001:db8::1", wantPort: 8443},
-		{name: "bracketed IPv6 with port", dest: "[2001:db8::1]:8443", wantServer: "2001:db8::1", wantPort: 8443},
-		{name: "bracketed IPv6 without port", dest: "[2001:db8::1]", wantServer: "2001:db8::1", wantPort: 443},
-		{name: "invalid multi colon", dest: "bad::dest::x", wantNoHS: true},
-		{name: "invalid port", dest: "example.com:70000", wantNoHS: true},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			settings := map[string]any{
-				"private_key": "test-private-key",
-				"dest":        tc.dest,
-			}
-			if tc.serverPort != 0 {
-				settings["server_port"] = tc.serverPort
-			}
-			tls := buildRealityConfig(&model.NodeSpec{TLSSettings: settings})
-			reality, ok := tls["reality"].(M)
-			if !ok {
-				t.Fatalf("reality missing from tls: %#v", tls)
-			}
-			handshake, exists := reality["handshake"]
-			if tc.wantNoHS {
-				if exists {
-					t.Fatalf("invalid dest %q produced handshake: %#v", tc.dest, handshake)
-				}
-				return
-			}
-			hs, ok := handshake.(M)
-			if !ok {
-				t.Fatalf("handshake = %#v, want map", handshake)
-			}
-			assertMapValue(t, hs, "server", tc.wantServer)
-			assertMapValue(t, hs, "server_port", tc.wantPort)
-		})
 	}
 }
 

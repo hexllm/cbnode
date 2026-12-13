@@ -10,7 +10,6 @@ import (
 	"io"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -739,7 +738,11 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 // startKernel starts (or restarts) the kernel with the given config/users.
 // Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
-	// Fail closed: anytls and non-Reality trojan terminate TLS locally unless
+	if nc != nil && nc.TLS != 0 && nc.TLS != 1 {
+		nlog.Core().Error("refusing to start kernel: unsupported tls mode", "tls", nc.TLS)
+		return false
+	}
+	// Fail closed: anytls and trojan terminate TLS locally unless
 	// cert_mode is explicitly "none". Starting without materialized cert/key
 	// would silently downgrade the inbound to plaintext.
 	if requiresLocalTLS(nc) && !s.cert.TLSCert().HasCert() {
@@ -1369,7 +1372,7 @@ func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model
 // requiresLocalTLS reports whether the protocol terminates TLS locally and
 // therefore cannot start without a loaded certificate. Trojan may delegate TLS
 // to an upstream CDN/nginx, which is only allowed with an explicit
-// cert_mode == "none"; Reality uses its own key pair.
+// cert_mode == "none".
 func requiresLocalTLS(spec *model.NodeSpec) bool {
 	if spec == nil {
 		return false
@@ -1378,9 +1381,6 @@ func requiresLocalTLS(spec *model.NodeSpec) bool {
 	case "anytls":
 		return true
 	case "trojan":
-		if spec.TLS == 2 {
-			return false
-		}
 		// Trojan may terminate TLS upstream (CDN/Nginx) when panel omits
 		// cert_config or explicitly sets cert_mode to empty/"none".
 		if spec.CertConfig == nil {
@@ -1402,25 +1402,21 @@ func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert) error {
 	case "anytls":
 		needsCert = true
 	case "trojan":
-		if spec.TLS != 2 {
-			// Trojan may terminate TLS upstream (CDN/Nginx) when panel omits
-			// cert_config or leaves cert_mode empty/"none".
-			mode := ""
-			if spec.CertConfig != nil {
-				mode = strings.ToLower(strings.TrimSpace(spec.CertConfig.CertMode))
-			}
-			if mode != "" && mode != "none" {
-				needsCert = true
-			}
+		if spec.TLS != 0 && spec.TLS != 1 {
+			return fmt.Errorf("unsupported tls mode %d", spec.TLS)
+		}
+		// Trojan may terminate TLS upstream (CDN/Nginx) when panel omits
+		// cert_config or leaves cert_mode empty/"none".
+		mode := ""
+		if spec.CertConfig != nil {
+			mode = strings.ToLower(strings.TrimSpace(spec.CertConfig.CertMode))
+		}
+		if mode != "" && mode != "none" {
+			needsCert = true
 		}
 	}
 	if needsCert && !hasUsableTLSConfig(spec, tls) {
 		return fmt.Errorf("protocol %q requires TLS certificate files", spec.Protocol)
-	}
-	if spec.TLS == 2 {
-		if err := validateRealityRequirements(spec); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -1463,50 +1459,6 @@ func validateRuntimeCertConfig(spec *model.NodeSpec) error {
 	}
 	if _, ok := dnsproviders.Get(provider); !ok {
 		return fmt.Errorf("unsupported cert_config.dns_provider %q (supported: %s)", provider, strings.Join(dnsproviders.CanonicalNames(), ", "))
-	}
-	return nil
-}
-
-func validateRealityRequirements(spec *model.NodeSpec) error {
-	if spec.TLSSettings == nil {
-		return fmt.Errorf("reality tls requires tls_settings")
-	}
-	privateKey := strings.TrimSpace(stringValue(spec.TLSSettings["private_key"]))
-	serverName := strings.TrimSpace(stringValue(spec.TLSSettings["server_name"]))
-	dest := strings.TrimSpace(stringValue(spec.TLSSettings["dest"]))
-	if privateKey == "" {
-		return fmt.Errorf("reality tls requires tls_settings.private_key")
-	}
-	if serverName == "" && dest == "" {
-		return fmt.Errorf("reality tls requires tls_settings.server_name or tls_settings.dest")
-	}
-	if dest != "" {
-		fallbackPort := 443
-		switch value := spec.TLSSettings["server_port"].(type) {
-		case int:
-			if value > 0 {
-				fallbackPort = value
-			}
-		case int32:
-			if value > 0 {
-				fallbackPort = int(value)
-			}
-		case int64:
-			if value > 0 {
-				fallbackPort = int(value)
-			}
-		case float64:
-			if value == float64(int(value)) && value > 0 {
-				fallbackPort = int(value)
-			}
-		case string:
-			if port, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && port > 0 {
-				fallbackPort = port
-			}
-		}
-		if _, _, err := model.ParseRealityDest(dest, fallbackPort); err != nil {
-			return fmt.Errorf("tls_settings.dest is invalid: %w", err)
-		}
 	}
 	return nil
 }

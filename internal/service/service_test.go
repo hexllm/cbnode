@@ -303,22 +303,7 @@ func TestValidateNodeRuntimeAllowsSelfManagedTLSBeforeFilesExist(t *testing.T) {
 	}
 }
 
-func TestValidateNodeRuntimeAllowsSingboxRealityWithRequiredFields(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
-		Protocol: "trojan",
-		TLS:      2,
-		TLSSettings: map[string]any{
-			"private_key": "test-key",
-			"server_name": "example.com",
-		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
-	if err != nil {
-		t.Fatalf("expected sing-box reality validation to pass, got %v", err)
-	}
-}
-
-func TestValidateNodeRuntimeRejectsRealityWithoutTLSSettings(t *testing.T) {
+func TestValidateNodeRuntimeRejectsUnsupportedTLSMode(t *testing.T) {
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
 	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
 		Protocol: "trojan",
@@ -327,41 +312,7 @@ func TestValidateNodeRuntimeRejectsRealityWithoutTLSSettings(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if got := err.Error(); got != "reality tls requires tls_settings" {
-		t.Fatalf("unexpected error: %v", got)
-	}
-}
-
-func TestValidateNodeRuntimeRejectsRealityWithoutPrivateKey(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
-		Protocol: "trojan",
-		TLS:      2,
-		TLSSettings: map[string]any{
-			"server_name": "example.com",
-		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if got := err.Error(); got != "reality tls requires tls_settings.private_key" {
-		t.Fatalf("unexpected error: %v", got)
-	}
-}
-
-func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
-		Protocol: "trojan",
-		TLS:      2,
-		TLSSettings: map[string]any{
-			"private_key": "test-key",
-		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if got := err.Error(); got != "reality tls requires tls_settings.server_name or tls_settings.dest" {
+	if got := err.Error(); got != "unsupported tls mode 2" {
 		t.Fatalf("unexpected error: %v", got)
 	}
 }
@@ -1406,41 +1357,6 @@ func TestRunFailsWithoutConfigWhenCertInvalid(t *testing.T) {
 			t.Fatal("Run entered the no-config snapshot wait despite the cert start failure")
 		}
 	})
-}
-
-func TestValidateRealityRequirementsRejectsInvalidDest(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
-		Protocol: "trojan",
-		TLS:      2,
-		TLSSettings: map[string]any{
-			"private_key": "test-key",
-			"server_name": "example.com",
-			"dest":        "bad::dest::x",
-		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
-	if err == nil {
-		t.Fatal("expected invalid reality dest to be rejected")
-	}
-	if !strings.Contains(err.Error(), "tls_settings.dest") {
-		t.Fatalf("error %q does not identify tls_settings.dest", err)
-	}
-}
-
-func TestValidateRealityRequirementsAcceptsIPv6Dest(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
-		Protocol: "trojan",
-		TLS:      2,
-		TLSSettings: map[string]any{
-			"private_key": "test-key",
-			"server_name": "example.com",
-			"dest":        "[2001:db8::1]:8443",
-		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
-	if err != nil {
-		t.Fatalf("expected IPv6 reality dest to pass validation, got %v", err)
-	}
 }
 
 // scriptedReportSink returns errors in call order and records every payload.

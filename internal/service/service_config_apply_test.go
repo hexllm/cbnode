@@ -883,9 +883,9 @@ func TestStartKernelRejectsMissingTLSCert(t *testing.T) {
 	if !s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 1, CertConfig: &config.CertConfig{CertMode: "none"}}, users) {
 		t.Fatal("trojan with explicit cert_mode none must be allowed to start")
 	}
-	// Reality does not use the local cert material.
-	if !s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 2}, users) {
-		t.Fatal("trojan Reality must not require a local certificate")
+	// tls=2 is no longer supported; it must fail closed.
+	if s.startKernel(&model.NodeSpec{Protocol: "trojan", TLS: 2}, users) {
+		t.Fatal("trojan tls=2 must not start")
 	}
 }
 
