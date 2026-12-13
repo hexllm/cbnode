@@ -55,6 +55,7 @@ const (
 	ActionUpgrade    = "upgrade"
 	ActionReboot     = "reboot"
 	ActionUninstall  = "uninstall"
+	ActionTCPTune    = "tcp_tune"
 )
 
 // AgentOpRequest is one panel → machine agent.op request.
@@ -85,6 +86,7 @@ var agentOpRegistry = map[string]agentOpSpec{
 	ActionUpgrade:    {120 * time.Second, true, (*AgentOps).runUpgrade},
 	ActionReboot:     {30 * time.Second, true, (*AgentOps).runReboot},
 	ActionUninstall:  {60 * time.Second, true, (*AgentOps).runUninstall},
+	ActionTCPTune:    {30 * time.Second, true, (*AgentOps).runTCPTune},
 }
 
 // AgentOps executes the whitelisted agent.op actions received over the machine
@@ -127,6 +129,11 @@ type AgentOps struct {
 	// Hardcoded uninstall whitelist paths (injectable for tests only).
 	servicePath string
 	etcDir      string
+
+	// tcp_tune paths (injectable for tests only).
+	sysctlDir        string
+	modulesLoadDir   string
+	tcpTuneStatePath string
 
 	// pendingUpgradePath is where a replaced binary records the target version
 	// until the restarted process can confirm it (empty means the production
@@ -200,6 +207,10 @@ func NewAgentOps(ws *panel.WSClient, currentVersion string) *AgentOps {
 
 		servicePath: "/etc/systemd/system/cbnode.service",
 		etcDir:      "/etc/cbnode",
+
+		sysctlDir:        "/etc/sysctl.d",
+		modulesLoadDir:   "/etc/modules-load.d",
+		tcpTuneStatePath: "/etc/cbnode/tcp-tune.json",
 
 		pendingUpgradePath: defaultPendingUpgradePath,
 
