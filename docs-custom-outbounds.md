@@ -50,8 +50,6 @@ The node runs a single sing-box kernel. Supported outbound protocols:
 | socks | ✅ |
 | http | ✅ |
 | wireguard | ❌ removed in sing-box 1.14 (use `custom_config` endpoints) |
-| tuic | ✅ |
-| hysteria2 | ✅ |
 | anytls | ✅ |
 | snell | ✅ |
 | fallback | ✅ cbnode primary/backup group (see below) |

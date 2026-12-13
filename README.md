@@ -34,7 +34,7 @@ always `singbox`.
   hot reload (see below)
 - **Custom outbounds**: panel-managed chain proxies — `shadowsocks` / `trojan` /
   `anytls` / `snell` verified against sing-box options, plus vmess, socks,
-  http, tuic, hysteria2; node-level `default_outbound` (`route.final`) and
+  http; node-level `default_outbound` (`route.final`) and
   `fallback` / `urltest` outbound groups
 - **Remote operations**: unified `agent.op` whitelist (`sysinfo` / `logs` /
   `probe` / `test_exit` / `sys_upgrade` / `upgrade` / `reboot` / `uninstall`) over the machine

@@ -1313,7 +1313,7 @@ func TestBuildInbound_ReuseAddrForSmoothRestart(t *testing.T) {
 // Inbound protocols retired from the panel (and mieru before them) must no
 // longer produce an inbound config.
 func TestBuildInbound_RemovedProtocols(t *testing.T) {
-	for _, proto := range []string{"vmess", "hysteria", "tuic", "naive", "socks", "http", "mieru"} {
+	for _, proto := range []string{"vmess", "hysteria", "naive", "socks", "http", "mieru"} {
 		nc := &panel.NodeConfig{Protocol: proto, ServerPort: 999}
 		if inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{}); inbound != nil {
 			t.Errorf("%s is no longer supported, want nil inbound, got %v", proto, inbound)

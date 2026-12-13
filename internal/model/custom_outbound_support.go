@@ -9,8 +9,6 @@ func OutboundSupportMatrix() map[string]KernelOutboundSupport {
 				"shadowsocks",
 				"socks",
 				"http",
-				"tuic",
-				"hysteria2",
 				"anytls",
 				"snell",
 				GroupProtocolFallback,
