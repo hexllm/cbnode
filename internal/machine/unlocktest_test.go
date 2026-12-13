@@ -377,6 +377,27 @@ func TestUnlockTestResultJSONSerialization(t *testing.T) {
 	}
 }
 
+func TestUnlockValidateURLRejectsNonPublicRedirects(t *testing.T) {
+	for _, raw := range []string{
+		"http://127.0.0.1:1234/",
+		"http://10.0.0.1/",
+		"http://[::1]/",
+		"ftp://example.com/file",
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unlockValidateURL(u); err == nil {
+			t.Errorf("unlockValidateURL(%q) = nil, want error", raw)
+		}
+	}
+	u, _ := url.Parse("https://www.example.com/")
+	if err := unlockValidateURL(u); err != nil {
+		t.Fatalf("public redirect rejected: %v", err)
+	}
+}
+
 func TestUnlockTestPerServiceOutcomes(t *testing.T) {
 	cases := []struct {
 		name       string

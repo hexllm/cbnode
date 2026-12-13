@@ -33,7 +33,7 @@ always `singbox`.
 - **DNS unlock split** (`action = dns`) and **remote plain-text domain lists** with
   hot reload (see below)
 - **Custom outbounds**: panel-managed chain proxies — `shadowsocks` / `trojan` /
-  `anytls` / `snell` verified against sing-box options, plus vmess, vless, socks,
+  `anytls` / `snell` verified against sing-box options, plus vmess, socks,
   http, tuic, hysteria2; node-level `default_outbound` (`route.final`) and
   `fallback` / `urltest` outbound groups
 - **Remote operations**: unified `agent.op` whitelist (`sysinfo` / `logs` /

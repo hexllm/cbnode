@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -77,10 +79,12 @@ type Orchestrator struct {
 	inventoryWake     chan struct{} // coalesces sync.nodes wakeups to Run
 
 	// Shared WS session (nil client when WS is disabled), guarded by mu.
-	ws       *panel.WSClient
-	wsCancel context.CancelFunc
-	wsDone   chan struct{}
-	agentOps *AgentOps
+	ws               *panel.WSClient
+	wsCancel         context.CancelFunc
+	wsDone           chan struct{}
+	agentOps         *AgentOps
+	wsDownSince      time.Time     // zero while connected; set when the session drops
+	wsReconnectAfter time.Duration // re-handshake threshold while WS stays down
 
 	// upgradeAckMu serialises the pending-upgrade receipt. The status callback
 	// sends it asynchronously so WS setup never waits on the 2s ack timeout
@@ -149,6 +153,7 @@ func New(cfg *config.Config) *Orchestrator {
 	o.mailboxes = make(map[int]*controlplane.NodeMailbox)
 	o.statuses = make(map[int]chan<- controlplane.StatusChange)
 	o.nodeStopTimeout = defaultNodeStopTimeout
+	o.wsReconnectAfter = 5 * time.Minute
 	return o
 }
 
@@ -210,6 +215,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		case <-discoveryTicker.C:
 			// A transient handshake failure at startup must not pin the
 			// machine to REST-only forever: retry WS setup periodically.
+			o.resetStaleWS(ctx)
 			if o.getWS() == nil {
 				o.tryStartWS(ctx)
 			}
@@ -442,6 +448,24 @@ func (o *Orchestrator) getWS() *panel.WSClient {
 	return o.ws
 }
 
+func validateWSURL(panelURL, wsURL string) error {
+	parsed, err := url.Parse(wsURL)
+	if err != nil {
+		return fmt.Errorf("invalid ws_url: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if parsed.Host == "" {
+		return fmt.Errorf("ws_url has no host")
+	}
+	if scheme != "ws" && scheme != "wss" {
+		return fmt.Errorf("ws_url scheme %q is not ws/wss", parsed.Scheme)
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(panelURL)), "https://") && scheme != "wss" {
+		return fmt.Errorf("panel.url is https but ws_url scheme is %q", parsed.Scheme)
+	}
+	return nil
+}
+
 func (o *Orchestrator) tryStartWS(ctx context.Context) {
 	requestCtx, cancel := context.WithTimeout(ctx, machineRequestTimeout)
 	hs, err := o.client.HandshakeContext(requestCtx)
@@ -455,6 +479,10 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 	}
 	if !hs.WebSocket.Enabled || hs.WebSocket.WSURL == "" {
 		nlog.Core().Info("machine: ws disabled by panel, REST only")
+		return
+	}
+	if err := validateWSURL(o.cfg.Panel.URL, hs.WebSocket.WSURL); err != nil {
+		nlog.Core().Warn("machine: refusing insecure ws url, REST only", "error", err)
 		return
 	}
 
@@ -502,6 +530,7 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 		return
 	}
 	o.ws, o.wsCancel, o.wsDone, o.agentOps = ws, wsCancel, wsDone, ops
+	o.wsDownSince = time.Now()
 	o.mu.Unlock()
 
 	go func() {
@@ -597,12 +626,51 @@ func (o *Orchestrator) reportPendingUpgrade() {
 		return
 	}
 	if ack := ops.ReportPendingUpgrade(o.version); ack != nil {
-		ws.SendAgentAck(*ack, 2*time.Second)
+		if ws.SendAgentAck(*ack, 2*time.Second) {
+			if err := ops.ClearPendingUpgrade(); err != nil {
+				nlog.Core().Warn("agent: clear pending upgrade failed", "error", err)
+			}
+		}
 	}
 }
 
 // onWSStatus broadcasts WS connectivity changes to all registered nodes.
+// resetStaleWS drops a WS session that has stayed disconnected long enough
+// that its original handshake URL may be stale (panel domain/port moved).
+// WSClient.Run only reconnects the URL from the first handshake; without this,
+// a moved panel leaves the node REST-only until the process restarts.
+func (o *Orchestrator) resetStaleWS(ctx context.Context) {
+	o.mu.Lock()
+	ws, since := o.ws, o.wsDownSince
+	if ws == nil || since.IsZero() || o.wsReconnectAfter <= 0 || time.Since(since) < o.wsReconnectAfter {
+		o.mu.Unlock()
+		return
+	}
+	cancel, done := o.wsCancel, o.wsDone
+	o.ws, o.wsCancel, o.wsDone, o.agentOps = nil, nil, nil, nil
+	o.wsDownSince = time.Time{}
+	o.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	nlog.Core().Warn("machine: ws stayed disconnected; re-handshaking for a fresh url")
+}
+
 func (o *Orchestrator) onWSStatus(status panel.WSStatusChange) {
+	o.mu.Lock()
+	if status.Connected {
+		o.wsDownSince = time.Time{}
+	} else if o.wsDownSince.IsZero() {
+		o.wsDownSince = time.Now()
+	}
+	o.mu.Unlock()
 	if status.Connected {
 		// Do not block WS setup: this callback runs before the writer loop is
 		// started, and SendAgentAck waits up to 2s for that loop. The receipt

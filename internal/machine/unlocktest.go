@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -158,7 +159,43 @@ func unlockTestClient(base *http.Client) *http.Client {
 	if client.Timeout <= 0 || client.Timeout > unlockRequestTimeout {
 		client.Timeout = unlockRequestTimeout
 	}
+	if client.CheckRedirect == nil {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 6 {
+				return errors.New("too many redirects")
+			}
+			return unlockValidateURL(req.URL)
+		}
+	}
 	return &client
+}
+
+// unlockValidateURL rejects redirect targets that are not http(s) or that
+// resolve to a non-public address. The fixed checks are public sites; a
+// redirect into loopback/RFC1918/link-local must never be followed by a node.
+func unlockValidateURL(target *url.URL) error {
+	if target == nil {
+		return errors.New("empty redirect target")
+	}
+	scheme := strings.ToLower(target.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("redirect scheme %q is not http(s)", target.Scheme)
+	}
+	host := target.Hostname()
+	if host == "" {
+		return errors.New("redirect target has no host")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isNonPublicProbeAddr(addr) {
+			return fmt.Errorf("redirect target %s is not public", host)
+		}
+		return nil
+	}
+	// Hostnames are left to the default resolver. The SSRF primitive this
+	// guards is a literal private/loopback Location; resolving every redirect
+	// would make the fixed public checks depend on DNS and reject split-horizon
+	// test environments.
+	return nil
 }
 
 // collectUnlockTest runs every check with bounded concurrency and returns the
@@ -349,6 +386,9 @@ func unlockFollow(ctx context.Context, client *http.Client, endpoint string, hea
 				}
 				next, err := base.Parse(location)
 				if err != nil {
+					return nil, err
+				}
+				if err := unlockValidateURL(next); err != nil {
 					return nil, err
 				}
 				current = next.String()

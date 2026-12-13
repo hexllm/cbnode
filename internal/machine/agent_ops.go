@@ -1338,10 +1338,6 @@ func (a *AgentOps) ReportPendingUpgrade(currentVersion string) *panel.AgentAck {
 	if pending == nil || pending.TargetVersion == "" || pending.TargetVersion != currentVersion {
 		return nil
 	}
-	if err := ClearPendingUpgrade(a.pendingUpgradePath); err != nil {
-		nlog.Core().Warn("agent: clear pending upgrade failed", "error", err)
-		return nil
-	}
 	// The orchestrator sends this receipt directly (not through sendAck), so
 	// apply the same redaction here.
 	ack := maskAck(panel.AgentAck{
@@ -1352,7 +1348,14 @@ func (a *AgentOps) ReportPendingUpgrade(currentVersion string) *panel.AgentAck {
 		CurrentVersion: currentVersion,
 		TargetVersion:  pending.TargetVersion,
 	})
+	a.rememberAck(ack)
 	return &ack
+}
+
+// ClearPendingUpgrade removes the pending marker after the terminal ack has
+// actually been flushed to the panel.
+func (a *AgentOps) ClearPendingUpgrade() error {
+	return ClearPendingUpgrade(a.pendingUpgradePath)
 }
 
 // releaseAssetName matches the CI release artifact naming: cbnode-<goos>-<goarch>

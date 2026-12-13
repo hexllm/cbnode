@@ -591,17 +591,6 @@ var ssrfPrivateIPv6CIDRs = []string{
 	"ff00::/8", // multicast
 }
 
-func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any) M {
-	return buildRoutesUnlock(panelRoutes, customRules, custom, newDNSUnlockCollector(""))
-}
-
-// buildRoutesUnlock is buildRoutes plus the DNS unlock collector. It keeps the
-// historical direct final; node-level final selection lives in
-// buildRoutesWithFinal.
-func buildRoutesUnlock(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, unlock *dnsUnlockCollector) M {
-	return buildRoutesWithFinal(panelRoutes, customRules, custom, "", nil, unlock, false, false)
-}
-
 // buildRoutesWithFinal compiles the route section. The unconditional sniff rule
 // and the optional protocol reject rules are always emitted first, ahead of all
 // configured business rules. defaultOutbound is the panel's node-level

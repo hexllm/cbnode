@@ -41,6 +41,25 @@ func TestValidateNodeSpecRejectsSnellUnsafeRaw(t *testing.T) {
 	}
 }
 
+func TestValidateUserSpecs(t *testing.T) {
+	valid := []UserSpec{{ID: 1, UUID: "u1"}, {ID: 2, UUID: "u2"}}
+	if err := ValidateUserSpecs(valid); err != nil {
+		t.Fatalf("valid users rejected: %v", err)
+	}
+	for name, users := range map[string][]UserSpec{
+		"zero id":        {{ID: 0, UUID: "u"}},
+		"empty uuid":     {{ID: 1, UUID: ""}},
+		"duplicate id":   {{ID: 1, UUID: "u1"}, {ID: 1, UUID: "u2"}},
+		"duplicate uuid": {{ID: 1, UUID: "u"}, {ID: 2, UUID: "u"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateUserSpecs(users); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
 func TestValidateNodeSpecListenIP(t *testing.T) {
 	kcfg := config.KernelConfig{}
 	for _, ip := range []string{"", "0.0.0.0", "127.0.0.1", "::1", "2001:db8::1"} {

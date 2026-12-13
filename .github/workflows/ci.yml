@@ -62,7 +62,7 @@ jobs:
 
       - name: Build
         env:
-          VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
+          VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
         run: |
           if [ "${{ matrix.goarch }}" = "amd64" ]; then
             make build-linux

@@ -27,6 +27,10 @@ var testUsersPanel = []panel.User{
 
 var testUsers = model.UserSpecsFromPanel(testUsersPanel)
 
+func buildRoutesTest(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any) M {
+	return buildRoutesWithFinal(panelRoutes, customRules, custom, "", nil, newDNSUnlockCollector(""), false, false)
+}
+
 func testNodeSpec(nc *panel.NodeConfig) *model.NodeSpec { return model.NodeSpecFromPanel(nc) }
 
 func testRouteRules(r []panel.RouteRule) []model.RouteRule {
@@ -419,7 +423,7 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 // --- Routes ---
 
 func TestBuildRoutes_Default(t *testing.T) {
-	route := buildRoutes(nil, nil, nil)
+	route := buildRoutesTest(nil, nil, nil)
 	assertMapValue(t, route, "final", "direct")
 
 	rules := route["rules"].([]M)
@@ -542,7 +546,7 @@ func TestBuildRoutes_WithCustomRules(t *testing.T) {
 		{ID: 2, Match: []string{"10.0.0.0/8"}, Action: "block"},
 		{ID: 3, Match: []string{"allowed.com"}, Action: "direct"},
 	}
-	route := buildRoutes(testRouteRules(rules), nil, nil)
+	route := buildRoutesTest(testRouteRules(rules), nil, nil)
 	allRules := route["rules"].([]M)
 
 	if len(allRules) != 6 {
@@ -567,7 +571,7 @@ func TestBuildRoutes_MultiMatch(t *testing.T) {
 		{ID: 1, Match: []string{"*.evil.com", "bad.org", "192.168.1.0/24"}, Action: "block"},
 		{ID: 2, Match: []string{"*.bypass.com"}, Action: "direct"},
 	}
-	route := buildRoutes(testRouteRules(rules), nil, nil)
+	route := buildRoutesTest(testRouteRules(rules), nil, nil)
 	allRules := route["rules"].([]M)
 
 	// sniff + 2 default private-IP rules + 1 domain rule + 1 CIDR rule + 1 domain rule = 6
@@ -613,7 +617,7 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 			Action: model.RouteAction{Type: "direct"},
 		},
 	}
-	route := buildRoutes(nil, customRules, nil)
+	route := buildRoutesTest(nil, customRules, nil)
 	allRules := route["rules"].([]M)
 	// ONE combined AND rule (all match fields merged) + sniff + 2 front SSRF blocks.
 	if len(allRules) != 4 {
@@ -678,7 +682,7 @@ func TestBuildRoutes_CustomRuleFieldsAreAND(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			route := buildRoutes(nil, []model.CustomRouteRule{{
+			route := buildRoutesTest(nil, []model.CustomRouteRule{{
 				Match:  tc.match,
 				Action: model.RouteAction{Type: "route", Target: "proxy-out"},
 			}}, nil)
@@ -700,7 +704,7 @@ func TestBuildRoutes_CustomRuleFieldsAreAND(t *testing.T) {
 // Plain entries mixed with geosite:/geoip: keep same-kind lists merged, and
 // every emitted sub-rule still carries the cross-field AND conditions.
 func TestBuildRoutes_CustomRuleGeoMixKeepsANDFields(t *testing.T) {
-	route := buildRoutes(nil, []model.CustomRouteRule{{
+	route := buildRoutesTest(nil, []model.CustomRouteRule{{
 		Match: model.RouteMatch{
 			Domains: []string{"a.example", "geosite:netflix"},
 			Ports:   []string{"443"},
@@ -733,7 +737,7 @@ func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
 		Match:  model.RouteMatch{DomainSuffixes: []string{"structured.example"}},
 		Action: model.RouteAction{Type: "direct"},
 	}}
-	route := buildRoutes(nil, custom, raw)
+	route := buildRoutesTest(nil, custom, raw)
 	allRules := route["rules"].([]M)
 	if allRules[1]["outbound"] != "direct" {
 		t.Fatalf("expected structured route first after sniff, got %v", allRules[1]["outbound"])
@@ -847,7 +851,7 @@ func TestBuildRoutes_CustomDNSAction(t *testing.T) {
 			Action: model.RouteAction{Type: "dns"}, // missing IP -> skipped
 		},
 	}
-	route := buildRoutes(nil, custom, nil)
+	route := buildRoutesTest(nil, custom, nil)
 	allRules := route["rules"].([]M)
 	// sniff + 2 front private-IP blocks + per domain: resolve + 2 SSRF blocks + direct.
 	if len(allRules) != 11 {
@@ -898,7 +902,7 @@ func TestBuildRoutes_PanelDNSActionSSRFAfterResolve(t *testing.T) {
 	panelRoutes := []model.RouteRule{
 		{ID: 1, Match: []string{"netflix.com"}, Action: "dns", ActionValue: "1.2.3.4"},
 	}
-	route := buildRoutes(panelRoutes, nil, nil)
+	route := buildRoutesTest(panelRoutes, nil, nil)
 	allRules := route["rules"].([]M)
 	foundResolve := false
 	for _, r := range allRules {
@@ -1077,7 +1081,7 @@ func TestBuildConfig_GeoRuleSetDedupSorted(t *testing.T) {
 }
 
 func TestBuildRoutes_GeoCaseInsensitiveAndEmptyCode(t *testing.T) {
-	route := buildRoutes([]model.RouteRule{
+	route := buildRoutesTest([]model.RouteRule{
 		{ID: 1, Match: []string{" GEOIP:CN ", "Geosite:Category-Ads-All", "geoip:", "geosite:  ", "plain.example.com"}, Action: "direct"},
 	}, nil, nil)
 	rules := route["rules"].([]M)
@@ -1309,7 +1313,7 @@ func TestBuildInbound_ReuseAddrForSmoothRestart(t *testing.T) {
 // Inbound protocols retired from the panel (and mieru before them) must no
 // longer produce an inbound config.
 func TestBuildInbound_RemovedProtocols(t *testing.T) {
-	for _, proto := range []string{"vmess", "vless", "hysteria", "tuic", "naive", "socks", "http", "mieru"} {
+	for _, proto := range []string{"vmess", "hysteria", "tuic", "naive", "socks", "http", "mieru"} {
 		nc := &panel.NodeConfig{Protocol: proto, ServerPort: 999}
 		if inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{}); inbound != nil {
 			t.Errorf("%s is no longer supported, want nil inbound, got %v", proto, inbound)
@@ -1340,7 +1344,7 @@ func TestSingboxOutboundForActionCaseInsensitive(t *testing.T) {
 // P2-6: structured match.networks is normalised to lowercase in the compiled
 // sing-box rule.
 func TestBuildRoutes_CustomRuleNetworksLowercased(t *testing.T) {
-	rules := buildRoutes(nil, []model.CustomRouteRule{{
+	rules := buildRoutesTest(nil, []model.CustomRouteRule{{
 		Match:  model.RouteMatch{Networks: []string{"TCP", " udp "}},
 		Action: model.RouteAction{Type: "direct"},
 	}}, nil)
@@ -1396,7 +1400,7 @@ func TestSplitPortsFormatsRanges(t *testing.T) {
 }
 
 func TestBuildRoutes_DNSActionKeepsAndMatchers(t *testing.T) {
-	rules := buildRoutes(nil, []model.CustomRouteRule{{
+	rules := buildRoutesTest(nil, []model.CustomRouteRule{{
 		Match: model.RouteMatch{
 			DomainSuffixes: []string{"x.example"},
 			SourceCIDRs:    []string{"10.0.0.0/8"},
@@ -1423,7 +1427,7 @@ func TestBuildRoutes_DNSActionKeepsAndMatchers(t *testing.T) {
 }
 
 func TestBuildRoutes_StructuredRemoteListURL(t *testing.T) {
-	rules := buildRoutes(nil, []model.CustomRouteRule{{
+	rules := buildRoutesTest(nil, []model.CustomRouteRule{{
 		Match:  model.RouteMatch{DomainSuffixes: []string{"https://example.com/list.txt"}},
 		Action: model.RouteAction{Type: "direct"},
 	}}, nil)

@@ -57,7 +57,7 @@ func TestSingBoxReloadNotRunning(t *testing.T) {
 func TestConnTrackerRoutedFlowIsNoOp(t *testing.T) {
 	// adapter.ConnectionTracker requires RoutedFlow since sing-box v1.14;
 	// cbnode has no TUN inbounds, so it must return nil (router ignores it).
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	if got := tracker.RoutedFlow(context.Background(), testInboundContext("uuid-1", "1.1.1.1"), nil, nil); got != nil {
 		t.Fatalf("RoutedFlow() = %v, want nil", got)
 	}
@@ -116,7 +116,7 @@ func testInboundContext(uuid, ip string) adapter.InboundContext {
 }
 
 func TestConnTrackerRoutedConnectionTracksTrafficAndAliveIPs(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	base := &testConn{reads: [][]byte{[]byte("hello")}}
 
@@ -158,7 +158,7 @@ func TestConnTrackerRoutedConnectionTracksTrafficAndAliveIPs(t *testing.T) {
 }
 
 func TestConnTrackerRoutedConnectionRejectsWhenDeviceLimitExceeded(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	tracker.SetDeviceLimitFunc(func(uuid string) (int, bool) {
 		if uuid != "uuid-1" {
@@ -186,7 +186,7 @@ func TestConnTrackerRoutedConnectionRejectsWhenDeviceLimitExceeded(t *testing.T)
 // P2-11: the device gate and connection increment happen under one us.mu
 // critical section, so a burst of concurrent connections cannot exceed limit.
 func TestConnTrackerDeviceGateIsAtomic(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	tracker.SetDeviceLimitFunc(func(uuid string) (int, bool) {
 		if uuid == "uuid-1" {
@@ -226,7 +226,7 @@ func TestConnTrackerDeviceGateIsAtomic(t *testing.T) {
 // local IPs, while a missing/expired snapshot must fall back to the strict
 // local cap.
 func TestConnTrackerDeviceGateMergesGlobalSnapshot(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-1": 7})
 	tracker.SetDeviceLimitFunc(func(uuid string) (int, bool) {
 		if uuid == "uuid-1" {
@@ -279,7 +279,7 @@ func TestConnTrackerDeviceGateMergesGlobalSnapshot(t *testing.T) {
 }
 
 func TestConnTrackerLimitEnabledAfterConnect(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	var mu sync.Mutex
 	var current *rate.Limiter
@@ -318,7 +318,7 @@ func TestConnTrackerLimitEnabledAfterConnect(t *testing.T) {
 }
 
 func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	readLim := rate.NewLimiter(rate.Limit(1), 1)
 	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
@@ -366,7 +366,7 @@ func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 // short write must refund the reserved-but-unwritten tokens so the same user's
 // next write is not delayed by a phantom charge.
 func TestConnTrackerShortWriteRefundsReservedTokens(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	lim := rate.NewLimiter(rate.Limit(4), 4)
 	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
@@ -395,7 +395,7 @@ func TestConnTrackerShortWriteRefundsReservedTokens(t *testing.T) {
 // underlying conn accepted. The limiter may only reserve the burst-clamped
 // amount, so no refund is due when the accepted size exceeds it.
 func TestConnTrackerOversizedWriteIsCompleteAndCounted(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	lim := rate.NewLimiter(rate.Limit(1), 4)
 	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
@@ -425,7 +425,7 @@ func TestConnTrackerOversizedWriteIsCompleteAndCounted(t *testing.T) {
 // Removed users must have their stats reclaimed once idle, otherwise a
 // long-running node leaks one entry per user ever seen.
 func TestConnTrackerSetUserMapReclaimsRemovedUsers(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1, "uuid-2": 2})
 	if _, ok := tracker.users[2]; !ok {
 		t.Fatal("stats for user 2 must exist after first SetUserMap")

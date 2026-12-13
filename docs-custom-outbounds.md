@@ -45,7 +45,6 @@ The node runs a single sing-box kernel. Supported outbound protocols:
 | Protocol | Sing-box |
 |----------|----------|
 | vmess | ✅ |
-| vless | ✅ |
 | trojan | ✅ |
 | shadowsocks | ✅ |
 | socks | ✅ |

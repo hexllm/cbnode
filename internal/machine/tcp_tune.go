@@ -30,7 +30,6 @@ type tcpTuneKey struct {
 // tcpTuneSnapshot records the values that were live before an apply, so a
 // rollback can restore every managed key without a reboot.
 type tcpTuneSnapshot struct {
-	Version   int               `json:"version"`
 	AppliedAt string            `json:"applied_at"`
 	Mem       string            `json:"mem"`
 	Conf      string            `json:"conf"`
@@ -327,7 +326,6 @@ func (a *AgentOps) tcpTuneSnapshotNow(ctx context.Context, mem, confPath string,
 		}
 	}
 	return tcpTuneSnapshot{
-		Version:   1,
 		AppliedAt: time.Now().UTC().Format(time.RFC3339),
 		Mem:       mem,
 		Conf:      confPath,

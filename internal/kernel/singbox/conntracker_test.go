@@ -47,7 +47,7 @@ var _ N.PacketConn = (*closeUserTestPacketConn)(nil)
 // that user's live connections and leave every other user's connections
 // running, with per-user alive-IP/count bookkeeping removed exactly once.
 func TestConnTrackerCloseUser(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-a": 1, "uuid-b": 2})
 
 	serverA, clientA := net.Pipe()
@@ -129,7 +129,7 @@ func TestConnTrackerCloseUser(t *testing.T) {
 // packet conn is tracked after RoutedPacketConnection, CloseUser closes it and
 // repeated closes do not touch it again.
 func TestConnTrackerCloseUserPacket(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-a": 1, "uuid-b": 2})
 
 	packetA := &closeUserTestPacketConn{}
@@ -186,7 +186,7 @@ func TestConnTrackerCloseUserPacket(t *testing.T) {
 // after CloseUser marks the user revoked, a connection that passed admission
 // but had not registered yet must be closed instead of outliving the snapshot.
 func TestConnTrackerRevokedUserRejectsNewConnections(t *testing.T) {
-	tracker := NewConnTracker()
+	tracker := newConnTracker(nil)
 	tracker.SetUserMap(map[string]int{"uuid-a": 1, "uuid-b": 2})
 
 	serverA, clientA := net.Pipe()

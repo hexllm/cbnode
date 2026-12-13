@@ -69,6 +69,32 @@ func validateTransportKernel(network string) error {
 
 // validateSnellSpec checks the Snell v6 contract fields: version is fixed at 6
 // (0 = unset, treated as 6) and mode must be one of the three v6 modes.
+// ValidateUserSpecs rejects snapshots that would create ambiguous or
+// predictable credentials: non-positive IDs, empty UUIDs, and duplicate
+// IDs/UUIDs. The panel is expected to prevent these, but a stale or malformed
+// push must fail before it reaches the kernel.
+func ValidateUserSpecs(users []UserSpec) error {
+	ids := make(map[int]struct{}, len(users))
+	uuids := make(map[string]struct{}, len(users))
+	for _, user := range users {
+		if user.ID <= 0 {
+			return fmt.Errorf("user id must be positive")
+		}
+		if strings.TrimSpace(user.UUID) == "" {
+			return fmt.Errorf("user %d has an empty uuid", user.ID)
+		}
+		if _, exists := ids[user.ID]; exists {
+			return fmt.Errorf("duplicate user id %d", user.ID)
+		}
+		if _, exists := uuids[user.UUID]; exists {
+			return fmt.Errorf("duplicate user uuid for id %d", user.ID)
+		}
+		ids[user.ID] = struct{}{}
+		uuids[user.UUID] = struct{}{}
+	}
+	return nil
+}
+
 func validateSnellSpec(n *NodeSpec) error {
 	if !strings.EqualFold(strings.TrimSpace(n.Protocol), "snell") {
 		return nil

@@ -12,7 +12,7 @@ import (
 func TestNodeMailboxLatestStateAndNotifyCollapse(t *testing.T) {
 	mb := NewNodeMailbox()
 	cfg1 := &model.NodeSpec{Protocol: "vmess", ServerPort: 10010}
-	cfg2 := &model.NodeSpec{Protocol: "vless", ServerPort: 10020}
+	cfg2 := &model.NodeSpec{Protocol: "trojan", ServerPort: 10020}
 
 	mb.Apply(Event{Type: EventSyncConfig, Config: cfg1})
 	mb.Apply(Event{Type: EventSyncConfig, Config: cfg2})
@@ -28,7 +28,7 @@ func TestNodeMailboxLatestStateAndNotifyCollapse(t *testing.T) {
 	if !state.HasConfig || state.Config == nil {
 		t.Fatal("expected config state")
 	}
-	if state.Config.Protocol != "vless" || state.Config.ServerPort != 10020 {
+	if state.Config.Protocol != "trojan" || state.Config.ServerPort != 10020 {
 		t.Fatalf("unexpected config: %+v", state.Config)
 	}
 }

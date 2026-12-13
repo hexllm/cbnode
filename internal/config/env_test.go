@@ -110,7 +110,7 @@ func TestLoadEnv_LegacyNodeVarsIgnored(t *testing.T) {
 	t.Setenv("API_HOST", "https://panel.example.com")
 	t.Setenv("API_KEY", "legacy-node-token")
 	t.Setenv("NODE_ID", "9")
-	t.Setenv("NODE_TYPE", "vless")
+	t.Setenv("NODE_TYPE", "trojan")
 	if _, err := Load(missingPath(t)); err == nil {
 		t.Fatal("expected error: legacy NODE_ID/API_KEY must not configure machine mode")
 	}

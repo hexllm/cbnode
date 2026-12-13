@@ -88,6 +88,12 @@ func TestAgentOps_ReportPendingUpgrade(t *testing.T) {
 			ack.CurrentVersion != "v2.0.0" || ack.TargetVersion != "v2.0.0" {
 			t.Fatalf("report ack = %+v, want req-1/upgrade/succeeded v2.0.0", ack)
 		}
+		if cached, ok := a.cachedAck("req-1"); !ok || cached.Status != "succeeded" {
+			t.Fatalf("pending upgrade ack was not cached for replay: %+v ok=%v", cached, ok)
+		}
+		if err := a.ClearPendingUpgrade(); err != nil {
+			t.Fatalf("ClearPendingUpgrade: %v", err)
+		}
 		if got, err := LoadPendingUpgrade(a.pendingUpgradePath); err != nil || got != nil {
 			t.Fatalf("pending marker after confirmation = %+v err=%v, want cleared", got, err)
 		}

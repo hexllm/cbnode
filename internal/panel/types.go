@@ -298,7 +298,7 @@ func (c *CertConfig) UnmarshalJSON(data []byte) error {
 // OutboundConfig defines a custom outbound for kernel
 type OutboundConfig struct {
 	Tag      string         `json:"tag"`                 // Unique tag for routing
-	Protocol string         `json:"protocol"`            // vmess, vless, shadowsocks, etc. (see model.OutboundSupportMatrix)
+	Protocol string         `json:"protocol"`            // vmess, trojan, shadowsocks, etc. (see model.OutboundSupportMatrix)
 	Settings map[string]any `json:"settings,omitempty"`  // Protocol-specific settings
 	ProxyTag string         `json:"proxy_tag,omitempty"` // Chain proxy: next outbound tag
 }

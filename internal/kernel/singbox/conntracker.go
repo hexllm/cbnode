@@ -204,10 +204,6 @@ type ConnTracker struct {
 }
 
 // NewConnTracker creates a tracker with private device state for standalone users.
-func NewConnTracker() *ConnTracker {
-	return newConnTracker(newGlobalDeviceSnapshot(time.Now))
-}
-
 func newConnTracker(devices *globalDeviceSnapshot) *ConnTracker {
 	if devices == nil {
 		devices = newGlobalDeviceSnapshot(time.Now)

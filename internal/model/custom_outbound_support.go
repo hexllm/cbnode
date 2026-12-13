@@ -5,7 +5,6 @@ func OutboundSupportMatrix() map[string]KernelOutboundSupport {
 		"singbox": {
 			Protocols: []string{
 				"vmess",
-				"vless",
 				"trojan",
 				"shadowsocks",
 				"socks",

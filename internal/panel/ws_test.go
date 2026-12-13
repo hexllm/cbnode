@@ -21,6 +21,11 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// handleMessage is a test-only shortcut for a synchronous session message.
+func (w *WSClient) handleMessage(msg wsMessage) {
+	w.handleSessionMessage(msg, time.Time{}, nil)
+}
+
 // fakeWSServer simulates a minimal Workerman-style WS server for testing.
 // It authenticates via token/machine_id query params, sends auth.success, then
 // delivers the provided events and handles pongs until the client disconnects.
@@ -71,7 +76,7 @@ func fakeWSServer(t *testing.T, events []wsMessage) *httptest.Server {
 
 func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 	configPayload := syncConfigPayload{
-		Config:    NodeConfig{Protocol: "vless", ServerPort: 443},
+		Config:    NodeConfig{Protocol: "trojan", ServerPort: 443},
 		Timestamp: 1234,
 	}
 	usersPayload := syncUsersPayload{
@@ -135,8 +140,8 @@ func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 	if received[0].Config == nil {
 		t.Fatal("event[0].Config is nil")
 	}
-	if received[0].Config.Protocol != "vless" {
-		t.Errorf("config.Protocol = %q, want %q", received[0].Config.Protocol, "vless")
+	if received[0].Config.Protocol != "trojan" {
+		t.Errorf("config.Protocol = %q, want %q", received[0].Config.Protocol, "trojan")
 	}
 	if received[0].Config.ServerPort != 443 {
 		t.Errorf("config.ServerPort = %d, want 443", received[0].Config.ServerPort)

@@ -547,10 +547,6 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 }
 
-func (w *WSClient) handleMessage(msg wsMessage) {
-	w.handleSessionMessage(msg, time.Time{}, nil)
-}
-
 func (w *WSClient) handleSessionMessage(msg wsMessage, receivedAt time.Time, sessionDone <-chan struct{}) {
 	switch msg.Event {
 	case "ping":

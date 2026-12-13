@@ -61,6 +61,8 @@ type Service struct {
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
 
+	userRejectHash string // hash of the last snapshot rejected by local validation
+
 	// nodeLog is the logger with node context for this service instance.
 	nodeLog *nlog.NodeLog
 
@@ -797,6 +799,18 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 // A non-nil retained set means the snapshot revoked authorization. It is the
 // only state safe to keep if the kernel cannot apply the requested update.
 func (s *Service) applyUserUpdateWithRollback(_ context.Context, users []model.UserSpec, newHash string, retained []model.UserSpec) bool {
+	if err := model.ValidateUserSpecs(users); err != nil {
+		hash := newHash
+		if hash == "" {
+			hash = computeUserHash(users)
+		}
+		if hash != s.userRejectHash {
+			s.userRejectHash = hash
+			nlog.Core().Error("refusing invalid user snapshot", "error", err, "users", len(users))
+		}
+		return false
+	}
+	s.userRejectHash = ""
 	if !s.kernel.IsRunning() {
 		// Kernel is not running (e.g. the node bootstrapped with 0 users).
 		// Start it with the incoming user set instead of dropping the push.
@@ -1367,6 +1381,9 @@ func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model
 	}
 	if !containsString(kcfgSupported, spec.Protocol) {
 		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfg.Kernel.Type)
+	}
+	if err := model.ValidateUserSpecs(users); err != nil {
+		return err
 	}
 	if err := validateTLSRequirements(spec, tls); err != nil {
 		return err
