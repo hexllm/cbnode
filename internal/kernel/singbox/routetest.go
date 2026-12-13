@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
-	"sync"
+	"time"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
@@ -23,9 +23,10 @@ import (
 	"github.com/hexllm/cbnode/internal/model"
 )
 
-// routeTestMu serializes throwaway instances so two route tests cannot share
-// the same rule-set cache file or multiply memory use.
-var routeTestMu sync.Mutex
+// routeTestSlots serializes throwaway instances so two route tests cannot
+// share the same rule-set cache file or multiply memory use. A channel instead
+// of a mutex lets a request waiting behind a slow peer honor its context.
+var routeTestSlots = make(chan struct{}, 1)
 
 // RouteTestResult is the outcome of matching one target against a node's
 // effective sing-box route. RuleIndex is the zero-based position in the
@@ -56,6 +57,15 @@ type RouteTestResult struct {
 // is the result. A rule-set that fails to load makes Start fail, which is
 // returned as an error rather than being reported as a miss.
 func RouteTest(kcfg config.KernelConfig, spec *model.NodeSpec, target string) (RouteTestResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return RouteTestContext(ctx, kcfg, spec, target)
+}
+
+// RouteTestContext is RouteTest with a caller-owned deadline. The agent.op
+// handler's 20s context must reach box.New and the rule-set download; otherwise
+// a stuck remote rule set holds the global slot until the network gives up.
+func RouteTestContext(ctx context.Context, kcfg config.KernelConfig, spec *model.NodeSpec, target string) (RouteTestResult, error) {
 	target = strings.TrimSpace(target)
 	if spec == nil {
 		return RouteTestResult{}, fmt.Errorf("route test: node spec is nil")
@@ -66,9 +76,16 @@ func RouteTest(kcfg config.KernelConfig, spec *model.NodeSpec, target string) (R
 	if len(target) > 255 {
 		return RouteTestResult{}, fmt.Errorf("route test: target exceeds 255 bytes")
 	}
+	if err := ctx.Err(); err != nil {
+		return RouteTestResult{}, fmt.Errorf("route test cancelled: %w", err)
+	}
 
-	routeTestMu.Lock()
-	defer routeTestMu.Unlock()
+	select {
+	case routeTestSlots <- struct{}{}:
+		defer func() { <-routeTestSlots }()
+	case <-ctx.Done():
+		return RouteTestResult{}, fmt.Errorf("route test cancelled: %w", ctx.Err())
+	}
 
 	// Use the production config builder so panel routes, raw custom routes,
 	// structured custom routes, geosite/geoip expansion and default_outbound
@@ -89,8 +106,6 @@ func RouteTest(kcfg config.KernelConfig, spec *model.NodeSpec, target string) (R
 		return RouteTestResult{}, fmt.Errorf("route test: marshal config: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	ctx = include.Context(ctx)
 	// Register cbnode's custom outbound group and Snell inbound before
 	// unmarshalling, exactly like the production start path. The inbound is

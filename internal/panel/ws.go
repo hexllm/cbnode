@@ -138,7 +138,8 @@ const wsReadTimeout = 120 * time.Second
 // double as snell PSKs). Only their sizes are logged — never raw bodies.
 func wsRecvLogData(event string, data json.RawMessage) string {
 	switch event {
-	case WSEventSyncConfig, WSEventSyncUsers, WSEventSyncUserDelta:
+	case WSEventSyncConfig, WSEventSyncUsers, WSEventSyncUserDelta, WSEventSyncDevices,
+		WSEventAgentOp, WSEventAgentUpgrade:
 		return fmt.Sprintf("<redacted %d bytes>", len(data))
 	}
 	return string(data)

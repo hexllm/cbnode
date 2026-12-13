@@ -63,7 +63,7 @@ type SnellMultiUser struct {
 // SnellMultiInboundOptions configures the multi-PSK Snell v6 inbound.
 type SnellMultiInboundOptions struct {
 	option.ListenOptions
-	Mode  string           `json:"mode,omitempty"` // default / unshaped / unsafe-raw; empty = default
+	Mode  string           `json:"mode,omitempty"` // default / unshaped; empty = default
 	Users []SnellMultiUser `json:"users,omitempty"`
 }
 
@@ -111,6 +111,9 @@ func NewSnellMultiInbound(ctx context.Context, router adapter.Router, logger log
 	if err != nil {
 		return nil, err
 	}
+	if mode == snellv6.ModeUnsafeRaw {
+		return nil, E.New("snell multi: unsafe-raw mode is not supported; use default or unshaped")
+	}
 	h := &snellMultiInbound{
 		Adapter:      inbound.NewAdapter(TypeSnellMulti, tag),
 		router:       uot.NewRouter(router, logger),
@@ -135,13 +138,6 @@ func NewSnellMultiInbound(ctx context.Context, router adapter.Router, logger log
 			return nil, E.Cause(err, "initialize snell user ", redactSnellUserID(user.Name))
 		}
 		h.users = append(h.users, snellMultiUser{name: user.Name, service: service})
-	}
-	// unsafe-raw sends the first record in plaintext (no PSK-derived AEAD),
-	// so trial decryption cannot distinguish users: every connection would
-	// be committed to the first user and mis-attributed. Reject multi-PSK
-	// unsafe-raw outright instead of silently corrupting traffic accounting.
-	if mode == snellv6.ModeUnsafeRaw && len(h.users) > 1 {
-		return nil, E.New("snell multi: unsafe-raw mode is not supported with multiple PSKs (plaintext handshake cannot distinguish users); use default or unshaped")
 	}
 	h.listener = listener.New(listener.Options{
 		Context:           ctx,

@@ -344,23 +344,17 @@ func TestSnellMultiPSK_SecondUserFirstConnection(t *testing.T) {
 	}
 }
 
-// TestSnellMultiPSK_UnsafeRawRejected verifies P2-15: unsafe-raw's plaintext
-// first record cannot be trial-decrypted per PSK, so multi-PSK unsafe-raw is
-// rejected while single-user unsafe-raw and multi-user default stay valid.
+// TestSnellMultiPSK_UnsafeRawRejected verifies unsafe-raw is not supported
+// at all: its plaintext first record cannot be attributed per PSK.
 func TestSnellMultiPSK_UnsafeRawRejected(t *testing.T) {
 	opts := SnellMultiInboundOptions{
 		Mode: "unsafe-raw",
 		Users: []SnellMultiUser{
 			{Name: "u1", PSK: "11111111-1111-1111-1111-111111111111"},
-			{Name: "u2", PSK: "22222222-2222-2222-2222-222222222222"},
 		},
 	}
 	if _, err := NewSnellMultiInbound(context.Background(), nil, nil, "snell-multi", opts); err == nil {
-		t.Fatalf("expected unsafe-raw with multiple PSKs to be rejected")
-	}
-	opts.Users = opts.Users[:1]
-	if _, err := NewSnellMultiInbound(context.Background(), nil, nil, "snell-multi", opts); err != nil {
-		t.Fatalf("single-user unsafe-raw should be accepted: %v", err)
+		t.Fatalf("expected unsafe-raw to be rejected")
 	}
 	opts.Mode = "default"
 	opts.Users = append(opts.Users, SnellMultiUser{Name: "u2", PSK: "22222222-2222-2222-2222-222222222222"})

@@ -31,6 +31,16 @@ func TestValidateNodeSpecRejectsSS2022Chacha(t *testing.T) {
 
 // P2-20: an invalid listen_ip must be rejected during spec validation instead
 // of silently falling back to the "::" wildcard in the kernel config.
+func TestValidateNodeSpecRejectsSnellUnsafeRaw(t *testing.T) {
+	err := ValidateNodeSpec(&NodeSpec{Protocol: "snell", SnellMode: "unsafe-raw"}, config.KernelConfig{Type: "singbox"})
+	if err == nil {
+		t.Fatal("expected snell unsafe-raw to be rejected")
+	}
+	if !strings.Contains(err.Error(), "unknown mode") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestValidateNodeSpecListenIP(t *testing.T) {
 	kcfg := config.KernelConfig{}
 	for _, ip := range []string{"", "0.0.0.0", "127.0.0.1", "::1", "2001:db8::1"} {

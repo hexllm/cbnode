@@ -1167,6 +1167,21 @@ func TestWSRecvLogDataRedactsSyncConfig(t *testing.T) {
 	}
 }
 
+// agent.op may carry proxy passwords/PSKs in test_exit settings; device sync
+// carries user/IP mappings. Neither may be written to the journal verbatim.
+func TestWSRecvLogDataRedactsAgentOpsAndDevices(t *testing.T) {
+	for _, event := range []string{WSEventAgentOp, WSEventAgentUpgrade, WSEventSyncDevices} {
+		secret := []byte(`{"request_id":"r-1","params":{"settings":{"password":"p@ss-123","psk":"SECRET-PSK"}},"users":[{"ip":"203.0.113.9"}]}`)
+		got := wsRecvLogData(event, secret)
+		if strings.Contains(got, "p@ss-123") || strings.Contains(got, "SECRET-PSK") || strings.Contains(got, "203.0.113.9") {
+			t.Fatalf("%s payload leaked into debug log: %q", event, got)
+		}
+		if !strings.Contains(got, "bytes") {
+			t.Fatalf("%s: expected redacted size marker, got %q", event, got)
+		}
+	}
+}
+
 // User UUIDs double as snell PSKs, so sync.users / sync.user.delta bodies must
 // never be written to the journal.
 func TestWSRecvLogDataRedactsUserSync(t *testing.T) {

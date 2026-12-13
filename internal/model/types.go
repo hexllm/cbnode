@@ -38,7 +38,7 @@ type NodeSpec struct {
 	ServerName string
 
 	// Snell version (fixed 6; 0 = unset) and v6 mode:
-	// default / unshaped / unsafe-raw; empty = default.
+	// default / unshaped; empty = default.
 	Version   int
 	SnellMode string
 

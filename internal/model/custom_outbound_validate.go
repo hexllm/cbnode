@@ -274,9 +274,9 @@ func validateSnellOutboundSettings(index int, settings map[string]any) error {
 		}
 		if v, ok := settings["mode"]; ok {
 			switch strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", v))) {
-			case "", "default", "unshaped", "unsafe-raw":
+			case "", "default", "unshaped":
 			default:
-				return fmt.Errorf("%s.mode %q is invalid (want default, unshaped or unsafe-raw)", prefix, v)
+				return fmt.Errorf("%s.mode %q is invalid (want default or unshaped)", prefix, v)
 			}
 		}
 	}

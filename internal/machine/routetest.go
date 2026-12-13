@@ -70,7 +70,7 @@ func (a *AgentOps) runRouteTest(ctx context.Context, req AgentOpRequest) {
 		return
 	}
 
-	result, err := a.routeTest(nodeID, target)
+	result, err := a.routeTest(ctx, nodeID, target)
 	if err != nil {
 		message := err.Error()
 		if message == "" {
@@ -140,7 +140,7 @@ func routeTestNodeID(value any) (int, bool) {
 // routeTestForNode resolves node_id to a running Service and matches target
 // against its most recently applied NodeSpec and kernel config. Unknown or not
 // yet configured nodes produce an "unknown node" error for the agent ack.
-func (o *Orchestrator) routeTestForNode(nodeID int, target string) (singbox.RouteTestResult, error) {
+func (o *Orchestrator) routeTestForNode(ctx context.Context, nodeID int, target string) (singbox.RouteTestResult, error) {
 	o.mu.RLock()
 	var svc *service.Service
 	if handle := o.nodes[nodeID]; handle != nil {
@@ -155,5 +155,5 @@ func (o *Orchestrator) routeTestForNode(nodeID int, target string) (singbox.Rout
 		return singbox.RouteTestResult{}, fmt.Errorf("unknown node %d: no applied config", nodeID)
 	}
 	nlog.Core().Debug("route_test: matching target", "node_id", nodeID, "target", target)
-	return singbox.RouteTest(svc.KernelConfig(), spec, target)
+	return singbox.RouteTestContext(ctx, svc.KernelConfig(), spec, target)
 }

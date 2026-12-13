@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -29,7 +30,7 @@ func TestAgentOps_RouteTestRejectsInvalidParams(t *testing.T) {
 	exits := make(chan int, 4)
 	a := newTestOps(t, ws, "v1.0.0", exits)
 	var calls atomic.Int32
-	a.routeTest = func(nodeID int, target string) (singbox.RouteTestResult, error) {
+	a.routeTest = func(ctx context.Context, nodeID int, target string) (singbox.RouteTestResult, error) {
 		calls.Add(1)
 		return singbox.RouteTestResult{}, nil
 	}
@@ -66,7 +67,7 @@ func TestAgentOps_RouteTestUnknownNode(t *testing.T) {
 	ws := newConnectedWS(t, rec)
 	exits := make(chan int, 4)
 	a := newTestOps(t, ws, "v1.0.0", exits)
-	a.routeTest = func(nodeID int, target string) (singbox.RouteTestResult, error) {
+	a.routeTest = func(ctx context.Context, nodeID int, target string) (singbox.RouteTestResult, error) {
 		return singbox.RouteTestResult{}, fmt.Errorf("unknown node %d", nodeID)
 	}
 
@@ -118,7 +119,7 @@ func TestAgentOps_RouteTestSuccessPassesResultThrough(t *testing.T) {
 	}
 	var gotNodeID int
 	var gotTarget string
-	a.routeTest = func(nodeID int, target string) (singbox.RouteTestResult, error) {
+	a.routeTest = func(ctx context.Context, nodeID int, target string) (singbox.RouteTestResult, error) {
 		gotNodeID, gotTarget = nodeID, target
 		return want, nil
 	}
@@ -148,7 +149,7 @@ func TestAgentOps_RouteTestErrorFailsWithoutResult(t *testing.T) {
 	ws := newConnectedWS(t, rec)
 	exits := make(chan int, 4)
 	a := newTestOps(t, ws, "v1.0.0", exits)
-	a.routeTest = func(nodeID int, target string) (singbox.RouteTestResult, error) {
+	a.routeTest = func(ctx context.Context, nodeID int, target string) (singbox.RouteTestResult, error) {
 		return singbox.RouteTestResult{}, fmt.Errorf("rule_set load failed")
 	}
 
@@ -182,14 +183,14 @@ func TestRouteTestNodeID(t *testing.T) {
 
 func TestOrchestratorRouteTestUnknownNode(t *testing.T) {
 	o := &Orchestrator{nodes: map[int]*nodeHandle{}}
-	if _, err := o.routeTestForNode(42, "example.com"); err == nil || !strings.Contains(err.Error(), "unknown node") {
+	if _, err := o.routeTestForNode(context.Background(), 42, "example.com"); err == nil || !strings.Contains(err.Error(), "unknown node") {
 		t.Fatalf("missing node error = %v, want unknown node", err)
 	}
 
 	// A handle published before its service exists (or after a failed start)
 	// has no applied config and must also be reported as unknown.
 	o.nodes[42] = &nodeHandle{}
-	if _, err := o.routeTestForNode(42, "example.com"); err == nil || !strings.Contains(err.Error(), "unknown node") {
+	if _, err := o.routeTestForNode(context.Background(), 42, "example.com"); err == nil || !strings.Contains(err.Error(), "unknown node") {
 		t.Fatalf("nil service error = %v, want unknown node", err)
 	}
 }

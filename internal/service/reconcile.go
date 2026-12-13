@@ -309,11 +309,18 @@ func (s *Service) applyConfigSnapshot(ctx context.Context, cfg *model.NodeSpec, 
 		nlog.Core().Warn("runtime config validation failed", "error", err)
 		return false
 	}
+	s.cfgMu.RLock()
 	prevLevel := s.cfg.Kernel.LogLevel
 	prevCertCfg := s.cfg.Cert
+	s.cfgMu.RUnlock()
 	restoreLogLevel := func() {
-		if s.cfg.Kernel.LogLevel != prevLevel {
+		s.cfgMu.Lock()
+		changed := s.cfg.Kernel.LogLevel != prevLevel
+		if changed {
 			s.cfg.Kernel.LogLevel = prevLevel
+		}
+		s.cfgMu.Unlock()
+		if changed {
 			s.kernel.SetLogLevel(prevLevel)
 		}
 	}
@@ -340,11 +347,16 @@ func (s *Service) applyConfigSnapshot(ctx context.Context, cfg *model.NodeSpec, 
 	// Restore it first, then the log level. Both run even when the certificate
 	// rollback fails; on failure the service config keeps the new value because
 	// that is the state the manager was left in.
-	if !sameCertConfig(s.cfg.Cert, prevCertCfg) {
+	s.cfgMu.RLock()
+	certChanged := !sameCertConfig(s.cfg.Cert, prevCertCfg)
+	s.cfgMu.RUnlock()
+	if certChanged {
 		if _, err := s.cert.Reconfigure(ctx, prevCertCfg); err != nil {
 			nlog.Core().Error("failed to restore previous cert config after config apply failure; keeping current certificate", "error", err)
 		} else {
+			s.cfgMu.Lock()
 			s.cfg.Cert = prevCertCfg
+			s.cfgMu.Unlock()
 		}
 	}
 	restoreLogLevel()

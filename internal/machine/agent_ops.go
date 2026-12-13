@@ -153,7 +153,7 @@ type AgentOps struct {
 	// routeTest matches a target against one running node's effective route.
 	// The orchestrator installs the production implementation; nil means this
 	// AgentOps cannot serve route_test (unit tests replace it).
-	routeTest func(nodeID int, target string) (singbox.RouteTestResult, error)
+	routeTest func(ctx context.Context, nodeID int, target string) (singbox.RouteTestResult, error)
 
 	// maintenance is the single-machine lock shared by the long-running /
 	// interrupting actions (sys_upgrade, upgrade, reboot, uninstall).

@@ -44,6 +44,7 @@ var (
 
 type Service struct {
 	cfg          *config.Config
+	cfgMu        sync.RWMutex // protects runtime-mutable fields in cfg
 	source       controlplane.Source
 	sink         controlplane.Sink
 	kernel       kernel.Kernel
@@ -219,6 +220,8 @@ func (s *Service) LastConfig() *model.NodeSpec {
 // an isolated config dir, so route tests must use the service's copy rather
 // than the machine-level config to resolve rule-set/cache paths correctly.
 func (s *Service) KernelConfig() config.KernelConfig {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
 	return s.cfg.Kernel
 }
 
@@ -464,11 +467,20 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 		return false, nil
 	}
 
-	// Dynamic Log Level (Kernel)
-	if nc.KernelLogLevel != "" && nc.KernelLogLevel != s.cfg.Kernel.LogLevel {
-		nlog.Core().Info("cert: kernel log level override", "old", s.cfg.Kernel.LogLevel, "new", nc.KernelLogLevel)
-		s.cfg.Kernel.LogLevel = nc.KernelLogLevel
-		s.kernel.SetLogLevel(nc.KernelLogLevel)
+	// Dynamic Log Level (Kernel). KernelConfig() copies this struct from the
+	// route-test goroutine, so all runtime writes go through cfgMu.
+	if nc.KernelLogLevel != "" {
+		s.cfgMu.Lock()
+		oldLevel := s.cfg.Kernel.LogLevel
+		changed := nc.KernelLogLevel != oldLevel
+		if changed {
+			s.cfg.Kernel.LogLevel = nc.KernelLogLevel
+		}
+		s.cfgMu.Unlock()
+		if changed {
+			nlog.Core().Info("cert: kernel log level override", "old", oldLevel, "new", nc.KernelLogLevel)
+			s.kernel.SetLogLevel(nc.KernelLogLevel)
+		}
 	}
 
 	// Certificate configuration from panel (panel-first: takes precedence over local config)
@@ -493,14 +505,18 @@ func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) 
 		return false, nil
 	}
 	cfgCopy := *newCfg
+	s.cfgMu.RLock()
 	cfgCopy.CertDir = s.cfg.Cert.CertDir
+	s.cfgMu.RUnlock()
 
 	changed, err := s.cert.Reconfigure(ctx, cfgCopy)
 	if err != nil {
 		nlog.Core().Error("failed to apply runtime cert config", "mode", cfgCopy.CertMode, "error", err)
 		return false, fmt.Errorf("apply cert config: %w", err)
 	}
+	s.cfgMu.Lock()
 	s.cfg.Cert = cfgCopy
+	s.cfgMu.Unlock()
 	if changed {
 		msg := fmt.Sprintf("cert: material updated, has_cert=%v", s.cert.HasCert())
 		if s.nodeLog != nil {
@@ -1351,14 +1367,6 @@ func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model
 	}
 	if !containsString(kcfgSupported, spec.Protocol) {
 		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfg.Kernel.Type)
-	}
-	// snell unsafe-raw uses a plaintext first record that cannot be
-	// trial-decrypted per PSK; a multi-user inbound would attribute every
-	// connection to the first user. Reject it before the kernel starts.
-	if strings.EqualFold(strings.TrimSpace(spec.Protocol), "snell") &&
-		strings.EqualFold(strings.TrimSpace(spec.SnellMode), "unsafe-raw") &&
-		len(users) > 1 {
-		return fmt.Errorf("snell: unsafe-raw mode supports only a single user, got %d", len(users))
 	}
 	if err := validateTLSRequirements(spec, tls); err != nil {
 		return err

@@ -14,8 +14,8 @@ always `singbox`.
   `2022-blake3-aes-256-gcm`), Trojan,
   AnyTLS, **Snell v6 multi-user**
 - **Snell v6 multi-user**: one port, every panel user gets their own PSK (the user
-  UUID) via cbnode's `cb-snell-multi` inbound; modes `default` / `unshaped` /
-  `unsafe-raw` (`unsafe-raw` is rejected when more than one user is active)
+  UUID) via cbnode's `cb-snell-multi` inbound; supported modes are `default` and
+  `unshaped` only.
 - **Sync**: WebSocket push with REST polling for configuration and users while
   disconnected. The shared machine WebSocket authenticates with `machine_id` and
   the machine token; it accepts a session only after the first application

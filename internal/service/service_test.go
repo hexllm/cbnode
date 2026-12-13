@@ -247,27 +247,6 @@ func TestMailboxDeltaAddPreparesLimitsBeforeKernelUpdate(t *testing.T) {
 	assertKernelUserLimits(t, k, "uuid-new", 8, 3)
 }
 
-// P2-21: snell unsafe-raw with multiple users cannot attribute connections per
-// PSK, so it must be rejected before the kernel starts.
-func TestValidateNodeRuntimeRejectsSnellUnsafeRawMultiUser(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	spec := &model.NodeSpec{Protocol: "snell", SnellMode: "unsafe-raw"}
-	users := []model.UserSpec{{ID: 1, UUID: "u1"}, {ID: 2, UUID: "u2"}}
-	err := validateNodeRuntime(cfg, []string{"snell"}, spec, kernel.TLSCert{}, users)
-	if err == nil {
-		t.Fatal("expected snell unsafe-raw multi-user to be rejected")
-	}
-	if !strings.Contains(err.Error(), "unsafe-raw") || !strings.Contains(err.Error(), "single user") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if err := validateNodeRuntime(cfg, []string{"snell"}, spec, kernel.TLSCert{}, users[:1]); err != nil {
-		t.Fatalf("single-user snell unsafe-raw must be accepted: %v", err)
-	}
-	if err := validateNodeRuntime(cfg, []string{"snell"}, &model.NodeSpec{Protocol: "snell", SnellMode: "default"}, kernel.TLSCert{}, users); err != nil {
-		t.Fatalf("multi-user snell default mode must be accepted: %v", err)
-	}
-}
-
 func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
 	err := validateNodeRuntime(cfg, []string{"shadowsocks"}, &model.NodeSpec{

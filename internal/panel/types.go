@@ -213,7 +213,7 @@ type NodeConfig struct {
 	// Snell (version fixed 6; 0 = unset)
 	Version int `json:"version,omitempty"`
 
-	// Snell v6 (sing-box kernel only): default / unshaped / unsafe-raw.
+	// Snell v6 (sing-box kernel only): default / unshaped.
 	// Each enabled user's UUID doubles as the per-user PSK; no userkey needed.
 	SnellMode string `json:"mode,omitempty"`
 

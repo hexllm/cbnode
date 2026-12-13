@@ -1,6 +1,8 @@
 package singbox
 
 import (
+	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +13,16 @@ import (
 	"github.com/hexllm/cbnode/internal/config"
 	"github.com/hexllm/cbnode/internal/model"
 )
+
+func TestRouteTestContextHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := RouteTestContext(ctx, config.KernelConfig{}, routeTestSpec(nil), "example.com")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RouteTestContext error = %v, want context.Canceled", err)
+	}
+}
 
 // routeTestSpec returns a node spec with concrete custom outbound tags so the
 // production config builder can resolve panel route actions without contacting

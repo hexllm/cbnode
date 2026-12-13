@@ -511,10 +511,10 @@ github_release_json() {
     else
         api_url="${GITHUB_API_BASE}/releases/tags/${version}"
     fi
-    curl -fsSL --connect-timeout 15 --max-time 120 \
-        -H "Authorization: Bearer ${GH_TOKEN_VALUE}" \
-        -H "Accept: application/vnd.github+json" \
-        "$api_url"
+    printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN_VALUE" \
+        | curl -fsSL --connect-timeout 15 --max-time 120 --config - \
+            -H "Accept: application/vnd.github+json" \
+            "$api_url"
 }
 
 # github_asset_id <release-json> <artifact-name>: extract the numeric asset id.
@@ -548,10 +548,10 @@ download_release_asset() {
             exit 1
         fi
         log_step "Downloading ${artifact} via GitHub API (asset ${asset_id})"
-        if ! curl -fsSL --connect-timeout 15 --max-time 120 \
-            -H "Authorization: Bearer ${GH_TOKEN_VALUE}" \
-            -H "Accept: application/octet-stream" \
-            "${GITHUB_API_BASE}/releases/assets/${asset_id}" -o "$dest"; then
+        if ! printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN_VALUE" \
+            | curl -fsSL --connect-timeout 15 --max-time 120 --config - \
+                -H "Accept: application/octet-stream" \
+                "${GITHUB_API_BASE}/releases/assets/${asset_id}" -o "$dest"; then
             log_error "Failed to download ${artifact} via GitHub API"
             exit 1
         fi

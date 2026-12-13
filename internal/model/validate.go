@@ -76,15 +76,14 @@ func validateSnellSpec(n *NodeSpec) error {
 	if n.Version != 0 && n.Version != 6 {
 		return fmt.Errorf("snell: unsupported version %d (only version 6 is supported)", n.Version)
 	}
-	// unsafe-raw is only valid for a single-user inbound: its plaintext first
-	// record cannot be trial-decrypted per PSK, so the multi-PSK inbound
-	// (NewSnellMultiInbound) rejects unsafe-raw with more than one user to
-	// avoid attributing every connection to the first user.
+	// unsafe-raw is intentionally not offered: a multi-user panel cannot
+	// attribute its plaintext first record to a PSK. Only the two normal v6
+	// modes are accepted.
 	switch strings.ToLower(strings.TrimSpace(n.SnellMode)) {
-	case "", "default", "unshaped", "unsafe-raw":
+	case "", "default", "unshaped":
 		return nil
 	default:
-		return fmt.Errorf("snell: unknown mode %q (want default, unshaped or unsafe-raw)", n.SnellMode)
+		return fmt.Errorf("snell: unknown mode %q (want default or unshaped)", n.SnellMode)
 	}
 }
 

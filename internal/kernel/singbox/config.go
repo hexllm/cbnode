@@ -1249,8 +1249,8 @@ func buildAnyTLS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 }
 
 // buildSnell emits cbnode's multi-PSK Snell v6 inbound (TypeSnellMulti).
-// cloudbox contract: version fixed 6 (0 = unset → 6), mode default/unshaped/
-// unsafe-raw (empty → default), and every enabled user's UUID is both the
+// cloudbox contract: version fixed 6 (0 = unset → 6), mode default/unshaped
+// (empty → default), and every enabled user's UUID is both the
 // inbound user name and that user's PSK — clients connect natively without
 // any userkey. The inbound trial-decrypts the first record per user PSK.
 func buildSnell(base M, nc *model.NodeSpec, users []model.UserSpec) M {
