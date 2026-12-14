@@ -37,8 +37,9 @@ always `singbox`.
   http; node-level `default_outbound` (`route.final`) and
   `fallback` / `urltest` outbound groups
 - **Remote operations**: unified `agent.op` whitelist (`sysinfo` / `logs` /
-  `probe` / `test_exit` / `sys_upgrade` / `upgrade` / `reboot` / `uninstall`) over the machine
-  WS connection, with SHA256-verified self-upgrade on bare metal
+  `probe` / `route_test` / `unlock_test` / `test_exit` / `tcp_tune` /
+  `sys_upgrade` / `upgrade` / `reboot` / `uninstall`) over the machine WS
+  connection, with SHA256-verified self-upgrade on bare metal
 - **Deployment**: one process = one panel machine (Machine mode); nodes bound to
   the machine are discovered dynamically and managed automatically.
   Startup, periodic refresh, and `sync.nodes` share the same REST inventory
@@ -59,7 +60,7 @@ installer downloads `cbnode`, **verifies it against the release `checksums.txt`
 (SHA256)**, writes the config and installs `cbnode.service`. Re-running it is
 idempotent and preserves `/etc/cbnode/certs/`.
 
-One command, non-interactive:
+Development one-liner (uses the moving `dev` branch):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hexllm/cbnode/dev/install.sh | \
@@ -67,7 +68,9 @@ curl -fsSL https://raw.githubusercontent.com/hexllm/cbnode/dev/install.sh | \
     --machine-id 1 --token MACHINE_TOKEN --yes
 ```
 
-Installer actions: `install` (default) and `uninstall`.
+For production, use the fixed release tag described in
+[docs/production.md](docs/production.md); do not deploy the moving `dev`
+branch. Installer actions: `install` (default) and `uninstall`.
 
 | Flag | Meaning |
 |------|---------|
@@ -265,7 +268,7 @@ still accepted and mapped to the `upgrade` action; `agent.restart` was removed).
 ```json
 {
   "request_id": "uuid",
-  "action": "sysinfo | logs | probe | test_exit | sys_upgrade | upgrade | reboot | uninstall",
+  "action": "sysinfo | logs | probe | route_test | unlock_test | test_exit | tcp_tune | sys_upgrade | upgrade | reboot | uninstall",
   "params": {}
 }
 ```
@@ -298,17 +301,21 @@ Actions:
 | `sysinfo` | regular | — | OS / kernel / host uptime / TCP congestion / reboot-required / memory & root disk / issued certs (domain + expiry). |
 | `logs` | regular | `lines` (default 100, clamped 50–300) | `journalctl -u cbnode -n <lines> --no-pager`; secrets masked; `unsupported` without journalctl. |
 | `probe` | regular | `target` (optional) | Empty: concurrent egress IPv4/IPv6 + TCP/TLS latency to common sites. Set: resolve once, 5 serial TCP connects (1s each), success/loss + min/avg/max. |
+| `route_test` | regular | `node_id` (positive integer), `target` (required, max 255 bytes) | Read-only match of `target` against one running node's effective route; returns the matched rule index and action as JSON. The production kernel is untouched. |
+| `unlock_test` | regular | `node_id` (optional receipt marker) | Checks YouTube, Netflix, HBO Max, TikTok, Disney+, Prime Video, ChatGPT, Claude and Gemini from the machine's own egress; returns per-service `unlocked` / `locked` / `failed` plus region. |
 | `test_exit` | regular | `protocol`, `settings`, `target` (default `cp.cloudflare.com:80`) | Builds one temporary outbound with the same converter as node configs, dials `target`, sends `GET /generate_204`; reports `ok`, `duration_ms`, failure stage (`build`/`dial`/`http`), status code and masked error. `proxy_tag`/chains return `unsupported`; no config is written and the node kernel is untouched. |
+| `tcp_tune` | maintenance | `mode` (`apply` default / `status` / `rollback`), `mem` (`large` default / `small`) | Applies the 32M sysctl family to `/etc/sysctl.d/zz-tune-32m.conf` and sets `fq`; snapshots prior values for rollback. Kernel 6.6+; no automatic rollback. |
 | `sys_upgrade` | maintenance | — | `apt-get update && apt-get … full-upgrade`; reports `reboot_required`, **never auto-reboots**; `unsupported` without apt-get. |
 | `upgrade` | maintenance | `version` (empty = latest) | GitHub release download + `checksums.txt` SHA256 verify + atomic binary swap + graceful exit. |
 | `reboot` | maintenance | — | ack `accepted`, `sync` + `systemctl reboot` (fallback `/sbin/reboot`). |
 | `uninstall` | maintenance | — | ack `accepted`, stop nodes, disable/remove `cbnode.service`, remove `/etc/cbnode` and the binary, then exit. |
 
-The four maintenance actions (`sys_upgrade`, `upgrade`, `reboot`, `uninstall`)
-share a single-machine concurrency lock: a duplicate while one is running is
-rejected with `failed` / `"another maintenance operation is already running"`.
-Each action runs under a `context.WithTimeout` (sysinfo/logs/probe/test_exit
-15s, upgrade 120s, sys_upgrade 10min).
+The five maintenance actions (`sys_upgrade`, `upgrade`, `reboot`, `uninstall`,
+`tcp_tune`) share a single-machine concurrency lock: a duplicate while one is
+running is rejected with `failed` / `"another maintenance operation is already
+running"`. Each action runs under a `context.WithTimeout` (sysinfo/logs/probe/
+test_exit 15s, route_test 20s, unlock_test 45s, tcp_tune 30s, upgrade 120s,
+sys_upgrade 10min).
 
 Release assets published by CI: `cbnode-linux-amd64`, `cbnode-linux-arm64`,
 `checksums.txt`.
