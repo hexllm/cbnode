@@ -118,6 +118,11 @@ jobs:
             dist/cbnode-linux-amd64 \
             dist/cbnode-linux-arm64 \
             dist/checksums.txt --clobber
+          # The tag move above does not update an existing release's
+          # target_commitish; pin it so the rolling release points at this build.
+          release_id=$(gh release view dev --json databaseId --jq .databaseId)
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" \
+            -f target_commitish="${GITHUB_SHA}"
       - name: Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
