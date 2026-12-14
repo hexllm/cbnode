@@ -199,7 +199,6 @@ type NodeConfig struct {
 
 	// Shadowsocks
 	Cipher    string `json:"cipher,omitempty"`
-	Plugin    string `json:"plugin,omitempty"`
 	ServerKey string `json:"server_key,omitempty"`
 
 	// Trojan / AnyTLS

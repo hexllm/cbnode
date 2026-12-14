@@ -1299,7 +1299,6 @@ func computeConfigHash(cfg *model.NodeSpec) string {
 	hashCfg := *cfg
 	hashCfg.KernelType = ""                     // single-kernel sing-box, including validation
 	hashCfg.AutoTLS, hashCfg.Domain = false, "" // legacy top-level fields, not CertConfig
-	hashCfg.Plugin = ""                         // sing-box only warns about unsupported SS inbound plugins
 	if hashCfg.CertConfig != nil && cert.IsEmptyOverride(*hashCfg.CertConfig) {
 		hashCfg.CertConfig = nil
 	}

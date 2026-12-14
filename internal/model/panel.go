@@ -103,7 +103,6 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 		AutoTLS:             nc.AutoTLS,
 		Domain:              nc.Domain,
 		Cipher:              nc.Cipher,
-		Plugin:              nc.Plugin,
 		ServerKey:           nc.ServerKey,
 		TLS:                 nc.TLS,
 		TLSSettings:         cloneAnyMap(nc.TLSSettings),

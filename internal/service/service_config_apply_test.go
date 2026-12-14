@@ -97,7 +97,6 @@ func TestWSCompatibilityHintsDoNotReload(t *testing.T) {
 		{"kernel_type", func(cfg *panel.NodeConfig) { cfg.KernelType = "xray" }},
 		{"top-level auto_tls", func(cfg *panel.NodeConfig) { cfg.AutoTLS = true }},
 		{"top-level domain", func(cfg *panel.NodeConfig) { cfg.Domain = "legacy.example" }},
-		{"unsupported SS plugin", func(cfg *panel.NodeConfig) { cfg.Plugin = "legacy-plugin" }},
 		{"panel route ID", func(cfg *panel.NodeConfig) { cfg.Routes[0].ID = 2 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -28,7 +28,6 @@ type NodeSpec struct {
 	Domain           string
 
 	Cipher    string
-	Plugin    string
 	ServerKey string
 
 	TLS         int

@@ -32,6 +32,12 @@ func TestValidateCustomOutboundsForKernel(t *testing.T) {
 			wantErr:   "custom_config endpoints",
 		},
 		{
+			name:      "obsolete vless outbound rejected",
+			outbounds: []OutboundConfig{{Tag: "old", Protocol: "vless", Settings: map[string]any{"server": "1.1.1.1", "server_port": 443}}},
+			kernel:    "singbox",
+			wantErr:   "obsolete and no longer supported",
+		},
+		{
 			name: "proxy tag cycle A->B->A",
 			outbounds: []OutboundConfig{
 				{Tag: "a", Protocol: "socks", ProxyTag: "b", Settings: map[string]any{"server": "1.1.1.1", "server_port": 1080}},

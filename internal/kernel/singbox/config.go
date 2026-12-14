@@ -1167,10 +1167,6 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 	}
 	base["users"] = userList
 
-	if nc.Plugin != "" {
-		nlog.Core().Warn("sing-box shadowsocks inbound does not support plugin, ignoring", "plugin", nc.Plugin)
-	}
-
 	applyMultiplex(base, nc)
 
 	return base
