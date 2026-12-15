@@ -87,7 +87,9 @@ branch. Installer actions: `install` (default) and `uninstall`.
 
 The installer places `cbnode` in `/usr/local/bin`, writes
 `/etc/cbnode/config.yml` + `/etc/cbnode/credentials.env`, and installs
-`cbnode.service` with `Restart=always`, `RestartSec=3`, `LimitNOFILE=1048576`,
+`cbnode.service` with `Restart=always`, `RestartSec=3` (start rate limiting is
+disabled so a node that keeps failing on startup retries forever instead of
+stopping at `start-limit-hit`), `LimitNOFILE=1048576`,
 `After=network-online.target` (which is what makes the remote `upgrade` /
 `reboot` operations work). The local `http://127.0.0.1:65530/healthz` endpoint is
 a **liveness** probe only (the process is up and serving); it is not a deep

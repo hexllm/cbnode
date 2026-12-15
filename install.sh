@@ -673,8 +673,7 @@ Description=cbnode (CloudBox machine node backend)
 Documentation=https://github.com/hexllm/cbnode
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=60
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
