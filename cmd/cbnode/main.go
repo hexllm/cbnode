@@ -311,24 +311,41 @@ func waitAgentShutdown(done <-chan struct{}, stopCh <-chan os.Signal, stopping *
 // we can call these functions, but we set them here for completeness and so
 // the values are logged.
 func applyRuntimeConfig(rt config.RuntimeConfig) {
-	// GOGC — env takes precedence: only apply the config value when GOGC is
-	// not already set in the environment.
-	if rt.GoGCPercent > 0 && os.Getenv("GOGC") == "" {
-		prev := debug.SetGCPercent(rt.GoGCPercent)
-		nlog.Core().Info("runtime: GOGC set", "gogc", rt.GoGCPercent, "prev", prev)
+	// GOGC — env takes precedence: when GOGC is set in the environment, leave
+	// the runtime value alone. Otherwise always align to the target (config
+	// value when positive, Go's default 100 when cleared) so reloads that
+	// remove the setting restore the default instead of keeping the old value.
+	if os.Getenv("GOGC") == "" {
+		target := 100
+		if rt.GoGCPercent > 0 {
+			target = rt.GoGCPercent
+		}
+		prev := debug.SetGCPercent(target)
+		if prev != target {
+			nlog.Core().Info("runtime: GOGC set", "target", target, "prev", prev)
+		}
 	}
 
-	// GOMEMLIMIT — parse human-readable size string (e.g. "30MiB"). Env takes
-	// precedence: only apply the config value when GOMEMLIMIT is unset.
-	if rt.GoMemLimit != "" && os.Getenv("GOMEMLIMIT") == "" {
-		limit, err := parseMemLimit(rt.GoMemLimit)
-		if err != nil {
-			nlog.Core().Warn("runtime: invalid gomemlimit, ignoring", "value", rt.GoMemLimit, "error", err)
-		} else {
-			prev := debug.SetMemoryLimit(limit)
+	// GOMEMLIMIT — env takes precedence: when GOMEMLIMIT is set in the
+	// environment, leave the runtime value alone. Otherwise always align to
+	// the target: parsed config size, or Go's default math.MaxInt64 when
+	// cleared or invalid (invalid values warn and restore the default rather
+	// than retaining the previous limit).
+	if os.Getenv("GOMEMLIMIT") == "" {
+		target := int64(math.MaxInt64)
+		if rt.GoMemLimit != "" {
+			limit, err := parseMemLimit(rt.GoMemLimit)
+			if err != nil {
+				nlog.Core().Warn("runtime: invalid gomemlimit, restoring default", "value", rt.GoMemLimit, "error", err)
+			} else {
+				target = limit
+			}
+		}
+		prev := debug.SetMemoryLimit(target)
+		if prev != target {
 			nlog.Core().Info("runtime: GOMEMLIMIT set",
 				"limit", rt.GoMemLimit,
-				"bytes", limit,
+				"bytes", target,
 				"prev_bytes", prev,
 			)
 		}

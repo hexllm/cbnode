@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -96,6 +97,62 @@ func TestApplyRuntimeConfigEnvPrecedence(t *testing.T) {
 		}
 		if got := debug.SetMemoryLimit(64 << 20); got != 64<<20 {
 			t.Fatalf("GOMEMLIMIT config not applied: got %d, want %d", got, 64<<20)
+		}
+	})
+}
+
+// CN-BUG-009: every applyRuntimeConfig call must align the runtime to the
+// target value (env wins); clearing or invalid config restores Go defaults.
+func TestApplyRuntimeConfigResetsAndRecoversDefaults(t *testing.T) {
+	oldGC := debug.SetGCPercent(100)
+	defer debug.SetGCPercent(oldGC)
+	oldMem := debug.SetMemoryLimit(math.MaxInt64)
+	defer debug.SetMemoryLimit(oldMem)
+
+	t.Run("clearing restores defaults", func(t *testing.T) {
+		debug.SetGCPercent(33)
+		debug.SetMemoryLimit(64 << 20)
+		t.Setenv("GOGC", "")
+		t.Setenv("GOMEMLIMIT", "")
+		applyRuntimeConfig(config.RuntimeConfig{})
+		if got := debug.SetGCPercent(100); got != 100 {
+			t.Fatalf("GOGC not restored to default 100: got %d", got)
+		}
+		if got := debug.SetMemoryLimit(math.MaxInt64); got != math.MaxInt64 {
+			t.Fatalf("GOMEMLIMIT not restored to default %d: got %d", int64(math.MaxInt64), got)
+		}
+	})
+
+	t.Run("invalid gomemlimit restores default", func(t *testing.T) {
+		debug.SetGCPercent(33)
+		debug.SetMemoryLimit(64 << 20)
+		t.Setenv("GOGC", "")
+		t.Setenv("GOMEMLIMIT", "")
+		applyRuntimeConfig(config.RuntimeConfig{GoGCPercent: 34, GoMemLimit: "bogus"})
+		if got := debug.SetGCPercent(34); got != 34 {
+			t.Fatalf("GOGC config not applied: got %d, want 34", got)
+		}
+		if got := debug.SetMemoryLimit(math.MaxInt64); got != math.MaxInt64 {
+			t.Fatalf("invalid GOMEMLIMIT did not restore default %d: got %d", int64(math.MaxInt64), got)
+		}
+	})
+
+	t.Run("config values then cleared", func(t *testing.T) {
+		t.Setenv("GOGC", "")
+		t.Setenv("GOMEMLIMIT", "")
+		applyRuntimeConfig(config.RuntimeConfig{GoGCPercent: 50, GoMemLimit: "32MiB"})
+		if got := debug.SetGCPercent(50); got != 50 {
+			t.Fatalf("GOGC 50 not applied: got %d", got)
+		}
+		if got := debug.SetMemoryLimit(32 << 20); got != 32<<20 {
+			t.Fatalf("GOMEMLIMIT 32MiB not applied: got %d", got)
+		}
+		applyRuntimeConfig(config.RuntimeConfig{})
+		if got := debug.SetGCPercent(100); got != 100 {
+			t.Fatalf("GOGC not restored to 100 after clear: got %d", got)
+		}
+		if got := debug.SetMemoryLimit(math.MaxInt64); got != math.MaxInt64 {
+			t.Fatalf("GOMEMLIMIT not restored to default %d after clear: got %d", int64(math.MaxInt64), got)
 		}
 	})
 }

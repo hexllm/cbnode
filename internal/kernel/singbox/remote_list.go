@@ -23,6 +23,11 @@ import (
 // remoteListFetchTimeout bounds a single HTTP fetch of a plain-text domain list.
 const remoteListFetchTimeout = 15 * time.Second
 
+// maxRemoteListBytes is the maximum accepted size of a single remote list.
+// Reads one extra byte so larger responses are rejected instead of silently
+// truncated and cached as if complete.
+const maxRemoteListBytes = 16 << 20
+
 // remoteListRetryInterval is how often a failed fetch is retried. A goroutine
 // exits as soon as a fetch succeeds; it never polls permanently.
 const remoteListRetryInterval = 3 * time.Minute
@@ -576,7 +581,17 @@ func (m *RemoteListManager) fetch(ctx context.Context, url string) ([]byte, erro
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if resp.ContentLength > maxRemoteListBytes {
+		return nil, fmt.Errorf("remote list exceeds %d bytes", maxRemoteListBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteListBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRemoteListBytes {
+		return nil, fmt.Errorf("remote list exceeds %d bytes", maxRemoteListBytes)
+	}
+	return data, nil
 }
 
 // Close cancels every retry goroutine and prevents further Sync calls. It is

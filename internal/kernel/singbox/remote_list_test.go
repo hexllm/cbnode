@@ -433,6 +433,79 @@ func TestRemoteListManager_FailureKeepsCache(t *testing.T) {
 	}
 }
 
+// repeatReader yields an endless stream of its block without allocating the
+// full response size up front.
+type repeatReader struct {
+	block []byte
+}
+
+func (r repeatReader) Read(p []byte) (int, error) {
+	for n := 0; n < len(p); {
+		n += copy(p[n:], r.block)
+	}
+	return len(p), nil
+}
+
+// CN-BUG-010: lists larger than maxRemoteListBytes must fail instead of being
+// silently truncated; exactly maxRemoteListBytes is still accepted.
+func TestRemoteListFetchSizeLimit(t *testing.T) {
+	block := bytes.Repeat([]byte("a"), 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int64(maxRemoteListBytes)
+		if r.URL.Path == "/too-large" {
+			n++
+		}
+		_, _ = io.CopyN(w, repeatReader{block: block}, n)
+	}))
+	defer srv.Close()
+
+	m := newTestRemoteListManager(t.TempDir(), time.Hour)
+	defer m.Close()
+
+	data, err := m.fetch(context.Background(), srv.URL+"/at-limit")
+	if err != nil {
+		t.Fatalf("fetch at %d bytes: unexpected error: %v", maxRemoteListBytes, err)
+	}
+	if len(data) != maxRemoteListBytes {
+		t.Fatalf("fetch at limit returned %d bytes, want %d", len(data), maxRemoteListBytes)
+	}
+
+	_, err = m.fetch(context.Background(), srv.URL+"/too-large")
+	if err == nil {
+		t.Fatal("fetch over limit: expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "exceeds") || !strings.Contains(err.Error(), "16") {
+		t.Fatalf("fetch over limit error = %v, want it to mention exceeds/16", err)
+	}
+}
+
+// CN-BUG-010: an oversized list is a failed fetch and must not overwrite an
+// existing cache with truncated content or with an empty placeholder.
+func TestRemoteListManager_OversizeListKeepsCache(t *testing.T) {
+	block := bytes.Repeat([]byte("a"), 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.CopyN(w, repeatReader{block: block}, maxRemoteListBytes+1)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	m := newTestRemoteListManager(dir, 20*time.Millisecond)
+	defer m.Close()
+	url := srv.URL + "/list.txt"
+	if err := writeRuleSetAtomic(m.Path(url), domainListRuleSetJSON([]string{"cached.com"})); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+	m.Sync([]string{url})
+	time.Sleep(80 * time.Millisecond)
+	data, err := os.ReadFile(m.Path(url))
+	if err != nil {
+		t.Fatalf("read cache: %v", err)
+	}
+	if rs := decodeRuleSetFile(t, data); len(rs.Rules) != 1 || rs.Rules[0].DomainSuffix[0] != "cached.com" {
+		t.Fatalf("oversize list must preserve cache, got %s", data)
+	}
+}
+
 func TestRemoteListManager_FirstFailurePlaceholder(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "down", http.StatusInternalServerError)

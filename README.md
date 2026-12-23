@@ -215,6 +215,8 @@ Remote plain-text lists are managed by the node itself:
 
 - Format: one domain per line; `#` comments (full-line and trailing), blank
   lines, `*.` / `.` wildcard prefixes and duplicates are handled automatically.
+  A single list may be at most 16 MiB; larger responses are treated as fetch
+  failures and never cached as truncated content.
 - Each list is cached as a sing-box source rule_set at
   `<config_dir>/rulesets/<sha256(url)[:16]>.json` and **hot-reloaded** by
   sing-box's native file watcher — no restart, no re-push from the panel.
