@@ -284,15 +284,20 @@ func TestValidateNodeRuntimeAllowsSelfManagedTLSBeforeFilesExist(t *testing.T) {
 
 func TestValidateNodeRuntimeRejectsUnsupportedTLSMode(t *testing.T) {
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"trojan"}, &model.NodeSpec{
-		Protocol: "trojan",
-		TLS:      2,
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, nil)
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if got := err.Error(); got != "unsupported tls mode 2" {
-		t.Fatalf("unexpected error: %v", got)
+	protocols := []string{"shadowsocks", "snell", "anytls", "trojan"}
+	for _, protocol := range protocols {
+		t.Run(protocol, func(t *testing.T) {
+			err := validateNodeRuntime(cfg, protocols, &model.NodeSpec{
+				Protocol: protocol,
+				TLS:      2,
+			}, kernel.TLSCert{}, nil)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), "unsupported tls mode 2") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
 	}
 }
 

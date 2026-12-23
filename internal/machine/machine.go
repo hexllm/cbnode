@@ -613,7 +613,10 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 }
 
 // reportPendingUpgrade sends the terminal ack for a binary replacement once
-// the restarted process has a live WS session. A version mismatch leaves the
+// the restarted process has a live WS session. AgentOps.ConfirmPendingUpgrade
+// serialises the marker read/cache/send/clear sequence with HandleOp so the
+// same request cannot race a second upgrade, and keeps the marker when the WS
+// send fails so a later connection can retry. A version mismatch leaves the
 // marker for manual inspection and returns silently.
 func (o *Orchestrator) reportPendingUpgrade() {
 	o.upgradeAckMu.Lock()
@@ -625,13 +628,9 @@ func (o *Orchestrator) reportPendingUpgrade() {
 	if ops == nil || ws == nil {
 		return
 	}
-	if ack := ops.ReportPendingUpgrade(o.version); ack != nil {
-		if ws.SendAgentAck(*ack, 2*time.Second) {
-			if err := ops.ClearPendingUpgrade(); err != nil {
-				nlog.Core().Warn("agent: clear pending upgrade failed", "error", err)
-			}
-		}
-	}
+	ops.ConfirmPendingUpgrade(o.version, func(ack panel.AgentAck) bool {
+		return ws.SendAgentAck(ack, 2*time.Second)
+	})
 }
 
 // onWSStatus broadcasts WS connectivity changes to all registered nodes.

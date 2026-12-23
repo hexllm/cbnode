@@ -1421,14 +1421,16 @@ func requiresLocalTLS(spec *model.NodeSpec) bool {
 }
 
 func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert) error {
+	// tls=2 is not supported by any protocol; reject it before per-protocol
+	// certificate checks so missing certs cannot mask the real error.
+	if spec.TLS != 0 && spec.TLS != 1 {
+		return fmt.Errorf("unsupported tls mode %d", spec.TLS)
+	}
 	needsCert := false
 	switch spec.Protocol {
 	case "anytls":
 		needsCert = true
 	case "trojan":
-		if spec.TLS != 0 && spec.TLS != 1 {
-			return fmt.Errorf("unsupported tls mode %d", spec.TLS)
-		}
 		// Trojan may terminate TLS upstream (CDN/Nginx) when panel omits
 		// cert_config or leaves cert_mode empty/"none".
 		mode := ""

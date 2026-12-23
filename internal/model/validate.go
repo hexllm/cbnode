@@ -10,6 +10,11 @@ func ValidateNodeSpec(n *NodeSpec) error {
 	if n == nil {
 		return nil
 	}
+	// tls=2 is not supported by any protocol; fail before protocol-specific
+	// checks so every protocol rejects it consistently.
+	if n.TLS != 0 && n.TLS != 1 {
+		return fmt.Errorf("unsupported tls mode %d", n.TLS)
+	}
 
 	// Single-kernel node: validation always uses the sing-box support matrix.
 	// Legacy kernel hints (n.KernelType, e.g. "xray") are ignored.

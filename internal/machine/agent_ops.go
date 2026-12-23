@@ -106,6 +106,13 @@ type AgentOps struct {
 	opAcks     map[string]panel.AgentAck
 	opAckOrder []string
 
+	// pendingUpgradeMu serialises the pending-upgrade marker lifecycle
+	// (load -> build/cache succeeded ack -> send -> clear) across
+	// ReportPendingUpgrade, ClearPendingUpgrade, ConfirmPendingUpgrade and
+	// HandleOp's pending-marker check. This prevents a resent agent.op from
+	// validating an old marker or running a second upgrade concurrently.
+	pendingUpgradeMu sync.Mutex
+
 	requestExit    func(code int)
 	stopNodes      func()
 	executablePath func() (string, error)
@@ -245,6 +252,9 @@ func (a *AgentOps) HandleOp(req AgentOpRequest) {
 		})
 		return
 	}
+	if req.Action == ActionUpgrade && a.handlePendingUpgradeOp(req) {
+		return
+	}
 	if spec.maintenance {
 		if !a.maintenance.CompareAndSwap(false, true) {
 			a.sendAck(panel.AgentAck{
@@ -308,13 +318,16 @@ func (a *AgentOps) sendAck(ack panel.AgentAck) {
 
 // sendCachedAck transmits a receipt exactly as stored. Replayed acks must not
 // re-run the truncation/redaction pipeline: a second "drop the partial first
-// line" pass would make a retry's receipt differ from the original.
-func (a *AgentOps) sendCachedAck(ack panel.AgentAck) {
+// line" pass would make a retry's receipt differ from the original. It reports
+// whether a live WS session accepted the frame.
+func (a *AgentOps) sendCachedAck(ack panel.AgentAck) bool {
+	sent := false
 	if a.ws != nil {
-		a.ws.SendAgentAck(ack, a.ackTimeout)
+		sent = a.ws.SendAgentAck(ack, a.ackTimeout)
 	}
 	nlog.Core().Info("agent ack", "action", ack.Action, "status", ack.Status,
 		"request_id", ack.RequestID, "message", ack.Message)
+	return sent
 }
 
 // cachedAck returns the last receipt sent for requestID. Empty request IDs
@@ -348,6 +361,27 @@ func (a *AgentOps) rememberAck(ack panel.AgentAck) {
 		oldest := a.opAckOrder[0]
 		a.opAckOrder = a.opAckOrder[1:]
 		delete(a.opAcks, oldest)
+	}
+}
+
+// forgetAck removes a cached receipt only when it still matches ack. It is
+// used when a pending-upgrade confirmation could not be delivered so a later
+// retry re-checks the marker instead of replaying an unsent success.
+func (a *AgentOps) forgetAck(ack panel.AgentAck) {
+	if ack.RequestID == "" {
+		return
+	}
+	a.ackMu.Lock()
+	defer a.ackMu.Unlock()
+	if cached, ok := a.opAcks[ack.RequestID]; !ok || cached != ack {
+		return
+	}
+	delete(a.opAcks, ack.RequestID)
+	for i, id := range a.opAckOrder {
+		if id == ack.RequestID {
+			a.opAckOrder = append(a.opAckOrder[:i], a.opAckOrder[i+1:]...)
+			break
+		}
 	}
 }
 
@@ -1324,22 +1358,60 @@ func (a *AgentOps) runUpgrade(ctx context.Context, req AgentOpRequest) {
 	a.requestExit(0)
 }
 
-// ReportPendingUpgrade returns the terminal acknowledgement for a binary
-// replacement recorded by the previous process. It only reports success when
-// the process actually runs the recorded TargetVersion, and clears the marker
-// then. A version mismatch (or an unreadable marker) returns nil and leaves the
-// marker in place for manual inspection. The caller sends the returned ack.
-func (a *AgentOps) ReportPendingUpgrade(currentVersion string) *panel.AgentAck {
+// handlePendingUpgradeOp applies the persistent pending-upgrade marker before
+// an upgrade request may execute. It returns true when the request was fully
+// handled (succeeded replay or failed rejection) and must not fall through to
+// maintenance/runUpgrade. It returns false only when no marker exists.
+func (a *AgentOps) handlePendingUpgradeOp(req AgentOpRequest) bool {
+	a.pendingUpgradeMu.Lock()
+	defer a.pendingUpgradeMu.Unlock()
+
+	// Re-check the ack cache under the pending-upgrade lock: an async
+	// ReportPendingUpgrade/ConfirmPendingUpgrade may have just cached and
+	// cleared the marker while this request waited for the lock. Falling
+	// through here would upgrade a second time for the same request_id.
+	if ack, ok := a.cachedAck(req.RequestID); ok {
+		a.sendCachedAck(ack)
+		return true
+	}
+
 	pending, err := LoadPendingUpgrade(a.pendingUpgradePath)
 	if err != nil {
 		nlog.Core().Warn("agent: load pending upgrade failed", "error", err)
-		return nil
+		a.sendAck(panel.AgentAck{
+			RequestID: req.RequestID, Action: req.Action, Status: "failed",
+			Message:       "pending upgrade marker is unreadable; refusing upgrade until it is resolved",
+			TargetVersion: paramString(req.Params, "version"),
+		})
+		return true
 	}
-	if pending == nil || pending.TargetVersion == "" || pending.TargetVersion != currentVersion {
-		return nil
+	if pending == nil {
+		return false
 	}
-	// The orchestrator sends this receipt directly (not through sendAck), so
-	// apply the same redaction here.
+
+	if pending.TargetVersion != "" && pending.TargetVersion == a.currentVersion &&
+		pending.RequestID == req.RequestID {
+		a.confirmPendingUpgradeLocked(pending, a.currentVersion, a.sendCachedAck)
+		return true
+	}
+
+	message := "a pending upgrade is awaiting confirmation"
+	if pending.TargetVersion != "" {
+		message = fmt.Sprintf("a pending upgrade to %s is awaiting confirmation", pending.TargetVersion)
+	}
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action, Status: "failed",
+		Message:       message,
+		TargetVersion: pending.TargetVersion,
+	})
+	return true
+}
+
+// cachePendingUpgradeAck builds the succeeded receipt for a verified marker,
+// redacts it and records it for replay. Caller must hold pendingUpgradeMu.
+func (a *AgentOps) cachePendingUpgradeAck(pending *PendingUpgrade, currentVersion string) panel.AgentAck {
+	// Confirmation may be sent directly through the WS client (not sendAck),
+	// so apply the same redaction here.
 	ack := maskAck(panel.AgentAck{
 		RequestID:      pending.RequestID,
 		Action:         ActionUpgrade,
@@ -1349,12 +1421,74 @@ func (a *AgentOps) ReportPendingUpgrade(currentVersion string) *panel.AgentAck {
 		TargetVersion:  pending.TargetVersion,
 	})
 	a.rememberAck(ack)
+	return ack
+}
+
+// confirmPendingUpgradeLocked sends the verified pending-upgrade receipt and
+// clears the marker only after send reports success. On send failure the ack
+// cache entry is dropped so a later retry re-checks the retained marker. The
+// caller must hold pendingUpgradeMu.
+func (a *AgentOps) confirmPendingUpgradeLocked(pending *PendingUpgrade, currentVersion string, send func(panel.AgentAck) bool) bool {
+	ack := a.cachePendingUpgradeAck(pending, currentVersion)
+	if send == nil || !send(ack) {
+		a.forgetAck(ack)
+		return false
+	}
+	if err := ClearPendingUpgrade(a.pendingUpgradePath); err != nil {
+		nlog.Core().Warn("agent: clear pending upgrade failed", "error", err)
+		return false
+	}
+	return true
+}
+
+// ConfirmPendingUpgrade reads the pending-upgrade marker, builds and caches
+// the succeeded receipt, sends it through send and clears the marker only when
+// send returns true. It returns true when the marker was confirmed and
+// cleared. A missing/mismatched/unreadable marker or a failed send leaves the
+// marker in place (unreadable markers are only logged).
+func (a *AgentOps) ConfirmPendingUpgrade(currentVersion string, send func(panel.AgentAck) bool) bool {
+	a.pendingUpgradeMu.Lock()
+	defer a.pendingUpgradeMu.Unlock()
+
+	pending, err := LoadPendingUpgrade(a.pendingUpgradePath)
+	if err != nil {
+		nlog.Core().Warn("agent: load pending upgrade failed", "error", err)
+		return false
+	}
+	if pending == nil || pending.TargetVersion == "" || pending.TargetVersion != currentVersion {
+		return false
+	}
+	return a.confirmPendingUpgradeLocked(pending, currentVersion, send)
+}
+
+// ReportPendingUpgrade returns the terminal acknowledgement for a binary
+// replacement recorded by the previous process. It only reports success when
+// the process actually runs the recorded TargetVersion, and caches the ack for
+// replay. A version mismatch (or an unreadable marker) returns nil and leaves
+// the marker in place for manual inspection. The caller sends the returned ack
+// and then clears the marker (or uses ConfirmPendingUpgrade for the combined
+// send-and-clear path).
+func (a *AgentOps) ReportPendingUpgrade(currentVersion string) *panel.AgentAck {
+	a.pendingUpgradeMu.Lock()
+	defer a.pendingUpgradeMu.Unlock()
+
+	pending, err := LoadPendingUpgrade(a.pendingUpgradePath)
+	if err != nil {
+		nlog.Core().Warn("agent: load pending upgrade failed", "error", err)
+		return nil
+	}
+	if pending == nil || pending.TargetVersion == "" || pending.TargetVersion != currentVersion {
+		return nil
+	}
+	ack := a.cachePendingUpgradeAck(pending, currentVersion)
 	return &ack
 }
 
 // ClearPendingUpgrade removes the pending marker after the terminal ack has
 // actually been flushed to the panel.
 func (a *AgentOps) ClearPendingUpgrade() error {
+	a.pendingUpgradeMu.Lock()
+	defer a.pendingUpgradeMu.Unlock()
 	return ClearPendingUpgrade(a.pendingUpgradePath)
 }
 
@@ -1586,7 +1720,7 @@ func (a *AgentOps) runUninstall(ctx context.Context, req AgentOpRequest) {
 	// is best-effort: cleanup failure is logged but does not change the
 	// uninstall result, since the service and unit are already gone.
 	upgradeMarker := pendingUpgradeFile(a.pendingUpgradePath)
-	if err := ClearPendingUpgrade(a.pendingUpgradePath); err != nil {
+	if err := a.ClearPendingUpgrade(); err != nil {
 		nlog.Core().Warn("agent: failed to clear pending upgrade marker", "path", upgradeMarker, "error", err)
 	} else if stateDir := filepath.Dir(upgradeMarker); stateDir != "." && stateDir != string(filepath.Separator) {
 		if err := os.Remove(stateDir); err != nil && !os.IsNotExist(err) {
