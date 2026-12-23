@@ -999,17 +999,53 @@ func TestBuildConfig_GeoCustomRouteRules(t *testing.T) {
 	route := cfg["route"].(M)
 	rules := route["rules"].([]M)
 
-	// AND semantics: sniff + one plain branch (domain + domain_suffix + ip_cidr) +
-	// one merged rule_set branch + 2 private-IP blocks.
-	if len(rules) != 5 {
-		t.Fatalf("rules count: got %d, want 5", len(rules))
+	// Cross-field AND, same-field OR: domains (plain | geosite) x suffixes
+	// (plain) x ip_cidrs (plain | geoip) yields 4 combination rules.
+	// sniff + 4 rules + 2 front private-IP blocks = 7 rules.
+	if len(rules) != 7 {
+		t.Fatalf("rules count: got %d, want 7: %#v", len(rules), rules)
 	}
 	assertNoGeoMatchEntries(t, rules)
+	// 1: plain domain + plain suffix + plain ip_cidr.
 	assertMapValue(t, rules[1], "domain", []string{"full.example.com"})
 	assertMapValue(t, rules[1], "domain_suffix", []string{"example.org"})
 	assertMapValue(t, rules[1], "ip_cidr", []string{"1.1.1.0/24"})
-	assertMapValue(t, rules[2], "rule_set", []string{"geosite-netflix", "geoip-us"})
+	assertMapValue(t, rules[1], "outbound", "direct")
+	// 2: plain domain + plain suffix + geoip rule_set.
+	assertMapValue(t, rules[2], "domain", []string{"full.example.com"})
+	assertMapValue(t, rules[2], "domain_suffix", []string{"example.org"})
+	assertMapValue(t, rules[2], "rule_set", []string{"geoip-us"})
 	assertMapValue(t, rules[2], "outbound", "direct")
+	// 3: geosite rule_set + plain suffix + plain ip_cidr.
+	assertMapValue(t, rules[3], "rule_set", []string{"geosite-netflix"})
+	assertMapValue(t, rules[3], "domain_suffix", []string{"example.org"})
+	assertMapValue(t, rules[3], "ip_cidr", []string{"1.1.1.0/24"})
+	assertMapValue(t, rules[3], "outbound", "direct")
+	// 4: geosite rule_set AND geoip rule_set collide on "rule_set", so this
+	// combination is a logical AND rule carrying all three field conditions.
+	assertMapValue(t, rules[4], "type", "logical")
+	assertMapValue(t, rules[4], "mode", "and")
+	assertMapValue(t, rules[4], "outbound", "direct")
+	if _, ok := rules[4]["rule_set"]; ok {
+		t.Fatalf("logical rule must not carry rule_set at top level: %#v", rules[4])
+	}
+	logicalRules, ok := rules[4]["rules"].([]M)
+	if !ok {
+		t.Fatalf("logical rules: got %T %#v, want []M", rules[4]["rules"], rules[4]["rules"])
+	}
+	if len(logicalRules) != 3 {
+		t.Fatalf("logical subrules: got %d, want 3 (geosite + suffix + geoip): %#v", len(logicalRules), logicalRules)
+	}
+	assertMapValue(t, logicalRules[0], "rule_set", []string{"geosite-netflix"})
+	assertMapValue(t, logicalRules[1], "domain_suffix", []string{"example.org"})
+	assertMapValue(t, logicalRules[2], "rule_set", []string{"geoip-us"})
+	// Front private-IP blocks follow the structured custom rules.
+	for _, idx := range []int{5, 6} {
+		assertMapValue(t, rules[idx], "outbound", "block")
+		if cidrs, _ := rules[idx]["ip_cidr"].([]string); len(cidrs) == 0 {
+			t.Fatalf("front SSRF block %d has no ip_cidr: %#v", idx, rules[idx])
+		}
+	}
 
 	ruleSets := route["rule_set"].([]M)
 	if len(ruleSets) != 2 {

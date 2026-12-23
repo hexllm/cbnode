@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hexllm/cbnode/internal/model"
 	"github.com/hexllm/cbnode/internal/nlog"
 )
 
@@ -385,6 +386,78 @@ func compileDNSUnlockMatch(m dnsMatch, target dnsUnlockTarget, c *dnsUnlockColle
 	add("rule_set", m.ruleSets)
 	if len(m.cidrs) > 0 {
 		compiled = append(compiled, withAndFields(M{"ip_cidr": copyStrings(m.cidrs), "outbound": "direct"}, and))
+	}
+	return compiled
+}
+
+// compileCustomRouteRuleDNSUnlock compiles the structured (model.RouteMatch)
+// dns action with cross-field AND semantics. Each destination field is
+// classified separately so its plain/rule_set branches stay OR alternatives
+// within that field while domains, domain_suffixes and ip_cidrs are combined
+// by AND. The IP field is only applied to the post-resolve direct rule, so a
+// domain resolves through the unlock server first and then egresses direct
+// only when the resolved address also matches the configured ip_cidrs.
+func compileCustomRouteRuleDNSUnlock(rule model.CustomRouteRule, target dnsUnlockTarget, c *dnsUnlockCollector) []M {
+	andFields := structuredRouteAndFields(rule.Match)
+
+	domainMatch := classifyDNSMatch(rule.Match.Domains, false, c)
+	suffixMatch := classifyDNSMatch(rule.Match.DomainSuffixes, true, c)
+	cidrMatch := classifyDNSMatch(rule.Match.IPCIDRs, true, c)
+
+	domainBranches := routeBranchesFromParts("domain", domainMatch.domains, domainMatch.ruleSets)
+	suffixBranches := routeBranchesFromParts("domain_suffix", suffixMatch.suffixes, suffixMatch.ruleSets)
+	ipBranches := routeBranchesFromParts("ip_cidr", cidrMatch.cidrs, cidrMatch.ruleSets)
+	domainCombos := cartesianBranches([][]M{domainBranches, suffixBranches})
+
+	// IP-only destination: no unlock DNS server or resolve chain is needed;
+	// each ip branch becomes a direct rule with the AND constraints attached.
+	if len(domainCombos) == 0 {
+		if len(ipBranches) == 0 {
+			nlog.Core().Warn("dns unlock: dropping rule without destination match; source, port and network constraints alone cannot be expressed in DNS rules")
+			return nil
+		}
+		compiled := make([]M, 0, len(ipBranches))
+		for _, ipBranch := range ipBranches {
+			entry, _ := buildMatchRule([]M{ipBranch}, andFields)
+			entry["outbound"] = "direct"
+			compiled = append(compiled, entry)
+		}
+		return compiled
+	}
+
+	tag := c.addServer(target)
+	var compiled []M
+	for _, combo := range domainCombos {
+		dnsRule, _ := buildMatchRule(combo, andFields)
+		dnsRule["server"] = tag
+		c.dnsRules = append(c.dnsRules, dnsRule)
+
+		resolve, _ := buildMatchRule(combo, andFields)
+		resolve["action"] = "resolve"
+		resolve["server"] = tag
+		compiled = append(compiled,
+			resolve,
+			// sing-box matches route rules forward-only: the front SSRF blocks
+			// ran before this domain was resolved, so the resolved address must
+			// be re-checked here (resolve -> SSRF block -> direct).
+			M{"outbound": "block", "ip_cidr": copyStrings(ssrfPrivateIPv4CIDRs)},
+			M{"outbound": "block", "ip_cidr": copyStrings(ssrfPrivateIPv6CIDRs)},
+		)
+
+		if len(ipBranches) == 0 {
+			direct, _ := buildMatchRule(combo, andFields)
+			direct["outbound"] = "direct"
+			compiled = append(compiled, direct)
+			continue
+		}
+		for _, ipBranch := range ipBranches {
+			branches := make([]M, 0, len(combo)+1)
+			branches = append(branches, combo...)
+			branches = append(branches, ipBranch)
+			direct, _ := buildMatchRule(branches, andFields)
+			direct["outbound"] = "direct"
+			compiled = append(compiled, direct)
+		}
 	}
 	return compiled
 }

@@ -294,21 +294,34 @@ func ensureGeoRuleSets(cfg M) {
 }
 
 // ruleSetTagsOf extracts the rule_set tag list of a route rule, accepting
-// both compiled []string and raw JSON/YAML []any representations.
+// both compiled []string and raw JSON/YAML []any representations. Nested
+// conditions of logical rules are traversed so geo rule_set definitions are
+// registered for every branch of a logical AND combination too.
 func ruleSetTagsOf(rule M) []string {
+	var tags []string
 	switch v := rule["rule_set"].(type) {
 	case []string:
-		return v
+		tags = append(tags, v...)
 	case []any:
-		var tags []string
 		for _, item := range v {
 			if tag, ok := item.(string); ok {
 				tags = append(tags, tag)
 			}
 		}
-		return tags
 	}
-	return nil
+	switch children := rule["rules"].(type) {
+	case []M:
+		for _, child := range children {
+			tags = append(tags, ruleSetTagsOf(child)...)
+		}
+	case []any:
+		for _, item := range children {
+			if child, ok := item.(map[string]any); ok {
+				tags = append(tags, ruleSetTagsOf(M(child))...)
+			}
+		}
+	}
+	return tags
 }
 
 // geoRuleSetDefinition builds the remote binary rule_set definition for a
@@ -853,6 +866,156 @@ func splitGeoEntries(values []string) (plain, tags []string) {
 	return plain, tags
 }
 
+// routeBranchesFromParts builds the 0..2 OR branches of one structured match
+// field: a plain matcher branch and a rule_set branch (geo/remote tags of the
+// same field merge into one rule_set branch). Empty parts are omitted.
+func routeBranchesFromParts(plainKey string, plain, tags []string) []M {
+	var branches []M
+	if len(plain) > 0 {
+		branches = append(branches, M{plainKey: copyStrings(plain)})
+	}
+	if len(tags) > 0 {
+		branches = append(branches, M{"rule_set": copyStrings(tags)})
+	}
+	return branches
+}
+
+// routeFieldBranches partitions one structured destination field into its OR
+// branches. allowRemote enables https:// remote-list entries (domain fields
+// only); ip_cidrs keeps splitGeoEntries semantics and recognizes only
+// geoip:/geosite: tags.
+func routeFieldBranches(values []string, plainKey string, allowRemote bool, unlock *dnsUnlockCollector) []M {
+	if len(values) == 0 {
+		return nil
+	}
+	var plain, tags []string
+	if allowRemote {
+		plain, tags = splitGeoAndRemoteLists(values, unlock)
+	} else {
+		plain, tags = splitGeoEntries(values)
+	}
+	return routeBranchesFromParts(plainKey, plain, tags)
+}
+
+// cartesianBranches takes one branch list per match field and returns every
+// cross-field AND combination (OR within the branch list of each field). Empty
+// branch lists contribute no constraint; nil is returned when every field is
+// empty. Order follows the caller's field order, then branch order, so output
+// is deterministic.
+func cartesianBranches(groups [][]M) [][]M {
+	combos := [][]M{{}}
+	hasField := false
+	for _, branches := range groups {
+		if len(branches) == 0 {
+			continue
+		}
+		hasField = true
+		next := make([][]M, 0, len(combos)*len(branches))
+		for _, combo := range combos {
+			for _, branch := range branches {
+				cp := make([]M, len(combo)+1)
+				copy(cp, combo)
+				cp[len(combo)] = branch
+				next = append(next, cp)
+			}
+		}
+		combos = next
+	}
+	if !hasField {
+		return nil
+	}
+	return combos
+}
+
+// buildMatchRule merges one cross-field combination into a flat sing-box rule
+// when every branch key is distinct (e.g. domain + domain_suffix + ip_cidr).
+// When branches collide on a key (typically two rule_set branches from
+// different fields), sing-box only accepts AND via a logical rule, so the
+// result becomes {"type":"logical","mode":"and","rules":[...]} with every
+// condition (andFields included) inside rules. The bool reports logical form.
+func buildMatchRule(branches []M, andFields M) (M, bool) {
+	conflict := false
+	seen := make(map[string]bool)
+	for _, branch := range branches {
+		for k := range branch {
+			if seen[k] {
+				conflict = true
+			}
+			seen[k] = true
+		}
+	}
+	if !conflict {
+		rule := M{}
+		for _, branch := range branches {
+			for k, v := range branch {
+				rule[k] = v
+			}
+		}
+		for k, v := range andFields {
+			rule[k] = v
+		}
+		return rule, false
+	}
+
+	conditions := make([]M, 0, len(branches)+1)
+	for _, branch := range branches {
+		cp := M{}
+		for k, v := range branch {
+			cp[k] = v
+		}
+		conditions = append(conditions, cp)
+	}
+	if len(andFields) > 0 {
+		cp := M{}
+		for k, v := range andFields {
+			cp[k] = v
+		}
+		conditions = append(conditions, cp)
+	}
+	return M{
+		"type":  "logical",
+		"mode":  "and",
+		"rules": conditions,
+	}, true
+}
+
+// structuredRouteAndFields builds the cross-field AND constraints shared by
+// every compiled sub-rule of a structured route (ports, networks, source_*).
+func structuredRouteAndFields(match model.RouteMatch) M {
+	andFields := M{}
+	if len(match.Ports) > 0 {
+		ports, portRanges := splitPorts(match.Ports)
+		if len(ports) > 0 {
+			andFields["port"] = ports
+		}
+		if len(portRanges) > 0 {
+			andFields["port_range"] = portRanges
+		}
+	}
+	if len(match.Networks) > 0 {
+		networks := normalizeNetworks(match.Networks)
+		if len(networks) > 0 {
+			andFields["network"] = networks
+		}
+	}
+	if len(match.SourceCIDRs) > 0 {
+		sourceCIDRs := normalizeStrings(match.SourceCIDRs)
+		if len(sourceCIDRs) > 0 {
+			andFields["source_ip_cidr"] = sourceCIDRs
+		}
+	}
+	if len(match.SourcePorts) > 0 {
+		ports, portRanges := splitPorts(match.SourcePorts)
+		if len(ports) > 0 {
+			andFields["source_port"] = ports
+		}
+		if len(portRanges) > 0 {
+			andFields["source_port_range"] = portRanges
+		}
+	}
+	return andFields
+}
+
 func compileCustomRouteRuleUnlock(rule model.CustomRouteRule, unlock *dnsUnlockCollector) []M {
 	if rule.Disabled {
 		return nil
@@ -866,91 +1029,37 @@ func compileCustomRouteRuleUnlock(rule model.CustomRouteRule, unlock *dnsUnlockC
 			warnInvalidDNSUnlock("custom route "+rule.Name, rule.Action.Target)
 			return nil
 		}
-		m := classifyDNSMatch(rule.Match.Domains, false, unlock)
-		m = mergeDNSMatch(m, classifyDNSMatch(rule.Match.DomainSuffixes, true, unlock))
-		m = mergeDNSMatch(m, classifyDNSMatch(rule.Match.IPCIDRs, true, unlock))
-		m.ports, m.portRanges = splitPorts(rule.Match.Ports)
-		m.networks = normalizeNetworks(rule.Match.Networks)
-		m.sourceCIDRs = normalizeStrings(rule.Match.SourceCIDRs)
-		m.sourcePorts, m.sourcePortRanges = splitPorts(rule.Match.SourcePorts)
-		return compileDNSUnlockMatch(m, target, unlock)
+		return compileCustomRouteRuleDNSUnlock(rule, target, unlock)
 	}
 
 	outbound := singboxOutboundForAction(rule.Action)
 
 	// All non-empty match fields of one structured rule compile with AND
-	// semantics: sing-box ANDs distinct keys inside a single rule (values
-	// within one key stay OR). Splitting each field into its own rule would
-	// turn e.g. {ip_cidrs, ports:["443"]} into "all port-443 traffic".
-	domains, domainTags := splitGeoAndRemoteLists(rule.Match.Domains, unlock)
-	suffixes, suffixTags := splitGeoAndRemoteLists(rule.Match.DomainSuffixes, unlock)
-	cidrs, cidrTags := splitGeoEntries(rule.Match.IPCIDRs)
-	ruleSets := append(append(append([]string{}, domainTags...), suffixTags...), cidrTags...)
-
-	// Cross-field AND conditions shared by every emitted sub-rule.
-	andFields := M{}
-	if len(rule.Match.Ports) > 0 {
-		ports, portRanges := splitPorts(rule.Match.Ports)
-		if len(ports) > 0 {
-			andFields["port"] = ports
-		}
-		if len(portRanges) > 0 {
-			andFields["port_range"] = portRanges
-		}
-	}
-	if len(rule.Match.Networks) > 0 {
-		networks := normalizeNetworks(rule.Match.Networks)
-		if len(networks) > 0 {
-			andFields["network"] = networks
-		}
-	}
-	if len(rule.Match.SourceCIDRs) > 0 {
-		andFields["source_ip_cidr"] = normalizeStrings(rule.Match.SourceCIDRs)
-	}
-	if len(rule.Match.SourcePorts) > 0 {
-		ports, portRanges := splitPorts(rule.Match.SourcePorts)
-		if len(ports) > 0 {
-			andFields["source_port"] = ports
-		}
-		if len(portRanges) > 0 {
-			andFields["source_port_range"] = portRanges
-		}
-	}
-
-	// Plain destination matchers: AND across fields, OR within each list.
-	plain := M{}
-	if len(domains) > 0 {
-		plain["domain"] = copyStrings(domains)
-	}
-	if len(suffixes) > 0 {
-		plain["domain_suffix"] = copyStrings(suffixes)
-	}
-	if len(cidrs) > 0 {
-		plain["ip_cidr"] = copyStrings(cidrs)
-	}
+	// semantics: field values are OR alternatives (each field yields a plain
+	// branch and/or a rule_set branch), while fields combine via cartesian
+	// product. A combination with colliding keys (two rule_set branches) is
+	// emitted as a logical AND rule instead of silently turning AND into OR.
+	andFields := structuredRouteAndFields(rule.Match)
+	domainBranches := routeFieldBranches(rule.Match.Domains, "domain", true, unlock)
+	suffixBranches := routeFieldBranches(rule.Match.DomainSuffixes, "domain_suffix", true, unlock)
+	cidrBranches := routeFieldBranches(rule.Match.IPCIDRs, "ip_cidr", false, unlock)
+	combos := cartesianBranches([][]M{domainBranches, suffixBranches, cidrBranches})
 
 	var compiled []M
-	emit := func(match M) {
-		entry := M{"outbound": outbound}
-		for k, v := range match {
-			entry[k] = v
+	if len(combos) == 0 {
+		// Constraints without any destination matcher (e.g. only ports) stay
+		// one rule carrying just the AND fields.
+		if len(andFields) > 0 {
+			entry, _ := buildMatchRule(nil, andFields)
+			entry["outbound"] = outbound
+			compiled = append(compiled, entry)
 		}
-		for k, v := range andFields {
-			entry[k] = v
-		}
+		return compiled
+	}
+	for _, combo := range combos {
+		entry, _ := buildMatchRule(combo, andFields)
+		entry["outbound"] = outbound
 		compiled = append(compiled, entry)
-	}
-	if len(plain) > 0 {
-		emit(plain)
-	}
-	// geoip:/geosite: entries stay an alternative branch (same-kind lists
-	// merged into one rule_set), but every sub-rule still carries the other
-	// AND fields so ports/network/source constraints are never lost.
-	if len(ruleSets) > 0 {
-		emit(M{"rule_set": copyStrings(ruleSets)})
-	}
-	if len(plain) == 0 && len(ruleSets) == 0 && len(andFields) > 0 {
-		emit(M{})
 	}
 	return compiled
 }

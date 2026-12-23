@@ -695,6 +695,289 @@ func TestBuildConfig_DNSUnlockDoHCustomRoute(t *testing.T) {
 	unmarshalOptions(t, cfg)
 }
 
+// TestBuildConfig_CustomDNSStructuredFieldsAND: structured dns rules combine
+// domains and domain_suffixes across fields, keep ports/source constraints on
+// every emitted stage, and emit exactly one dns.rules entry plus one
+// resolve -> SSRF blocks -> direct chain.
+func TestBuildConfig_CustomDNSStructuredFieldsAND(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		CustomRouteRules: []panel.CustomRouteRule{
+			{
+				Name: "dns-and",
+				Match: panel.RouteMatch{
+					Domains:        []string{"unlock.example"},
+					DomainSuffixes: []string{"unlock.test"},
+					Ports:          []string{"443"},
+					SourceCIDRs:    []string{"10.0.0.0/8"},
+				},
+				Action: panel.RouteAction{Type: "dns", Target: "1.2.3.4"},
+			},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: t.TempDir()}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+
+	dnsRules := cfg["dns"].(M)["rules"].([]M)
+	if len(dnsRules) != 1 {
+		t.Fatalf("dns rules: got %d, want 1: %#v", len(dnsRules), dnsRules)
+	}
+	check := func(rule M) {
+		t.Helper()
+		assertMapValue(t, rule, "domain", []string{"unlock.example"})
+		assertMapValue(t, rule, "domain_suffix", []string{"unlock.test"})
+		assertMapValue(t, rule, "port", []int{443})
+		assertMapValue(t, rule, "source_ip_cidr", []string{"10.0.0.0/8"})
+	}
+	check(dnsRules[0])
+	assertMapValue(t, dnsRules[0], "server", "dns-unlock-1-2-3-4-53")
+
+	routeRules := cfg["route"].(M)["rules"].([]M)
+	resolveIdx := -1
+	for i, rule := range routeRules {
+		if rule["action"] == "resolve" {
+			if resolveIdx != -1 {
+				t.Fatalf("expected exactly one resolve rule, found another at %d: %#v", i, rule)
+			}
+			resolveIdx = i
+		}
+	}
+	if resolveIdx < 0 {
+		t.Fatalf("resolve rule missing: %#v", routeRules)
+	}
+	check(routeRules[resolveIdx])
+	assertMapValue(t, routeRules[resolveIdx], "action", "resolve")
+	assertMapValue(t, routeRules[resolveIdx], "server", "dns-unlock-1-2-3-4-53")
+	if resolveIdx+3 >= len(routeRules) {
+		t.Fatalf("resolve rule lacks trailing blocks/direct: %#v", routeRules)
+	}
+	direct := routeRules[resolveIdx+3]
+	check(direct)
+	assertMapValue(t, direct, "outbound", "direct")
+	assertSSRFBlocksBetweenResolveAndDirect(t, routeRules)
+	unmarshalOptions(t, cfg)
+}
+
+// TestBuildConfig_CustomDNSDomainAndIPCIDR: the configured IP CIDR belongs to
+// the post-resolve direct rule only; dns.rules and the resolve action match
+// the domain alone.
+func TestBuildConfig_CustomDNSDomainAndIPCIDR(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		CustomRouteRules: []panel.CustomRouteRule{
+			{
+				Name: "dns-ip",
+				Match: panel.RouteMatch{
+					Domains: []string{"www.example.com"},
+					IPCIDRs: []string{"1.1.1.0/24"},
+				},
+				Action: panel.RouteAction{Type: "dns", Target: "1.2.3.4"},
+			},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: t.TempDir()}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+
+	dnsRules := cfg["dns"].(M)["rules"].([]M)
+	if len(dnsRules) != 1 {
+		t.Fatalf("dns rules: got %d, want 1: %#v", len(dnsRules), dnsRules)
+	}
+	assertMapValue(t, dnsRules[0], "domain", []string{"www.example.com"})
+	assertMapValue(t, dnsRules[0], "server", "dns-unlock-1-2-3-4-53")
+	for _, key := range []string{"ip_cidr", "rule_set"} {
+		if _, ok := dnsRules[0][key]; ok {
+			t.Fatalf("dns rule must not carry %s (IP is post-resolve only): %#v", key, dnsRules[0])
+		}
+	}
+
+	routeRules := cfg["route"].(M)["rules"].([]M)
+	resolveIdx := -1
+	for i, rule := range routeRules {
+		if rule["action"] == "resolve" {
+			resolveIdx = i
+			break
+		}
+	}
+	if resolveIdx < 0 {
+		t.Fatalf("resolve rule missing: %#v", routeRules)
+	}
+	for i := 0; i < resolveIdx; i++ {
+		if cidrs, ok := routeRules[i]["ip_cidr"].([]string); ok {
+			for _, cidr := range cidrs {
+				if cidr == "1.1.1.0/24" {
+					t.Fatalf("configured ip_cidr leaked before resolve at rule %d: %#v", i, routeRules[i])
+				}
+			}
+		}
+	}
+	resolve := routeRules[resolveIdx]
+	assertMapValue(t, resolve, "domain", []string{"www.example.com"})
+	assertMapValue(t, resolve, "action", "resolve")
+	assertMapValue(t, resolve, "server", "dns-unlock-1-2-3-4-53")
+	if _, ok := resolve["ip_cidr"]; ok {
+		t.Fatalf("resolve must not carry configured ip_cidr: %#v", resolve)
+	}
+	if resolveIdx+3 >= len(routeRules) {
+		t.Fatalf("resolve rule lacks trailing blocks/direct: %#v", routeRules)
+	}
+	direct := routeRules[resolveIdx+3]
+	assertMapValue(t, direct, "domain", []string{"www.example.com"})
+	assertMapValue(t, direct, "ip_cidr", []string{"1.1.1.0/24"})
+	assertMapValue(t, direct, "outbound", "direct")
+	assertSSRFBlocksBetweenResolveAndDirect(t, routeRules)
+	unmarshalOptions(t, cfg)
+}
+
+// TestBuildConfig_CustomDNSIPOnlyNoUnlockChain: an IP-only dns rule (plain and
+// geo mixed) emits direct rules only, registers no unlock DNS server and
+// produces no resolve chain.
+func TestBuildConfig_CustomDNSIPOnlyNoUnlockChain(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		CustomRouteRules: []panel.CustomRouteRule{
+			{
+				Name: "dns-ip-only",
+				Match: panel.RouteMatch{
+					IPCIDRs: []string{"1.1.1.0/24", "geoip:us"},
+				},
+				Action: panel.RouteAction{Type: "dns", Target: "1.2.3.4"},
+			},
+		},
+	}
+	cfg, unlock := buildConfigPlan(config.KernelConfig{LogLevel: "info", ConfigDir: t.TempDir()}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if !unlock.empty() || len(unlock.dnsRules) != 0 {
+		t.Fatalf("ip-only dns rule must not register DNS unlock state: servers=%v dnsRules=%#v", unlock.serverKeys, unlock.dnsRules)
+	}
+	if _, ok := cfg["dns"]; ok {
+		t.Fatalf("ip-only dns rule must not generate a dns section: %#v", cfg["dns"])
+	}
+
+	routeRules := cfg["route"].(M)["rules"].([]M)
+	for _, rule := range routeRules {
+		if rule["action"] == "resolve" {
+			t.Fatalf("ip-only dns rule must not emit resolve: %#v", routeRules)
+		}
+	}
+	var direct []M
+	for _, rule := range routeRules {
+		if rule["outbound"] == "direct" {
+			direct = append(direct, rule)
+		}
+	}
+	if len(direct) != 2 {
+		t.Fatalf("direct rules: got %d, want 2 (plain ip_cidr + geoip rule_set): %#v", len(direct), direct)
+	}
+	assertMapValue(t, direct[0], "ip_cidr", []string{"1.1.1.0/24"})
+	assertMapValue(t, direct[1], "rule_set", []string{"geoip-us"})
+
+	ruleSets, _ := cfg["route"].(M)["rule_set"].([]M)
+	foundGeo := false
+	for _, rs := range ruleSets {
+		if rs["tag"] == "geoip-us" {
+			foundGeo = true
+		}
+	}
+	if !foundGeo {
+		t.Fatalf("geoip-us rule_set definition missing: %#v", ruleSets)
+	}
+	unmarshalOptions(t, cfg)
+}
+
+// TestBuildConfig_CustomDNSLogicalRuleSetAND: when two destination fields both
+// select geo rule_sets, the structured dns rule (and its resolve/direct route
+// rules) must use sing-box logical AND rules with conditions nested inside
+// rules and the action/server/outbound on the outer object.
+func TestBuildConfig_CustomDNSLogicalRuleSetAND(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+		CustomRouteRules: []panel.CustomRouteRule{
+			{
+				Name: "dns-logical",
+				Match: panel.RouteMatch{
+					Domains:        []string{"geosite:netflix"},
+					DomainSuffixes: []string{"geosite:example"},
+					IPCIDRs:        []string{"geoip:us"},
+					Ports:          []string{"443"},
+				},
+				Action: panel.RouteAction{Type: "dns", Target: "1.2.3.4"},
+			},
+		},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: t.TempDir()}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+
+	dnsRules := cfg["dns"].(M)["rules"].([]M)
+	if len(dnsRules) != 1 {
+		t.Fatalf("dns rules: got %d, want 1: %#v", len(dnsRules), dnsRules)
+	}
+	dnsRule := dnsRules[0]
+	assertMapValue(t, dnsRule, "type", "logical")
+	assertMapValue(t, dnsRule, "mode", "and")
+	assertMapValue(t, dnsRule, "server", "dns-unlock-1-2-3-4-53")
+	for _, key := range []string{"rule_set", "port"} {
+		if _, ok := dnsRule[key]; ok {
+			t.Fatalf("logical dns rule must not carry %s at outer level: %#v", key, dnsRule)
+		}
+	}
+	dnsChildren, ok := dnsRule["rules"].([]M)
+	if !ok || len(dnsChildren) != 3 {
+		t.Fatalf("logical dns subrules: got %#v, want 3 (geosite + geosite + port)", dnsRule["rules"])
+	}
+	assertMapValue(t, dnsChildren[0], "rule_set", []string{"geosite-netflix"})
+	assertMapValue(t, dnsChildren[1], "rule_set", []string{"geosite-example"})
+	assertMapValue(t, dnsChildren[2], "port", []int{443})
+
+	routeRules := cfg["route"].(M)["rules"].([]M)
+	resolveIdx := -1
+	for i, rule := range routeRules {
+		if rule["action"] == "resolve" {
+			resolveIdx = i
+			break
+		}
+	}
+	if resolveIdx < 0 {
+		t.Fatalf("resolve rule missing: %#v", routeRules)
+	}
+	resolve := routeRules[resolveIdx]
+	assertMapValue(t, resolve, "type", "logical")
+	assertMapValue(t, resolve, "mode", "and")
+	assertMapValue(t, resolve, "action", "resolve")
+	assertMapValue(t, resolve, "server", "dns-unlock-1-2-3-4-53")
+	if _, ok := resolve["rule_set"]; ok {
+		t.Fatalf("logical resolve must not carry rule_set at outer level: %#v", resolve)
+	}
+	direct := routeRules[resolveIdx+3]
+	assertMapValue(t, direct, "type", "logical")
+	assertMapValue(t, direct, "mode", "and")
+	assertMapValue(t, direct, "outbound", "direct")
+	directChildren, ok := direct["rules"].([]M)
+	if !ok || len(directChildren) != 4 {
+		t.Fatalf("logical direct subrules: got %#v, want 4 (three rule_sets + port)", direct["rules"])
+	}
+	assertMapValue(t, directChildren[0], "rule_set", []string{"geosite-netflix"})
+	assertMapValue(t, directChildren[1], "rule_set", []string{"geosite-example"})
+	assertMapValue(t, directChildren[2], "rule_set", []string{"geoip-us"})
+	assertMapValue(t, directChildren[3], "port", []int{443})
+
+	ruleSets := cfg["route"].(M)["rule_set"].([]M)
+	gotTags := make([]string, 0, len(ruleSets))
+	for _, rs := range ruleSets {
+		tag, _ := rs["tag"].(string)
+		gotTags = append(gotTags, tag)
+	}
+	wantTags := []string{"geoip-us", "geosite-example", "geosite-netflix"}
+	if fmt.Sprint(gotTags) != fmt.Sprint(wantTags) {
+		t.Fatalf("rule_set tags = %v, want %v", gotTags, wantTags)
+	}
+	assertSSRFBlocksBetweenResolveAndDirect(t, routeRules)
+	unmarshalOptions(t, cfg)
+}
+
 // P2-14: remote lists are production HTTPS-only.
 func TestIsRemoteListURLHTTPSOnly(t *testing.T) {
 	for _, tc := range []struct {
