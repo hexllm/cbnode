@@ -415,20 +415,21 @@ func (t *ConnTracker) deviceLimitExceededLocked(us *userStats, userID int, sourc
 	}
 	localCount := len(us.ips)
 
-	// Read an immutable snapshot copy and its receive-side freshness together.
-	globalIPs, _, globalFresh := t.globalDevices.read(userID)
-	globalStale := !globalFresh
-
-	// Stale or missing global state → local-only check. Local state is the
-	// complete truth in this case, so enforce a strict cap (no lexicographic
-	// swap-in that could leave more local devices connected than the limit).
-	if globalStale || globalIPs == nil {
-		if localCount < limit {
-			return false
-		}
-		nlog.Core().Debug("device limit: local over limit, rejecting",
+	// Never let the local device set grow past the limit, even when a fresh
+	// global snapshot could swap a lexicographically smaller IP in.
+	if localCount >= limit {
+		nlog.Core().Debug("device limit: local cap reached, rejecting",
 			"userID", userID, "ip", sourceIP, "localIPs", localCount, "limit", limit)
 		return true
+	}
+
+	// Read an immutable snapshot copy and its receive-side freshness together.
+	globalIPs, _, globalFresh := t.globalDevices.read(userID)
+
+	// Stale or missing global state → local-only check. The strict local cap
+	// above already guarantees localCount < limit, so a new IP is allowed.
+	if !globalFresh || globalIPs == nil {
+		return false
 	}
 
 	// Known globally (from other node)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -98,9 +99,25 @@ func runTCPTuneOp(t *testing.T, a *AgentOps, rec *ackRecorder, params map[string
 	t.Helper()
 	before := len(rec.snapshot())
 	requestID := fmt.Sprintf("tcp-tune-%s-%d", t.Name(), time.Now().UnixNano())
+
+	mode := paramString(params, "mode")
+	if mode == "" {
+		mode = "apply"
+	}
+	mem := paramString(params, "mem")
+	if mem == "" {
+		mem = tcpTuneMemLarge
+	}
+	expectedAcks := 1
+	if validTCPTuneMode(mode) {
+		if _, err := tcpTuneKeys(mem); err == nil {
+			expectedAcks = 2 // early running ack + terminal ack
+		}
+	}
+
 	a.HandleOp(AgentOpRequest{RequestID: requestID, Action: ActionTCPTune, Params: params})
-	acks := rec.wait(t, before+1)
-	return acks[before]
+	acks := rec.wait(t, before+expectedAcks)
+	return acks[before+expectedAcks-1]
 }
 
 func TestTCPTuneRegistryEntry(t *testing.T) {
@@ -238,5 +255,123 @@ func TestTCPTuneKernelTooOld(t *testing.T) {
 	ack := runTCPTuneOp(t, a, rec, map[string]any{"mode": "apply", "mem": "large"})
 	if ack.Status != "failed" || !strings.Contains(ack.Message, "older than 6.6") {
 		t.Fatalf("status = %q, message = %q", ack.Status, ack.Message)
+	}
+}
+
+func TestTCPTuneValidationFailuresDoNotSendRunning(t *testing.T) {
+	tests := []struct {
+		name   string
+		params map[string]any
+	}{
+		{name: "invalid mode", params: map[string]any{"mode": "bogus", "mem": "large"}},
+		{name: "invalid memory", params: map[string]any{"mode": "apply", "mem": "medium"}},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a, rec, _ := newTCPTuneTestOps(t)
+			reqID := fmt.Sprintf("req-tcp-invalid-%d", i)
+			a.HandleOp(AgentOpRequest{RequestID: reqID, Action: ActionTCPTune, Params: tc.params})
+			acks := rec.wait(t, 1)
+			if len(acks) != 1 {
+				t.Fatalf("ack count = %d, want only the failed ack: %+v", len(acks), acks)
+			}
+			if acks[0].RequestID != reqID || acks[0].Status != "failed" {
+				t.Fatalf("ack = %+v, want failed for %s", acks[0], reqID)
+			}
+			if acks[0].Status == "running" {
+				t.Fatal("invalid parameters must not emit a running ack")
+			}
+		})
+	}
+}
+
+// CN-BUG-007: tcp_tune must publish the running receipt before entering the
+// long-running apply/status/rollback work so a same-request_id retry replays
+// running instead of hitting the maintenance lock.
+func TestTCPTuneRunningAckReplayAndTerminalCache(t *testing.T) {
+	a, rec, _ := newTCPTuneTestOps(t)
+	baseExec := a.execCommand
+
+	started := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	release := func() { gateOnce.Do(func() { close(gate) }) }
+	defer release()
+
+	a.execCommand = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if name == "uname" {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-gate
+		}
+		return baseExec(ctx, name, args...)
+	}
+
+	req := AgentOpRequest{
+		RequestID: "req-tcp-1",
+		Action:    ActionTCPTune,
+		Params:    map[string]any{"mode": "apply", "mem": "large"},
+	}
+	done := make(chan struct{})
+	go func() {
+		a.HandleOp(req)
+		close(done)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("tcp_tune apply never started")
+	}
+
+	acks := rec.wait(t, 1)
+	if acks[0].RequestID != req.RequestID || acks[0].Status != "running" ||
+		acks[0].Message != "tcp_tune started" {
+		t.Fatalf("first tcp_tune ack = %+v, want running/tcp_tune started", acks[0])
+	}
+
+	// Same request_id while apply is still blocked must replay the cached
+	// running receipt, not report the maintenance lock busy error.
+	a.HandleOp(req)
+	acks = rec.wait(t, 2)
+	if acks[1].RequestID != req.RequestID || acks[1].Status != "running" ||
+		acks[1].Message != "tcp_tune started" {
+		t.Fatalf("retry ack while running = %+v, want replayed running tcp_tune started", acks[1])
+	}
+	if cached, ok := a.cachedAck(req.RequestID); !ok || cached.Status != "running" ||
+		cached.Message != "tcp_tune started" {
+		t.Fatalf("cached ack while running = (%+v, %v), want running", cached, ok)
+	}
+	for _, ack := range rec.snapshot() {
+		if ack.RequestID == req.RequestID && ack.Status == "failed" {
+			t.Fatalf("retry while running produced a failure ack: %+v", ack)
+		}
+	}
+
+	release()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("tcp_tune did not finish after releasing the apply hook")
+	}
+
+	acks = rec.wait(t, 3)
+	final := acks[2]
+	if final.RequestID != req.RequestID || final.Status != "succeeded" || final.ExitCode != 0 {
+		t.Fatalf("final tcp_tune ack = %+v, want succeeded exit 0", final)
+	}
+	if cached, ok := a.cachedAck(req.RequestID); !ok || cached.Status != "succeeded" ||
+		cached.Message != "tcp tune applied" {
+		t.Fatalf("cached ack after finish = (%+v, %v), want succeeded", cached, ok)
+	}
+
+	// After completion the same request_id replays the cached terminal ack.
+	a.HandleOp(req)
+	acks = rec.wait(t, 4)
+	if acks[3].RequestID != req.RequestID || acks[3].Status != "succeeded" ||
+		acks[3].Message != "tcp tune applied" {
+		t.Fatalf("post-completion replay ack = %+v, want succeeded terminal ack", acks[3])
 	}
 }

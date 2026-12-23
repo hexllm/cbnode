@@ -257,3 +257,187 @@ func TestRemovedUserIDs(t *testing.T) {
 		})
 	}
 }
+
+func newDeviceLimitTestTracker(t *testing.T) (*ConnTracker, *testDeviceClock, time.Time, chan struct{}) {
+	t.Helper()
+	base := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+	clock := &testDeviceClock{now: base}
+	tracker := newConnTracker(newGlobalDeviceSnapshot(clock.Now))
+	return tracker, clock, base, make(chan struct{})
+}
+
+func newDeviceLimitUserStats(ips ...string) *userStats {
+	us := &userStats{
+		ips:       make(map[string]int, len(ips)),
+		conns:     make(map[any]struct{}),
+		connCount: len(ips),
+	}
+	for _, ip := range ips {
+		us.ips[ip] = 1
+	}
+	return us
+}
+
+func deviceLimitRejected(t *testing.T, tracker *ConnTracker, us *userStats, userID int, sourceIP string, limit int) bool {
+	t.Helper()
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	return tracker.deviceLimitExceededLocked(us, userID, sourceIP, limit)
+}
+
+// CN-BUG-002: a fresh global snapshot must not allow a lexicographically
+// smaller new IP to swap into an already-full local device set.
+func TestDeviceLimitFreshSnapshotRejectsNewIPAtLocalCap(t *testing.T) {
+	tracker, _, base, session := newDeviceLimitTestTracker(t)
+	const uid = 7
+	tracker.UpdateGlobalDevices(map[int][]string{uid: {"2001:db8::99"}}, base, session)
+	us := newDeviceLimitUserStats("2001:db8::20", "2001:db8::30")
+
+	if !tracker.admitConn(us, uid, "2001:db8::10", 2, true) {
+		t.Fatal("admitConn allowed a new IP when the local device cap was already reached")
+	}
+	if len(us.ips) != 2 {
+		t.Fatalf("local IP count = %d, want 2 after rejected admission", len(us.ips))
+	}
+	if us.connCount != 2 {
+		t.Fatalf("connCount = %d, want 2 after rejected admission", us.connCount)
+	}
+}
+
+func TestDeviceLimitRejectsSequentialSmallerIPsWithoutGrowth(t *testing.T) {
+	tracker, _, base, session := newDeviceLimitTestTracker(t)
+	const uid = 7
+	tracker.UpdateGlobalDevices(map[int][]string{uid: {"2001:db8::20", "2001:db8::99"}}, base, session)
+	us := newDeviceLimitUserStats("2001:db8::20", "2001:db8::30")
+
+	for _, ip := range []string{"2001:db8::19", "2001:db8::10", "2001:db8::0f", "2001:db8::01"} {
+		if !tracker.admitConn(us, uid, ip, 2, true) {
+			t.Fatalf("admitConn(%s) = false, want rejection at local cap", ip)
+		}
+		if len(us.ips) != 2 {
+			t.Fatalf("after rejecting %s: local IPs = %v, want 2 entries", ip, us.ips)
+		}
+		if us.connCount != 2 {
+			t.Fatalf("after rejecting %s: connCount = %d, want 2", ip, us.connCount)
+		}
+	}
+	for _, existing := range []string{"2001:db8::20", "2001:db8::30"} {
+		if us.ips[existing] != 1 {
+			t.Fatalf("local IP refcount for %s = %d, want 1", existing, us.ips[existing])
+		}
+	}
+	if _, exists := us.ips["2001:db8::10"]; exists {
+		t.Fatal("rejected IP was inserted into local state")
+	}
+}
+
+func TestDeviceLimitAllowsExistingLocalIPAtCap(t *testing.T) {
+	tracker, _, base, session := newDeviceLimitTestTracker(t)
+	const uid = 7
+	tracker.UpdateGlobalDevices(map[int][]string{uid: {"2001:db8::99"}}, base, session)
+	us := newDeviceLimitUserStats("2001:db8::20", "2001:db8::30")
+
+	if tracker.admitConn(us, uid, "2001:db8::20", 2, true) {
+		t.Fatal("reconnecting an existing local IP must be allowed at the device limit")
+	}
+	if len(us.ips) != 2 {
+		t.Fatalf("local IP count = %d, want 2 after reconnect", len(us.ips))
+	}
+	if us.ips["2001:db8::20"] != 2 {
+		t.Fatalf("local IP refcount = %d, want 2 after reconnect", us.ips["2001:db8::20"])
+	}
+}
+
+func TestDeviceLimitStaleSnapshotFallsBackToLocalCap(t *testing.T) {
+	tests := []struct {
+		name   string
+		seed   bool
+		expire func(*testDeviceClock, chan struct{}, time.Time)
+	}{
+		{
+			name: "session closed",
+			seed: true,
+			expire: func(_ *testDeviceClock, session chan struct{}, _ time.Time) {
+				close(session)
+			},
+		},
+		{
+			name: "ttl expired",
+			seed: true,
+			expire: func(clock *testDeviceClock, _ chan struct{}, base time.Time) {
+				clock.Set(base.Add(globalDeviceSnapshotTTL + time.Second))
+			},
+		},
+		{
+			name:   "missing snapshot",
+			seed:   false,
+			expire: func(*testDeviceClock, chan struct{}, time.Time) {},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker, clock, base, session := newDeviceLimitTestTracker(t)
+			const uid = 7
+			if tc.seed {
+				tracker.UpdateGlobalDevices(map[int][]string{uid: {"2001:db8::99"}}, base, session)
+			}
+			tc.expire(clock, session, base)
+
+			full := newDeviceLimitUserStats("2001:db8::20", "2001:db8::30")
+			if !deviceLimitRejected(t, tracker, full, uid, "2001:db8::10", 2) {
+				t.Fatal("stale/missing snapshot must enforce the strict local cap at limit=2")
+			}
+			if len(full.ips) != 2 {
+				t.Fatalf("rejected admission changed local IP count to %d, want 2", len(full.ips))
+			}
+
+			room := newDeviceLimitUserStats("2001:db8::20", "2001:db8::30")
+			if tracker.admitConn(room, uid, "2001:db8::10", 3, true) {
+				t.Fatal("stale/missing snapshot must allow a new IP when localCount < limit")
+			}
+			if len(room.ips) != 3 || room.ips["2001:db8::10"] != 1 {
+				t.Fatalf("allowed admission local IPs = %v, want 3 entries including new IP", room.ips)
+			}
+		})
+	}
+}
+
+func TestDeviceLimitFreshSnapshotOptimisticAndLexicographicPaths(t *testing.T) {
+	tracker, _, base, session := newDeviceLimitTestTracker(t)
+	const uid = 7
+	tracker.UpdateGlobalDevices(map[int][]string{uid: {"2001:db8::30"}}, base, session)
+
+	t.Run("merged total below limit allows", func(t *testing.T) {
+		us := newDeviceLimitUserStats("2001:db8::20")
+		if tracker.admitConn(us, uid, "2001:db8::10", 3, true) {
+			t.Fatal("admission must be allowed when localCount < limit and merged total < limit")
+		}
+		if len(us.ips) != 2 || us.ips["2001:db8::10"] != 1 {
+			t.Fatalf("local IPs after allowed admission = %v, want old plus new IP", us.ips)
+		}
+	})
+
+	t.Run("globally known IP allows", func(t *testing.T) {
+		us := newDeviceLimitUserStats("2001:db8::20")
+		if deviceLimitRejected(t, tracker, us, uid, "2001:db8::30", 2) {
+			t.Fatal("fresh snapshot must allow an IP already known globally")
+		}
+	})
+
+	t.Run("lexicographically smaller IP allows", func(t *testing.T) {
+		us := newDeviceLimitUserStats("2001:db8::20")
+		if deviceLimitRejected(t, tracker, us, uid, "2001:db8::10", 2) {
+			t.Fatal("lexicographically smaller IP must be allowed when localCount < limit")
+		}
+	})
+
+	t.Run("lexicographically larger IP rejects", func(t *testing.T) {
+		us := newDeviceLimitUserStats("2001:db8::20")
+		if !deviceLimitRejected(t, tracker, us, uid, "2001:db8::40", 2) {
+			t.Fatal("lexicographically larger IP must be rejected when merged total reaches limit")
+		}
+		if len(us.ips) != 1 {
+			t.Fatalf("local IP count = %d, want 1 after rejection", len(us.ips))
+		}
+	})
+}

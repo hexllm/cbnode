@@ -1,6 +1,7 @@
 package limiter
 
 import (
+	"runtime"
 	"testing"
 	"time"
 
@@ -171,5 +172,139 @@ func TestSpeedTracker_UpdateBuckets_LogCallbackMayCallLimitedUserCount(t *testin
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("deadlock: UpdateBuckets did not finish (log callback vs RWMutex)")
+	}
+}
+
+// CN-BUG-008: a stale uuidMap entry with no bucket must not make GetLimiter
+// create a bucket after the limit was cancelled or the user was removed.
+func TestSpeedTracker_GetLimiterRejectsStaleState(t *testing.T) {
+	tests := []struct {
+		name  string
+		users []model.UserSpec
+	}{
+		{
+			name:  "limit disabled",
+			users: []model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 0}},
+		},
+		{
+			name:  "user removed",
+			users: nil,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			l := New()
+			st := NewSpeedTracker(l)
+			l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 3}})
+			st.UpdateBuckets()
+
+			// Simulate UpdateUsers changing the limiter state while the
+			// uuidMap mapping remains stale and its bucket is already gone.
+			st.mu.Lock()
+			st.uuidMap = map[string]int{"u1": 1}
+			delete(st.buckets, 1)
+			st.mu.Unlock()
+			l.UpdateUsers(tc.users)
+
+			if lim := st.GetLimiter("u1"); lim != nil {
+				t.Fatalf("GetLimiter(u1) = %v, want nil for stale state", lim)
+			}
+			st.mu.RLock()
+			_, exists := st.buckets[1]
+			st.mu.RUnlock()
+			if exists {
+				t.Fatal("stale GetLimiter inserted a bucket for an unlimited or removed user")
+			}
+		})
+	}
+}
+
+func TestSpeedTracker_CancelLimitUpdatesMetricsAndBuckets(t *testing.T) {
+	l := New()
+	st := NewSpeedTracker(l)
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 3}})
+	st.UpdateBuckets()
+
+	if !st.HasLimits() || st.LimitedUserCount() != 1 {
+		t.Fatalf("before cancel: HasLimits=%v LimitedUserCount=%d, want true/1",
+			st.HasLimits(), st.LimitedUserCount())
+	}
+	if st.GetLimiter("u1") == nil {
+		t.Fatal("expected a limiter before cancellation")
+	}
+
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 0}})
+	st.UpdateBuckets()
+
+	if st.HasLimits() || st.LimitedUserCount() != 0 {
+		t.Fatalf("after cancel: HasLimits=%v LimitedUserCount=%d, want false/0",
+			st.HasLimits(), st.LimitedUserCount())
+	}
+	if lim := st.GetLimiter("u1"); lim != nil {
+		t.Fatalf("GetLimiter(u1) after cancel = %v, want nil", lim)
+	}
+	st.mu.RLock()
+	_, exists := st.buckets[1]
+	st.mu.RUnlock()
+	if exists {
+		t.Fatal("bucket remains after limit cancellation")
+	}
+}
+
+// Deterministically cover the in-flight GetLimiter window: while GetLimiter
+// is blocked on the tracker write lock after its initial lookup, the limit is
+// cancelled. The recheck under the write lock must return nil without
+// inserting a stale bucket.
+func TestSpeedTracker_GetLimiterRechecksWhenBlockedAtWriteLock(t *testing.T) {
+	l := New()
+	st := NewSpeedTracker(l)
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 3}})
+	st.UpdateBuckets()
+
+	// Force the on-demand creation path while keeping uuidMap mapped.
+	st.mu.Lock()
+	delete(st.buckets, 1)
+	st.mu.Unlock()
+
+	st.mu.RLock()
+	got := make(chan *rate.Limiter, 1)
+	go func() {
+		got <- st.GetLimiter("u1")
+	}()
+
+	// A writer waiting on st.mu makes TryRLock fail even though we still hold
+	// the read lock, so this waits until GetLimiter is queued on st.mu.Lock.
+	deadline := time.Now().Add(3 * time.Second)
+	for st.mu.TryRLock() {
+		st.mu.RUnlock()
+		if time.Now().After(deadline) {
+			st.mu.RUnlock()
+			t.Fatal("GetLimiter did not block at the tracker write lock")
+		}
+		runtime.Gosched()
+	}
+
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 0}})
+	st.mu.RUnlock()
+
+	select {
+	case lim := <-got:
+		if lim != nil {
+			t.Fatalf("in-flight GetLimiter returned %v for a cancelled limit, want nil", lim)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("GetLimiter did not return after lock release")
+	}
+	st.mu.RLock()
+	_, exists := st.buckets[1]
+	st.mu.RUnlock()
+	if exists {
+		t.Fatal("in-flight GetLimiter inserted a stale bucket after cancellation")
+	}
+
+	st.UpdateBuckets()
+	if st.HasLimits() || st.LimitedUserCount() != 0 {
+		t.Fatalf("after UpdateBuckets: HasLimits=%v LimitedUserCount=%d, want false/0",
+			st.HasLimits(), st.LimitedUserCount())
 	}
 }

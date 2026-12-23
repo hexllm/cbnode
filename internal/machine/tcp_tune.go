@@ -72,6 +72,11 @@ func (a *AgentOps) runTCPTune(ctx context.Context, req AgentOpRequest) {
 		return
 	}
 
+	a.sendAck(panel.AgentAck{
+		RequestID: req.RequestID, Action: req.Action,
+		Status: "running", Message: "tcp_tune started",
+	})
+
 	switch mode {
 	case "status":
 		output, err := a.tcpTuneStatus(ctx, mem, keys)

@@ -125,31 +125,31 @@ func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
 	}
 	t.mu.RUnlock()
 
-	// Get user info from limiter
-	t.limiter.mu.RLock()
-	u, userExists := t.limiter.users[uid]
-	t.limiter.mu.RUnlock()
-
-	if !userExists || u.SpeedLimit <= 0 {
+	// Lock order: UpdateBuckets releases limiter.mu before taking t.mu, and
+	// Limiter never calls back into SpeedTracker while holding limiter.mu, so
+	// taking t.mu then limiter.mu here is safe. Re-check both maps under t.mu
+	// after acquiring it: UpdateBuckets may have cancelled the limit, changed
+	// the UUID mapping, or deleted the bucket since the read above.
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if cur, ok := t.uuidMap[user]; !ok || cur != uid {
 		return nil
 	}
-
-	// Create limiter on-demand
-	bytesPerSec := int(u.SpeedLimit) * 1_000_000 / 8
-	burst := bytesPerSec
-
-	lim := rate.NewLimiter(rate.Limit(bytesPerSec), burst)
-
-	t.mu.Lock()
-	// Double-check after acquiring write lock
+	t.limiter.mu.RLock()
+	u, ok := t.limiter.users[uid]
+	t.limiter.mu.RUnlock()
+	if !ok || u.SpeedLimit <= 0 {
+		return nil
+	}
+	// Double-check after acquiring the write lock: another connection may
+	// have created the bucket while this call waited.
 	if existing, ok := t.buckets[uid]; ok {
-		t.mu.Unlock()
 		return existing
 	}
+	bytesPerSec := int(u.SpeedLimit) * 1_000_000 / 8
+	lim := rate.NewLimiter(rate.Limit(bytesPerSec), bytesPerSec)
 	t.buckets[uid] = lim
 	t.hasLimits.Store(true)
-	t.mu.Unlock()
-
 	return lim
 }
 

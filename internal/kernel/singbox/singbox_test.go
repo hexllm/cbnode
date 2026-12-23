@@ -826,36 +826,42 @@ func TestGlobalDevicesKeepReceiptTimeAndSession(t *testing.T) {
 	state.addConn("203.0.113.7")
 
 	const knownIP = "198.51.100.7"
-	devices := map[int][]string{7: {knownIP}}
+	const candidateIP = "203.0.113.9"
+	devices := map[int][]string{7: {"198.51.100.7", "203.0.113.1", "203.0.113.2"}}
 	oldDone := make(chan struct{})
 	s.UpdateGlobalDevices(devices, receivedAt, oldDone)
 	if ips, gotAt, fresh := tracker.globalDevices.read(7); !fresh || gotAt != receivedAt || !ips[knownIP] {
 		t.Errorf("delayed snapshot = (%v, %v, %v), want fresh with original receipt time %v", ips, gotAt, fresh, receivedAt)
 	}
 
+	// The local state already holds one IP; limit=2 leaves room for one new
+	// device, but the fresh global snapshot pushes the merged total over the
+	// limit and the candidate falls outside the first-limit lexicographic
+	// window, so a fresh snapshot must reject it. Once the snapshot expires,
+	// the strict local-only cap (localCount 1 < 2) admits the new IP.
 	rejected := func() bool {
 		state.mu.RLock()
 		defer state.mu.RUnlock()
-		return tracker.deviceLimitExceededLocked(state, 7, knownIP, 1)
+		return tracker.deviceLimitExceededLocked(state, 7, candidateIP, 2)
 	}
 	clock.Set(receivedAt.Add(60 * time.Second))
-	if rejected() {
-		t.Error("globally known device must be allowed at exactly 60 seconds")
+	if !rejected() {
+		t.Error("fresh snapshot at exactly 60 seconds must reject a candidate outside the merged limit window")
 	}
 	clock.Set(receivedAt.Add(60*time.Second + time.Nanosecond))
-	if !rejected() {
+	if rejected() {
 		t.Error("a delayed snapshot must expire after 60 seconds from receipt")
 	}
 
 	oldAt := receivedAt.Add(2 * time.Minute)
 	clock.Set(oldAt)
 	s.UpdateGlobalDevices(devices, oldAt, oldDone)
-	if rejected() {
+	if !rejected() {
 		t.Fatal("the live session should provide a fresh device view")
 	}
 	close(oldDone)
-	if !rejected() {
-		t.Error("ending the session must immediately restore the local device limit")
+	if rejected() {
+		t.Error("ending the session must immediately restore the local-only device limit")
 	}
 
 	newAt := oldAt.Add(time.Second)
@@ -902,7 +908,7 @@ func TestGlobalDevicesFreshnessAndClear(t *testing.T) {
 	second := s.initializeConnTracker(nil)
 	sessionDone := make(chan struct{})
 	acceptedAt := clock.Now()
-	s.UpdateGlobalDevices(map[int][]string{7: {"198.51.100.7"}}, acceptedAt, sessionDone)
+	s.UpdateGlobalDevices(map[int][]string{7: {"198.51.100.7", "203.0.113.1", "203.0.113.2"}}, acceptedAt, sessionDone)
 	_, snapshotAcceptedAt, fresh := first.globalDevices.read(7)
 	if !fresh || snapshotAcceptedAt != acceptedAt {
 		t.Fatalf("initial device state freshness = (%v, %v), want fresh at %v", snapshotAcceptedAt, fresh, acceptedAt)
@@ -927,10 +933,10 @@ func TestGlobalDevicesFreshnessAndClear(t *testing.T) {
 		t.Fatalf("snapshot at exactly 60 seconds = (%v, %v), want fresh at %v", readAcceptedAt, readFresh, acceptedAt)
 	}
 	state.mu.Lock()
-	freshRejected := second.deviceLimitExceededLocked(state, 7, "198.51.100.7", 1)
+	freshRejected := second.deviceLimitExceededLocked(state, 7, "203.0.113.9", 2)
 	state.mu.Unlock()
-	if freshRejected {
-		t.Fatal("fresh global state at exactly 60 seconds must permit a globally known device")
+	if !freshRejected {
+		t.Fatal("fresh global state at exactly 60 seconds must reject a candidate outside the merged limit window")
 	}
 
 	clock.Set(acceptedAt.Add(60*time.Second + time.Nanosecond))
@@ -938,10 +944,10 @@ func TestGlobalDevicesFreshnessAndClear(t *testing.T) {
 		t.Fatal("device snapshot must be stale after 60 seconds")
 	}
 	state.mu.Lock()
-	staleRejected := second.deviceLimitExceededLocked(state, 7, "198.51.100.7", 1)
+	staleRejected := second.deviceLimitExceededLocked(state, 7, "203.0.113.9", 2)
 	state.mu.Unlock()
-	if !staleRejected {
-		t.Fatal("stale global state must fall back to the strict local device limit")
+	if staleRejected {
+		t.Fatal("stale global state must fall back to the strict local device limit below the cap")
 	}
 
 	clock.Set(acceptedAt.Add(61 * time.Second))
