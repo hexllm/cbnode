@@ -47,7 +47,7 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 			return fmt.Errorf("custom_outbounds[%d].protocol %q is obsolete and no longer supported", i, outbound.Protocol)
 		}
 		if protocol == "wireguard" {
-			return fmt.Errorf("custom_outbounds[%d].protocol %q is no longer supported: sing-box 1.14 removed the wireguard outbound (endpoint only); use custom_config endpoints instead", i, outbound.Protocol)
+			return fmt.Errorf("custom_outbounds[%d].protocol %q is no longer supported: sing-box 1.14 removed the wireguard outbound (endpoint only)", i, outbound.Protocol)
 		}
 		if kernelType != "" {
 			if _, ok := allowedProtocols[protocol]; !ok {

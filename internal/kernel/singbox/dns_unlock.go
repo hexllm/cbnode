@@ -471,120 +471,28 @@ func withAndFields(rule M, and M) M {
 }
 
 // applyDNSUnlock writes the generated dns section and route.default_domain_resolver.
-// When the user supplied a custom dns section it is never replaced; the
-// generated unlock servers/rules are merged into it instead so route actions
-// that reference dns-unlock-* tags keep working.
 func applyDNSUnlock(cfg M, c *dnsUnlockCollector) {
 	if c.empty() {
 		return
 	}
-	customDNS := false
-	if v, exists := cfg["dns"]; exists && v != nil {
-		dns, ok := v.(M)
-		if !ok {
-			// A non-object custom dns section is invalid; leave it untouched
-			// so sing-box reports the configuration error instead of us
-			// masking it.
-			nlog.Core().Warn("dns unlock: custom dns is not an object, skipping unlock merge")
-			return
-		}
-		mergeDNSUnlock(dns, c)
-		customDNS = true
-	} else {
-		servers := []M{{"type": "local", "tag": dnsDefaultTag}}
-		for _, key := range c.serverKeys {
-			servers = append(servers, c.servers[key])
-		}
-		cfg["dns"] = M{
-			"servers": servers,
-			"rules":   c.dnsRules,
-			"final":   dnsDefaultTag,
-		}
+	servers := []M{{"type": "local", "tag": dnsDefaultTag}}
+	for _, key := range c.serverKeys {
+		servers = append(servers, c.servers[key])
 	}
-	// A custom dns.final already selects the default resolver; do not override
-	// it with the generated dns-default server.
-	if !customDNS {
-		if route, ok := cfg["route"].(M); ok {
-			if _, exists := route["default_domain_resolver"]; !exists {
-				route["default_domain_resolver"] = M{"server": dnsDefaultTag}
-			}
-		}
+	cfg["dns"] = M{
+		"servers": servers,
+		"rules":   c.dnsRules,
+		"final":   dnsDefaultTag,
 	}
-}
-
-// mergeDNSUnlock merges auto-generated unlock servers and dns.rules into a
-// custom dns object. Existing tags are preserved (custom definitions win), the
-// shared dns-default resolver is added only when missing, and the custom final
-// resolver is never overridden.
-func mergeDNSUnlock(dns M, c *dnsUnlockCollector) {
-	servers, serversOK := mergeDNSList(dns["servers"])
-	if !serversOK {
-		nlog.Core().Warn("dns unlock: custom dns.servers has an unsupported shape, skipping unlock server merge")
-	} else {
-		declared := make(map[string]bool, len(servers))
-		for _, srv := range servers {
-			if tag, _ := srv["tag"].(string); tag != "" {
-				declared[tag] = true
-			}
-		}
-		if !declared[dnsDefaultTag] {
-			servers = append(servers, M{"type": "local", "tag": dnsDefaultTag})
-			declared[dnsDefaultTag] = true
-		}
-		for _, key := range c.serverKeys {
-			srv := c.servers[key]
-			tag, _ := srv["tag"].(string)
-			if tag == "" || declared[tag] {
-				continue
-			}
-			servers = append(servers, srv)
-			declared[tag] = true
-		}
-		dns["servers"] = servers
-	}
-
-	if len(c.dnsRules) > 0 {
-		rules, ok := mergeDNSList(dns["rules"])
-		if !ok {
-			// Keep the original rules untouched rather than corrupting them.
-			nlog.Core().Warn("dns unlock: custom dns.rules has an unsupported shape, skipping unlock rule merge")
-		} else {
-			dns["rules"] = append(rules, c.dnsRules...)
-		}
-	}
-	if _, exists := dns["final"]; !exists {
-		dns["final"] = dnsDefaultTag
-	}
-}
-
-// mergeDNSList normalises a dns.servers / dns.rules value into []M. The second
-// return value is false when the value exists but is not a list of objects.
-func mergeDNSList(v any) ([]M, bool) {
-	switch list := v.(type) {
-	case nil:
-		return nil, true
-	case []M:
-		return append([]M(nil), list...), true
-	case []any:
-		out := make([]M, 0, len(list))
-		for _, item := range list {
-			m, ok := item.(map[string]any)
-			if !ok {
-				return nil, false
-			}
-			out = append(out, m)
-		}
-		return out, true
-	default:
-		return nil, false
+	if route, ok := cfg["route"].(M); ok {
+		route["default_domain_resolver"] = M{"server": dnsDefaultTag}
 	}
 }
 
 // ensureRemoteListRuleSets injects local source rule_set definitions for every
-// remote plain-text list referenced by the plan. It runs after mergeCustomSingboxConfig
-// so rule_sets already declared via custom_config are neither overridden nor
-// duplicated. The on-disk files are managed by RemoteListManager and hot-reloaded
-// by sing-box's native fswatch (type local, format source).
+// remote plain-text list referenced by the plan. Existing rule_set tags are
+// kept as-is. The on-disk files are managed by RemoteListManager and
+// hot-reloaded by sing-box's native fswatch (type local, format source).
 func ensureRemoteListRuleSets(cfg M, c *dnsUnlockCollector) {
 	if len(c.listURLs) == 0 {
 		return

@@ -25,15 +25,6 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 // buildConfigPlan is buildConfig plus the DNS unlock plan, which the runtime
 // (SingBox.startLocked) uses to drive the remote plain-text domain list manager.
 func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, *dnsUnlockCollector) {
-	// Load the local custom config once: its static outbounds are part of the
-	// final outbound list that default_outbound must resolve against, and
-	// mergeCustomSingboxConfig below reuses the same decoded document.
-	customConfig, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
-	if err != nil {
-		nlog.Core().Error("failed to load custom sing-box config", "error", err)
-		customConfig = nil
-	}
-
 	var outbounds []M
 	tags := make(map[string]bool)
 
@@ -41,21 +32,6 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 	for _, co := range nc.CustomOutbounds {
 		outbounds = append(outbounds, outboundConfigToSingbox(co))
 		tags[strings.ToLower(strings.TrimSpace(co.Tag))] = true
-	}
-
-	// Static outbounds from local config file
-	for _, co := range kcfg.CustomOutbound {
-		tag, _ := co["tag"].(string)
-		raw := make(M, len(co))
-		for k, v := range co {
-			raw[k] = v
-		}
-		if tag != "" {
-			tag = strings.ToLower(strings.TrimSpace(tag))
-			raw["tag"] = tag
-			tags[tag] = true
-		}
-		outbounds = append(outbounds, raw)
 	}
 
 	// Add default outbounds only if not already defined
@@ -79,10 +55,11 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 		cfg["inbounds"] = []M{inbound}
 	}
 
-	// Merge panel routes and static config routes, collecting the DNS unlock plan.
+	// Build panel routes and structured/raw custom routes, collecting the DNS
+	// unlock plan.
 	unlock := newDNSUnlockCollector(kcfg.ConfigDir)
-	availableTags := outboundTagSet(nc, kcfg, customConfig)
-	cfg["route"] = buildRoutesWithFinal(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), nc.DefaultOutbound, availableTags, unlock, nc.BlockBitTorrent, nc.BlockWebRTC)
+	availableTags := outboundTagSet(nc)
+	cfg["route"] = buildRoutesWithFinal(nc.Routes, nc.CustomRouteRules, nc.CustomRoutes, nc.DefaultOutbound, availableTags, unlock, nc.BlockBitTorrent, nc.BlockWebRTC)
 
 	// Automatically enable rule_set caching (cache_file) when panel routes
 	// reference geoip:/geosite: entries so that the downloaded .srs rule_set
@@ -96,9 +73,7 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 		}
 	}
 
-	mergeCustomSingboxConfig(cfg, customConfig)
-	// Generate the DNS unlock section, merging unlock servers/rules into a
-	// custom dns section instead of replacing it.
+	// Generate the DNS unlock section.
 	applyDNSUnlock(cfg, unlock)
 	ensureRemoteListRuleSets(cfg, unlock)
 	ensureDNSOutbound(cfg)
@@ -131,9 +106,8 @@ func ensureDNSOutbound(cfg M) {
 // normalizeOutboundTagReferences rewrites case-insensitive outbound references
 // to the actual tag spelling declared by the final outbound list. sing-box
 // resolves tags exactly, while the panel validation layer compares them
-// case-insensitively; custom_config outbounds keep their original casing.
-// References that do not match any outbound tag are left untouched so the
-// validation layer / user can report them.
+// case-insensitively. References that do not match any outbound tag are left
+// untouched so the validation layer / user can report them.
 func normalizeOutboundTagReferences(cfg M) {
 	outbounds, ok := cfg["outbounds"].([]M)
 	if !ok {
@@ -237,10 +211,9 @@ func routeUsesDNSOut(route M) bool {
 }
 
 // ensureGeoRuleSets injects remote .srs rule_set definitions for every
-// geoip-*/geosite-* tag referenced by route rules. It runs after
-// mergeCustomSingboxConfig so rule_sets already declared via custom_config are
-// neither overridden nor duplicated. Injected definitions are deduplicated
-// and sorted by tag for a stable config.
+// geoip-*/geosite-* tag referenced by route rules. Already declared rule_sets
+// are kept as-is; injected definitions are deduplicated and sorted by tag for
+// a stable config.
 func ensureGeoRuleSets(cfg M) {
 	route, ok := cfg["route"].(M)
 	if !ok {
@@ -387,10 +360,10 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 }
 
 // outboundTagSet returns every tag that can appear in the final outbound list:
-// panel/static custom outbounds, outbounds merged from custom_config, and the
-// built-ins. It is computed before route compilation so default_outbound can be
-// resolved without depending on the later merge order.
-func outboundTagSet(nc *model.NodeSpec, kcfg config.KernelConfig, custom map[string]any) map[string]struct{} {
+// panel custom outbounds and the built-ins. It is computed before route
+// compilation so default_outbound can be resolved without depending on the
+// later merge order.
+func outboundTagSet(nc *model.NodeSpec) map[string]struct{} {
 	tags := map[string]struct{}{"direct": {}, "block": {}}
 	add := func(tag string) {
 		if tag = strings.ToLower(strings.TrimSpace(tag)); tag != "" {
@@ -400,16 +373,6 @@ func outboundTagSet(nc *model.NodeSpec, kcfg config.KernelConfig, custom map[str
 	if nc != nil {
 		for _, outbound := range nc.CustomOutbounds {
 			add(outbound.Tag)
-		}
-	}
-	for _, outbound := range kcfg.CustomOutbound {
-		tag, _ := outbound["tag"].(string)
-		add(tag)
-	}
-	if items, ok := model.ToSliceOfMaps(custom["outbounds"]); ok {
-		for _, item := range items {
-			tag, _ := item["tag"].(string)
-			add(tag)
 		}
 	}
 	return tags
@@ -561,13 +524,6 @@ func normalizeSnellVersion(v any) any {
 		}
 	}
 	return v
-}
-
-func mergeRouteList(a, b []map[string]any) []map[string]any {
-	res := make([]map[string]any, 0, len(a)+len(b))
-	res = append(res, a...)
-	res = append(res, b...)
-	return res
 }
 
 // ssrfPrivateIPv4CIDRs / ssrfPrivateIPv6CIDRs are the private/reserved ranges
@@ -1113,80 +1069,6 @@ func copyStrings(src []string) []string {
 	out := make([]string, len(src))
 	copy(out, src)
 	return out
-}
-
-// mergeCustomSingboxConfig merges an already-decoded custom_config document.
-func mergeCustomSingboxConfig(cfg M, custom map[string]any) {
-	if custom == nil {
-		return
-	}
-
-	// dns — custom replaces
-	if v, ok := custom["dns"]; ok {
-		cfg["dns"] = v
-	}
-
-	// experimental — custom replaces
-	if v, ok := custom["experimental"]; ok {
-		cfg["experimental"] = v
-	}
-
-	// outbounds — append custom entries
-	if v, ok := custom["outbounds"]; ok {
-		if existing, ok := cfg["outbounds"].([]M); ok {
-			cfg["outbounds"] = kernel.MergeAppendList(existing, v)
-		}
-	}
-
-	// endpoints (sing-box 1.11+ wireguard etc.) — append
-	if v, ok := custom["endpoints"]; ok {
-		if existing, ok := cfg["endpoints"].([]M); ok {
-			cfg["endpoints"] = kernel.MergeAppendList(existing, v)
-		} else {
-			if items := kernel.MergeAppendList(nil, v); len(items) > 0 {
-				cfg["endpoints"] = items
-			}
-		}
-	}
-
-	// route — merge sub-fields
-	if customRoute, ok := custom["route"]; ok {
-		if customRouteMap, ok := customRoute.(map[string]any); ok {
-			mergeCustomSingboxRoute(cfg, customRouteMap)
-		}
-	}
-}
-
-func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
-	route, ok := cfg["route"].(M)
-	if !ok {
-		route = M{}
-		cfg["route"] = route
-	}
-
-	// rules — custom rules prepended (so they match before panel rules)
-	if v, ok := customRoute["rules"]; ok {
-		if existing, ok := route["rules"].([]M); ok {
-			route["rules"] = kernel.MergePrependList(existing, v)
-		}
-	}
-
-	// rule_set — custom rule_sets appended
-	if v, ok := customRoute["rule_set"]; ok {
-		if existing, ok := route["rule_set"].([]M); ok {
-			route["rule_set"] = kernel.MergeAppendList(existing, v)
-		} else {
-			route["rule_set"] = kernel.MergeAppendList(nil, v)
-		}
-	}
-
-	// final, auto_detect_interface, default_interface, etc. — custom overrides
-	for k, v := range customRoute {
-		if k == "rules" || k == "rule_set" {
-			continue
-		}
-		route[k] = v
-	}
 }
 
 func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {

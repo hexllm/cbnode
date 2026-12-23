@@ -18,7 +18,7 @@ func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, err
 	}
 	if event.Config != nil {
 		var err error
-		translated.Config, err = model.NodeSpecFromPanelValidated(event.Config, kcfg)
+		translated.Config, err = model.NodeSpecFromPanelValidated(event.Config)
 		if err != nil {
 			return Event{}, fmt.Errorf("translate node config: %w", err)
 		}

@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hexllm/cbnode/internal/config"
 	"github.com/hexllm/cbnode/internal/panel"
 )
 
@@ -22,7 +21,7 @@ func TestNodeSpecFromPanelValidated(t *testing.T) {
 				Action: panel.RouteAction{Type: "route", Target: "proxy"},
 				Match:  panel.RouteMatch{DomainSuffixes: []string{"example.com"}},
 			}},
-		}, config.KernelConfig{Type: "singbox"})
+		})
 		if err != nil {
 			t.Fatalf("NodeSpecFromPanelValidated: %v", err)
 		}
@@ -39,7 +38,7 @@ func TestNodeSpecFromPanelValidated(t *testing.T) {
 			CustomOutbounds: []panel.OutboundConfig{{
 				Tag: "cb-group", Protocol: "fallback", Settings: map[string]any{"members": []any{"direct"}},
 			}},
-		}, config.KernelConfig{Type: "singbox"})
+		})
 		if err != nil {
 			t.Fatalf("NodeSpecFromPanelValidated: %v", err)
 		}
@@ -55,7 +54,7 @@ func TestNodeSpecFromPanelValidated(t *testing.T) {
 			CustomOutbounds: []panel.OutboundConfig{{
 				Tag: "proxy", Protocol: "socks", ProxyTag: "missing", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080},
 			}},
-		}, config.KernelConfig{Type: "singbox"})
+		})
 		if err == nil {
 			t.Fatal("expected error, got nil")
 		}
@@ -71,7 +70,7 @@ func TestNodeSpecFromPanelValidated(t *testing.T) {
 			CustomOutbounds: []panel.OutboundConfig{{
 				Tag: "hy1", Protocol: "hysteria", Settings: map[string]any{"server": "2.2.2.2", "server_port": 8443},
 			}},
-		}, config.KernelConfig{Type: "singbox"})
+		})
 		if err == nil {
 			t.Fatal("expected error, got nil")
 		}
@@ -91,7 +90,7 @@ func TestNodeSpecFromPanelValidated(t *testing.T) {
 				Action: panel.RouteAction{Type: "route", Target: "missing"},
 				Match:  panel.RouteMatch{DomainSuffixes: []string{"example.com"}},
 			}},
-		}, config.KernelConfig{Type: "singbox"})
+		})
 		if err == nil {
 			t.Fatal("expected error, got nil")
 		}

@@ -48,7 +48,7 @@
 ## Application Order
 
 1. Non-DNS structured `custom_route_rules` (highest priority)
-2. Raw `custom_routes` (plus static `kernel.custom_route`) — the escape hatch, below structured rules
+2. Raw `custom_routes` — the escape hatch, below structured rules
 3. Built-in private/SSRF blocklist rules, emitted as front blocks. They cover
    IPv4 `0.0.0.0/8`, RFC1918, CGNAT, loopback, link-local, documentation
    (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), benchmarking,

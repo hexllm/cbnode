@@ -79,7 +79,7 @@ func (p *MachinePanelControlPlane) Initial(ctx context.Context, statuses chan<- 
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial users: %w", err)
 	}
-	bootstrap.Config, err = model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
+	bootstrap.Config, err = model.NodeSpecFromPanelValidated(configSnapshot)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config normalize: %w", err)
 	}
@@ -117,7 +117,7 @@ func (p *MachinePanelControlPlane) PollConfig(ctx context.Context) (ConfigSnapsh
 	if err != nil || cfg == nil {
 		return ConfigSnapshot{}, err
 	}
-	spec, err := model.NodeSpecFromPanelValidated(cfg, p.kcfg)
+	spec, err := model.NodeSpecFromPanelValidated(cfg)
 	if err != nil {
 		return ConfigSnapshot{}, fmt.Errorf("machine poll normalize: %w", err)
 	}

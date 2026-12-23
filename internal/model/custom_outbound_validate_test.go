@@ -29,7 +29,7 @@ func TestValidateCustomOutboundsForKernel(t *testing.T) {
 		{
 			name:      "wireguard rejected even without kernel matrix",
 			outbounds: []OutboundConfig{{Tag: "warp", Protocol: "wireguard", Settings: map[string]any{"server": "1.1.1.1", "server_port": 2408, "private_key": "pk"}}},
-			wantErr:   "custom_config endpoints",
+			wantErr:   "no longer supported",
 		},
 		{
 			name:      "obsolete vless outbound rejected",

@@ -4,17 +4,15 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
-
-	"github.com/hexllm/cbnode/internal/config"
 )
 
-func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
+func ValidateNodeSpec(n *NodeSpec) error {
 	if n == nil {
 		return nil
 	}
 
 	// Single-kernel node: validation always uses the sing-box support matrix.
-	// Legacy kernel hints (kcfg.Type / n.KernelType, e.g. "xray") are ignored.
+	// Legacy kernel hints (n.KernelType, e.g. "xray") are ignored.
 	const kernelType = "singbox"
 
 	if err := validateSnellSpec(n); err != nil {
@@ -31,16 +29,8 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 		}
 	}
 
-	additionalOutboundSources, err := collectAdditionalOutboundTagSources(kcfg.CustomConfig, kcfg.CustomOutbound)
-	if err != nil {
-		return fmt.Errorf("collect additional outbound tags: %w", err)
-	}
-	if err := validateOutboundTagCollisions(n.CustomOutbounds, additionalOutboundSources); err != nil {
-		return fmt.Errorf("validate outbound tags: %w", err)
-	}
-	additionalTags := additionalTagNames(additionalOutboundSources)
-	availableTags := buildAvailableOutboundTags(n.CustomOutbounds, additionalTags)
-	if err := ValidateCustomOutboundsForKernel(n.CustomOutbounds, kernelType, additionalTags); err != nil {
+	availableTags := buildAvailableOutboundTags(n.CustomOutbounds)
+	if err := ValidateCustomOutboundsForKernel(n.CustomOutbounds, kernelType, nil); err != nil {
 		return fmt.Errorf("validate custom outbounds: %w", err)
 	}
 	if err := ValidateCustomRouteRules(n.CustomRouteRules, kernelType, availableTags); err != nil {
@@ -126,19 +116,13 @@ func validateShadowsocksSpec(n *NodeSpec) error {
 	return nil
 }
 
-func buildAvailableOutboundTags(structured []OutboundConfig, rawTags []string) map[string]struct{} {
+func buildAvailableOutboundTags(structured []OutboundConfig) map[string]struct{} {
 	available := map[string]struct{}{
 		"direct": {},
 		"block":  {},
 	}
 	for _, outbound := range structured {
 		tag := strings.ToLower(strings.TrimSpace(outbound.Tag))
-		if tag != "" {
-			available[tag] = struct{}{}
-		}
-	}
-	for _, tag := range rawTags {
-		tag = strings.ToLower(strings.TrimSpace(tag))
 		if tag != "" {
 			available[tag] = struct{}{}
 		}

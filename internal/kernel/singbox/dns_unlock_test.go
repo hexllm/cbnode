@@ -3,7 +3,6 @@ package singbox
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -375,64 +374,6 @@ func TestBuildConfig_DNSUnlockDedupServer(t *testing.T) {
 	servers := cfg["dns"].(M)["servers"].([]M)
 	if len(servers) != 2 {
 		t.Fatalf("same IP:port must dedup to one unlock server, got %d", len(servers))
-	}
-	unmarshalOptions(t, cfg)
-}
-
-func TestBuildConfig_DNSUnlockMergesCustomDNS(t *testing.T) {
-	dir := t.TempDir()
-	customPath := filepath.Join(dir, "custom.json")
-	customJSON := `{"dns":{"servers":[{"type":"udp","tag":"my-dns","server":"9.9.9.9"}],"final":"my-dns"}}`
-	if err := os.WriteFile(customPath, []byte(customJSON), 0o600); err != nil {
-		t.Fatalf("write custom: %v", err)
-	}
-	listURL := "https://lists.example.com/x.list"
-	nc := &panel.NodeConfig{
-		Protocol:   "shadowsocks",
-		ServerPort: 111,
-		Cipher:     "aes-128-gcm",
-		Routes: []panel.RouteRule{
-			{ID: 1, Match: []string{"netflix.com", listURL}, Action: "dns", ActionValue: "1.2.3.4"},
-		},
-	}
-	cfg := buildConfig(config.KernelConfig{LogLevel: "info", ConfigDir: dir, CustomConfig: customPath}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
-
-	// Custom dns is preserved (final stays my-dns) but the generated unlock
-	// servers/rules are merged in so route resolve actions can find them.
-	dns := cfg["dns"].(M)
-	assertMapValue(t, dns, "final", "my-dns")
-	if _, ok := cfg["route"].(M)["default_domain_resolver"]; ok {
-		t.Fatal("must not inject default_domain_resolver when custom dns is present")
-	}
-	unlockTag := dnsUnlockTag("1.2.3.4", 53)
-	serverTags := make(map[string]bool)
-	serverList, _ := dns["servers"].([]M)
-	for _, srv := range serverList {
-		tag, _ := srv["tag"].(string)
-		serverTags[tag] = true
-	}
-	for _, want := range []string{"my-dns", dnsDefaultTag, unlockTag} {
-		if !serverTags[want] {
-			t.Errorf("custom dns missing merged server %q, got %v", want, serverTags)
-		}
-	}
-	foundUnlockRule := false
-	ruleList, _ := dns["rules"].([]M)
-	for _, rule := range ruleList {
-		if server, _ := rule["server"].(string); server == unlockTag {
-			foundUnlockRule = true
-		}
-	}
-	if !foundUnlockRule {
-		t.Errorf("custom dns missing unlock rules for %q", unlockTag)
-	}
-	// Remote list rule_set is still injected and resolve/direct rules remain.
-	byTag := make(map[string]M)
-	for _, rs := range cfg["route"].(M)["rule_set"].([]M) {
-		byTag[rs["tag"].(string)] = rs
-	}
-	if _, ok := byTag[remoteListTag(listURL)]; !ok {
-		t.Fatal("remote list rule_set must still be injected under custom dns")
 	}
 	unmarshalOptions(t, cfg)
 }

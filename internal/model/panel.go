@@ -116,9 +116,9 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 	}
 }
 
-func NodeSpecFromPanelValidated(nc *panel.NodeConfig, kcfg config.KernelConfig) (*NodeSpec, error) {
+func NodeSpecFromPanelValidated(nc *panel.NodeConfig) (*NodeSpec, error) {
 	spec := NodeSpecFromPanel(nc)
-	if err := ValidateNodeSpec(spec, kcfg); err != nil {
+	if err := ValidateNodeSpec(spec); err != nil {
 		return nil, err
 	}
 	return spec, nil

@@ -98,20 +98,6 @@ type KernelConfig struct {
 	Type      string `yaml:"type"`
 	ConfigDir string `yaml:"config_dir"`
 	LogLevel  string `yaml:"log_level"`
-
-	// CustomOutbound adds outbound entries to the generated kernel config.
-	// Each item is a raw sing-box-native outbound object.
-	CustomOutbound []map[string]any `yaml:"custom_outbound"`
-
-	// CustomRoute adds route rules to the generated kernel config.
-	// Each item is a raw kernel-native route rule object.
-	CustomRoute []map[string]any `yaml:"custom_route"`
-
-	// CustomConfig is the path to a kernel-native config file (JSON or YAML)
-	// that is deep-merged into the auto-generated config. This enables full
-	// customization of dns, outbounds, endpoints, route, experimental, etc.
-	// Compatible with V2bX OriginalPath format.
-	CustomConfig string `yaml:"custom_config"`
 }
 
 type CertConfig struct {

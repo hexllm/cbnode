@@ -21,11 +21,6 @@ kernel:
   config_dir: /etc/cbnode
   log_level: warn
 
-  # Optional sing-box-native customisation.
-  # custom_config: /etc/cbnode/custom.json
-  # custom_outbound: []
-  # custom_route: []
-
 cert:
   # cert_mode: http | dns | self | file | content | none
   # auto_tls: true

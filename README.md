@@ -167,16 +167,6 @@ Useful keys:
 - `kernel.config_dir` — working directory for generated state; defaults to the
   config file's directory. Each discovered node gets its own
   `<config_dir>/node-<id>` subdirectory.
-- `kernel.custom_config` — path to a sing-box-native JSON/YAML file merged into
-  the generated config with a narrow, explicit policy: `experimental` is
-  **replaced** by the custom value, a custom `dns` section is kept and the
-  generated DNS-unlock servers/rules are **merged into it** when unlock routes
-  exist; `outbounds` and `endpoints` are **appended**; `route.rule_set` is
-  **appended** and `route.rules` is **prepended** (custom rules match before
-  panel rules), while other `route` keys override the generated ones. Other
-  top-level sections (for example `inbounds` and `log`) are **not** merged.
-- `kernel.custom_outbound` / `kernel.custom_route` — raw sing-box-native
-  outbound / route rule entries.
 - `cert.cert_mode` — `http` | `dns` | `self` | `file` | `content` | `none`;
   certificates are stored under `<config_dir>/certs`.
 - `health_port` — local `/healthz` endpoint (`0` = disabled).

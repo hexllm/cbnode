@@ -4,8 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,27 +52,6 @@ func TestBuildConfig_DefaultOutbound(t *testing.T) {
 		cfg := buildConfig(config.KernelConfig{LogLevel: "warn"}, groupTestNode(""), testUsers, kernel.TLSCert{})
 		route := cfg["route"].(M)
 		assertMapValue(t, route, "final", "direct")
-	})
-
-	t.Run("local custom outbound tag resolves", func(t *testing.T) {
-		cfg := buildConfig(config.KernelConfig{
-			LogLevel:       "warn",
-			CustomOutbound: []map[string]any{{"tag": "static-exit", "type": "socks", "server": "3.3.3.3", "server_port": 1080}},
-		}, groupTestNode("static-exit"), testUsers, kernel.TLSCert{})
-		route := cfg["route"].(M)
-		assertMapValue(t, route, "final", "static-exit")
-	})
-
-	t.Run("custom_config outbound tag resolves with real casing", func(t *testing.T) {
-		dir := t.TempDir()
-		path := filepath.Join(dir, "custom.json")
-		data := `{"outbounds":[{"type":"socks","tag":"Local-Exit","server":"4.4.4.4","server_port":1080}]}`
-		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cfg := buildConfig(config.KernelConfig{LogLevel: "warn", CustomConfig: path}, groupTestNode("local-exit"), testUsers, kernel.TLSCert{})
-		route := cfg["route"].(M)
-		assertMapValue(t, route, "final", "Local-Exit")
 	})
 }
 
@@ -266,31 +244,34 @@ func TestFallbackGroupStartsInSingbox(t *testing.T) {
 }
 
 func TestBuildConfig_GroupMemberTagCasing(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "custom.json")
-	data := `{"outbounds":[{"type":"socks","tag":"Local-Exit","server":"4.4.4.4","server_port":1080}]}`
-	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	node := testNodeSpec(&panel.NodeConfig{
 		Protocol:        "shadowsocks",
 		ServerPort:      111,
 		Cipher:          "aes-128-gcm",
 		DefaultOutbound: "local-group",
 		CustomOutbounds: []panel.OutboundConfig{
+			{Tag: "Local-Exit", Protocol: "socks", Settings: map[string]any{"server": "4.4.4.4", "server_port": 1080}},
 			{Tag: "local-group", Protocol: "fallback", Settings: map[string]any{"members": []any{"local-exit"}}},
 		},
 	})
-	cfg := buildConfig(config.KernelConfig{LogLevel: "warn", CustomConfig: path}, node, testUsers, kernel.TLSCert{})
+	cfg := buildConfig(config.KernelConfig{LogLevel: "warn"}, node, testUsers, kernel.TLSCert{})
+	actualTags := map[string]string{}
+	var group M
 	for _, outbound := range cfg["outbounds"].([]M) {
-		if outbound["tag"] != "local-group" {
-			continue
+		tag, _ := outbound["tag"].(string)
+		actualTags[strings.ToLower(tag)] = tag
+		if tag == "local-group" {
+			group = outbound
 		}
-		members, ok := outbound["members"].([]string)
-		if !ok || len(members) != 1 || members[0] != "Local-Exit" {
-			t.Fatalf("members = %#v, want [Local-Exit]", outbound["members"])
-		}
-		return
 	}
-	t.Fatal("local-group outbound missing")
+	if actualTags["local-exit"] != "local-exit" {
+		t.Fatalf("exit outbound tag = %q, want local-exit", actualTags["local-exit"])
+	}
+	if group == nil {
+		t.Fatal("local-group outbound missing")
+	}
+	members, ok := group["members"].([]string)
+	if !ok || len(members) != 1 || members[0] != "local-exit" {
+		t.Fatalf("members = %#v, want [local-exit]", group["members"])
+	}
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -346,52 +345,31 @@ func TestBuildConfig(t *testing.T) {
 }
 
 func TestBuildConfig_OutboundPriority(t *testing.T) {
-	kcfg := config.KernelConfig{
-		LogLevel: "info",
-		CustomOutbound: []map[string]any{
-			{"tag": "block", "type": "dns"}, // Local static override
-		},
-	}
 	nc := &panel.NodeConfig{
 		Protocol:   "shadowsocks",
 		ServerPort: 111,
 		Cipher:     "aes-128-gcm",
 		CustomOutbounds: []panel.OutboundConfig{
-			{Tag: "direct", Protocol: "socks", Settings: map[string]any{"address": "1.2.3.4"}}, // Panel override
+			{Tag: "direct", Protocol: "socks", Settings: map[string]any{"server": "1.2.3.4", "server_port": 1080}}, // Panel override
+			{Tag: "Proxy", Protocol: "socks", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}},
 		},
 	}
 
-	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	outbounds := cfg["outbounds"].([]M)
 
-	// We have 2 overrides in input, so we should have exactly 2 outbounds total
-	// (no auto-generated defaults for these tags)
-	if len(outbounds) != 2 {
-		t.Errorf("outbounds: got %d, want 2", len(outbounds))
+	// Panel outbounds keep their order; a panel "direct" replaces the
+	// auto-generated default direct, while the missing default block is
+	// appended last.
+	if len(outbounds) != 3 {
+		t.Fatalf("outbounds: got %d, want 3: %#v", len(outbounds), outbounds)
 	}
-
-	foundDirect := false
-	foundBlock := false
-
-	for _, o := range outbounds {
-		tag := o["tag"].(string)
-		if tag == "direct" {
-			foundDirect = true
-			if o["type"] != "socks" {
-				t.Errorf("expected 'direct' outbound to be type 'socks' (panel priority), got %v", o["type"])
-			}
-		}
-		if tag == "block" {
-			foundBlock = true
-			if o["type"] != "dns" {
-				t.Errorf("expected 'block' outbound to be type 'dns' (static config priority), got %v", o["type"])
-			}
-		}
-	}
-
-	if !foundDirect || !foundBlock {
-		t.Errorf("missing outbounds: direct=%v, block=%v", foundDirect, foundBlock)
-	}
+	assertMapValue(t, outbounds[0], "tag", "direct")
+	assertMapValue(t, outbounds[0], "type", "socks")
+	assertMapValue(t, outbounds[1], "tag", "proxy")
+	assertMapValue(t, outbounds[1], "type", "socks")
+	assertMapValue(t, outbounds[2], "tag", "block")
+	assertMapValue(t, outbounds[2], "type", "block")
 }
 
 func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
@@ -1057,44 +1035,6 @@ func TestBuildConfig_GeoCustomRouteRules(t *testing.T) {
 	assertMapValue(t, ruleSets[1], "url", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-netflix.srs")
 }
 
-func TestBuildConfig_GeoRuleSetNotDuplicatedWhenDeclared(t *testing.T) {
-	dir := t.TempDir()
-	customPath := filepath.Join(dir, "custom.json")
-	customJSON := `{
-		"route": {
-			"rule_set": [
-				{"tag": "geoip-cn", "type": "local", "format": "binary", "path": "/data/geoip-cn.srs"}
-			]
-		}
-	}`
-	if err := os.WriteFile(customPath, []byte(customJSON), 0o600); err != nil {
-		t.Fatalf("write custom config: %v", err)
-	}
-	nc := &panel.NodeConfig{
-		Protocol:   "shadowsocks",
-		ServerPort: 111,
-		Cipher:     "aes-128-gcm",
-		Routes: []panel.RouteRule{
-			{ID: 1, Match: []string{"geoip:cn", "geoip:us"}, Action: "direct"},
-		},
-	}
-	kcfg := config.KernelConfig{LogLevel: "info", ConfigDir: dir, CustomConfig: customPath}
-	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	route := cfg["route"].(M)
-
-	ruleSets := route["rule_set"].([]M)
-	if len(ruleSets) != 2 {
-		t.Fatalf("rule_set count: got %d, want 2 (declared geoip-cn + auto geoip-us)", len(ruleSets))
-	}
-	// The user declaration is kept as-is (not overridden, not duplicated).
-	assertMapValue(t, ruleSets[0], "tag", "geoip-cn")
-	assertMapValue(t, ruleSets[0], "type", "local")
-	assertMapValue(t, ruleSets[0], "path", "/data/geoip-cn.srs")
-	assertMapValue(t, ruleSets[1], "tag", "geoip-us")
-	assertMapValue(t, ruleSets[1], "type", "remote")
-	assertMapValue(t, ruleSets[1], "url", "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-us.srs")
-}
-
 func TestBuildConfig_GeoRuleSetDedupSorted(t *testing.T) {
 	nc := &panel.NodeConfig{
 		Protocol:   "shadowsocks",
@@ -1487,36 +1427,28 @@ func TestBuildRoutes_StructuredRemoteListURL(t *testing.T) {
 }
 
 func TestBuildConfig_NormalizesOutboundTagReferences(t *testing.T) {
-	dir := t.TempDir()
-	customPath := filepath.Join(dir, "custom.json")
-	customJSON := `{
-		"outbounds": [
-			{"type": "socks", "tag": "MyTag", "server": "1.2.3.4", "server_port": 1080},
-			{"type": "socks", "tag": "chain", "server": "1.2.3.5", "server_port": 1080, "detour": "mytag"}
-		],
-		"route": {"final": "MYTAG"}
-	}`
-	if err := os.WriteFile(customPath, []byte(customJSON), 0o600); err != nil {
-		t.Fatalf("write custom config: %v", err)
-	}
-
 	nc := &panel.NodeConfig{
-		Protocol:   "shadowsocks",
-		ServerPort: 111,
-		Cipher:     "aes-128-gcm",
+		Protocol:        "shadowsocks",
+		ServerPort:      111,
+		Cipher:          "aes-128-gcm",
+		DefaultOutbound: "MYTAG",
 		CustomOutbounds: []panel.OutboundConfig{
-			{Tag: "MyProxy", Protocol: "socks", Settings: map[string]any{"server": "1.2.3.6", "serverPort": 1080}},
+			{Tag: "MyTag", Protocol: "socks", Settings: map[string]any{"server": "1.2.3.4", "server_port": 1080}},
+			{Tag: "MyChain", Protocol: "socks", ProxyTag: "MYTAG", Settings: map[string]any{"server": "1.2.3.5", "server_port": 1080}},
+			{Tag: "MyProxy", Protocol: "socks", Settings: map[string]any{"server": "1.2.3.6", "server_port": 1080}},
 		},
 	}
 	spec := testNodeSpec(nc)
 	spec.CustomRouteRules = []model.CustomRouteRule{
 		{Name: "panel-case", Match: model.RouteMatch{DomainSuffixes: []string{"proxied.example"}}, Action: model.RouteAction{Type: "route", Target: "MyProxy"}},
 		{Name: "panel-case-padded", Match: model.RouteMatch{DomainSuffixes: []string{"proxied-padded.example"}}, Action: model.RouteAction{Type: "route", Target: " MYPROXY "}},
-		{Name: "custom-case", Match: model.RouteMatch{DomainSuffixes: []string{"custom.example"}}, Action: model.RouteAction{Type: "route", Target: "MyTag"}},
+		{Name: "custom-case", Match: model.RouteMatch{DomainSuffixes: []string{"custom.example"}}, Action: model.RouteAction{Type: "route", Target: "MYTAG"}},
 		{Name: "unmatched", Match: model.RouteMatch{DomainSuffixes: []string{"missing.example"}}, Action: model.RouteAction{Type: "route", Target: "NoSuchTag"}},
 	}
-	kcfg := config.KernelConfig{LogLevel: "info", ConfigDir: dir, CustomConfig: customPath}
-	cfg := buildConfig(kcfg, spec, testUsers, kernel.TLSCert{})
+	spec.CustomRoutes = []map[string]any{
+		{"domain_suffix": []string{"raw.example"}, "outbound": "MYTAG"},
+	}
+	cfg := buildConfig(config.KernelConfig{LogLevel: "info"}, spec, testUsers, kernel.TLSCert{})
 
 	actualTags := map[string]string{}
 	outbounds := cfg["outbounds"].([]M)
@@ -1524,16 +1456,15 @@ func TestBuildConfig_NormalizesOutboundTagReferences(t *testing.T) {
 		tag, _ := ob["tag"].(string)
 		actualTags[strings.ToLower(strings.TrimSpace(tag))] = tag
 	}
-	if actualTags["myproxy"] != "myproxy" {
-		t.Fatalf("panel outbound tag = %q, want myproxy", actualTags["myproxy"])
-	}
-	if actualTags["mytag"] != "MyTag" {
-		t.Fatalf("custom_config outbound tag = %q, want MyTag", actualTags["mytag"])
+	for _, want := range []string{"mytag", "mychain", "myproxy"} {
+		if actualTags[want] != want {
+			t.Fatalf("outbound tag %q = %q, want %q", want, actualTags[want], want)
+		}
 	}
 
 	route := cfg["route"].(M)
-	if route["final"] != "MyTag" {
-		t.Errorf("route.final = %v, want MyTag", route["final"])
+	if route["final"] != "mytag" {
+		t.Errorf("route.final = %v, want mytag", route["final"])
 	}
 
 	byDomain := map[string]M{}
@@ -1544,7 +1475,7 @@ func TestBuildConfig_NormalizesOutboundTagReferences(t *testing.T) {
 			}
 		}
 	}
-	for _, domain := range []string{"proxied.example", "proxied-padded.example", "custom.example", "missing.example"} {
+	for _, domain := range []string{"proxied.example", "proxied-padded.example", "custom.example", "raw.example", "missing.example"} {
 		if _, ok := byDomain[domain]; !ok {
 			t.Fatalf("rule for %s not found", domain)
 		}
@@ -1555,8 +1486,11 @@ func TestBuildConfig_NormalizesOutboundTagReferences(t *testing.T) {
 	if byDomain["proxied-padded.example"]["outbound"] != "myproxy" {
 		t.Errorf("proxied-padded.example outbound = %v, want myproxy", byDomain["proxied-padded.example"]["outbound"])
 	}
-	if byDomain["custom.example"]["outbound"] != "MyTag" {
-		t.Errorf("custom.example outbound = %v, want MyTag", byDomain["custom.example"]["outbound"])
+	if byDomain["custom.example"]["outbound"] != "mytag" {
+		t.Errorf("custom.example outbound = %v, want mytag", byDomain["custom.example"]["outbound"])
+	}
+	if byDomain["raw.example"]["outbound"] != "mytag" {
+		t.Errorf("raw.example outbound = %v, want mytag", byDomain["raw.example"]["outbound"])
 	}
 	if byDomain["missing.example"]["outbound"] != "NoSuchTag" {
 		t.Errorf("unmatched outbound = %v, want NoSuchTag", byDomain["missing.example"]["outbound"])
@@ -1564,10 +1498,10 @@ func TestBuildConfig_NormalizesOutboundTagReferences(t *testing.T) {
 
 	chainFound := false
 	for _, ob := range outbounds {
-		if ob["tag"] == "chain" {
+		if ob["tag"] == "mychain" {
 			chainFound = true
-			if ob["detour"] != "MyTag" {
-				t.Errorf("chain detour = %v, want MyTag", ob["detour"])
+			if ob["detour"] != "mytag" {
+				t.Errorf("chain detour = %v, want mytag", ob["detour"])
 			}
 		}
 	}

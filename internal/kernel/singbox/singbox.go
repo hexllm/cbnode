@@ -87,9 +87,9 @@ type SingBox struct {
 	// Set once by SetDeviceLimitFunc and forwarded to every new ConnTracker.
 	deviceLimitFunc func(string) (int, bool)
 
-	// customHash fingerprints the outbounds + route rule_sets + custom_config
-	// content of the last full build. Reload compares against it: those
-	// sections cannot be hot-swapped, so any change forces a full Start rebuild.
+	// customHash fingerprints the outbounds + route rule_sets of the last full
+	// build. Reload compares against it: those sections cannot be hot-swapped,
+	// so any change forces a full Start rebuild.
 	customHash string
 
 	// remoteLists fetches/caches remote plain-text domain lists referenced by
@@ -333,10 +333,9 @@ func drainAndCloseBox(instance *box.Box, cancel context.CancelFunc, tracker *Con
 }
 
 // customFingerprint hashes the config sections that cannot be hot-swapped:
-// the final outbound list (panel custom_outbounds + static custom_outbound +
-// anything merged from custom_config), the route rule_set definitions (new
-// geoip/geosite rule_set tags must be loaded by a full rebuild) and the
-// custom_config file content itself.
+// the final outbound list (panel custom_outbounds + built-ins) and the route
+// rule_set definitions (new geoip/geosite rule_set tags must be loaded by a
+// full rebuild).
 // Inbounds/users are excluded — they are covered by the node-config hash.
 func (s *SingBox) customFingerprint(cfgMap M) string {
 	h := sha256.New()
@@ -346,13 +345,6 @@ func (s *SingBox) customFingerprint(cfgMap M) string {
 	if route, ok := cfgMap["route"].(M); ok {
 		if data, err := json.Marshal(route["rule_set"]); err == nil {
 			h.Write(data)
-		}
-	}
-	if s.cfg.CustomConfig != "" {
-		if custom, err := kernel.LoadCustomConfig(s.cfg.CustomConfig); err == nil {
-			if data, err := json.Marshal(custom); err == nil {
-				h.Write(data)
-			}
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -374,11 +366,11 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
 
-	// Custom outbounds / custom_config changes cannot be applied in place:
-	// new route rules may reference outbounds that only a full rebuild
-	// creates. Detect them via fingerprint and fall back to a full Start.
+	// Custom outbounds / rule_set changes cannot be applied in place: new route
+	// rules may reference outbounds that only a full rebuild creates. Detect
+	// them via fingerprint and fall back to a full Start.
 	if fp := s.customFingerprint(cfgMap); fp != s.customHash {
-		nlog.Core().Info("sing-box: custom outbounds/config changed, full restart")
+		nlog.Core().Info("sing-box: custom outbounds changed, full restart")
 		return s.startLocked(nodeConfig, users, tls)
 	}
 

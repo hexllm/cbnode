@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -173,48 +170,6 @@ func TestRouteTestRuleOrderFirstMatchWins(t *testing.T) {
 	}
 }
 
-func TestRouteTestInlineRuleSetExpansion(t *testing.T) {
-	dir := t.TempDir()
-	customPath := filepath.Join(dir, "custom.json")
-	custom := `{
-		"route": {
-			"rule_set": [{
-				"tag": "inline-ruleset",
-				"type": "inline",
-				"rules": [{"domain_suffix": ["via-ruleset.example"]}]
-			}]
-		}
-	}`
-	if err := os.WriteFile(customPath, []byte(custom), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	spec := routeTestSpec(nil)
-	spec.CustomRoutes = []map[string]any{
-		{"rule_set": []string{"inline-ruleset"}, "outbound": "ruleset-tag"},
-	}
-	kcfg := config.KernelConfig{CustomConfig: customPath}
-
-	result, err := RouteTest(kcfg, spec, "via-ruleset.example")
-	if err != nil {
-		t.Fatalf("RouteTest(via-ruleset.example): %v", err)
-	}
-	if !result.Matched || result.Outbound != "ruleset-tag" {
-		t.Fatalf("rule_set result = %+v, want matched ruleset-tag", result)
-	}
-	if !strings.Contains(result.Rule, "inline-ruleset") && !strings.Contains(result.Rule, "rule_set") {
-		t.Errorf("rule description does not show rule_set expansion: %q", result.Rule)
-	}
-
-	miss, err := RouteTest(kcfg, spec, "not-in-ruleset.example")
-	if err != nil {
-		t.Fatalf("RouteTest(not-in-ruleset.example): %v", err)
-	}
-	if miss.Matched {
-		t.Fatalf("target outside the inline rule_set must not match: %+v", miss)
-	}
-}
-
 func TestRouteTestDoesNotBindInboundPort(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -235,33 +190,6 @@ func TestRouteTestDoesNotBindInboundPort(t *testing.T) {
 	}
 	if !result.Matched || result.Outbound != "direct" {
 		t.Fatalf("result = %+v, want matched direct", result)
-	}
-}
-
-func TestRouteTestRuleSetLoadFailureIsError(t *testing.T) {
-	dir := t.TempDir()
-	customPath := filepath.Join(dir, "custom.json")
-	missing := filepath.Join(dir, "missing.srs")
-	custom := `{
-		"route": {
-			"rule_set": [{
-				"tag": "broken-ruleset",
-				"type": "local",
-				"format": "binary",
-				"path": ` + strconv.Quote(missing) + `
-			}]
-		}
-	}`
-	if err := os.WriteFile(customPath, []byte(custom), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	spec := routeTestSpec(nil)
-	spec.CustomRoutes = []map[string]any{
-		{"rule_set": []string{"broken-ruleset"}, "outbound": "ruleset-tag"},
-	}
-	if _, err := RouteTest(config.KernelConfig{CustomConfig: customPath}, spec, "anything.example"); err == nil {
-		t.Fatal("RouteTest must return an error when a rule_set cannot be loaded")
 	}
 }
 

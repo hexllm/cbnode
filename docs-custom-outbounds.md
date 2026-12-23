@@ -24,9 +24,8 @@
 
 `default_outbound` on the node config selects the tag used for `route.final`.
 An empty value keeps the historical `direct` final. If the tag is not present
-in the final outbound list (panel `custom_outbounds`, `kernel.custom_outbound`
-or `custom_config` outbounds), cbnode logs a warning and falls back to `direct`
-instead of failing to start the kernel.
+in the final outbound list (panel `custom_outbounds`), cbnode logs a warning
+and falls back to `direct` instead of failing to start the kernel.
 
 ```json
 {
@@ -49,7 +48,7 @@ The node runs a single sing-box kernel. Supported outbound protocols:
 | shadowsocks | ✅ |
 | socks | ✅ |
 | http | ✅ |
-| wireguard | ❌ removed in sing-box 1.14 (use `custom_config` endpoints) |
+| wireguard | ❌ removed in sing-box 1.14 (removed; no longer supported) |
 | vless / tuic / hysteria2 | ❌ obsolete; rejected and cleaned from panel data |
 | anytls | ✅ |
 | snell | ✅ |
@@ -111,4 +110,3 @@ be `http` or `https`; `interval` defaults to `3m` (allowed range 10s–30m) and
 ## Best Practices
 
 - **Prefer** `custom_outbounds`: structured, panel-managed
-- **Use** `kernel.custom_outbound` only: when native sing-box fields are needed

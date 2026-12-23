@@ -3,8 +3,6 @@ package model
 import (
 	"strings"
 	"testing"
-
-	"github.com/hexllm/cbnode/internal/config"
 )
 
 func TestValidateCustomRouteRules(t *testing.T) {
@@ -243,7 +241,7 @@ func TestValidateCustomRouteRulesRejectsDNSSourceOnly(t *testing.T) {
 				Match:  RouteMatch{SourceCIDRs: []string{"192.0.2.0/24"}},
 				Action: dnsAction,
 			}},
-		}, config.KernelConfig{})
+		})
 		if err == nil {
 			t.Fatal("expected ValidateNodeSpec to reject a source-only DNS rule")
 		}
