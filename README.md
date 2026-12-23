@@ -129,6 +129,11 @@ equivalent), e.g. via `credentials.env` / the systemd `EnvironmentFile`:
 | `keyFile` / `KEY_FILE` | TLS key path |
 | `logLevel` / `LOG_LEVEL` | log level |
 
+> **Certificate env precedence:** setting `DOMAIN` / `domain` enables
+> `auto_tls` and takes precedence over `CERT_FILE` / `KEY_FILE`. Do not mix
+> `DOMAIN` with explicit certificate paths: use `DOMAIN` for ACME AutoTLS, or
+> `CERT_FILE` + `KEY_FILE` for a manually managed certificate pair.
+
 There is no kernel selection env var — the node is sing-box-only.
 
 ## Configuration
