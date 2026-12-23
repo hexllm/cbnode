@@ -667,12 +667,18 @@ func TestBuildConfig_CustomDNSStructuredFieldsAND(t *testing.T) {
 	if len(dnsRules) != 1 {
 		t.Fatalf("dns rules: got %d, want 1: %#v", len(dnsRules), dnsRules)
 	}
+	// Different destination fields (domain + domain_suffix) are OR inside a
+	// flat sing-box rule, so they must be nested under a logical AND.
 	check := func(rule M) {
 		t.Helper()
-		assertMapValue(t, rule, "domain", []string{"unlock.example"})
-		assertMapValue(t, rule, "domain_suffix", []string{"unlock.test"})
-		assertMapValue(t, rule, "port", []int{443})
-		assertMapValue(t, rule, "source_ip_cidr", []string{"10.0.0.0/8"})
+		conds := assertLogicalAND(t, rule)
+		if len(conds) != 3 {
+			t.Fatalf("logical subrules: got %d, want 3: %#v", len(conds), conds)
+		}
+		assertRuleConditionValue(t, rule, "domain", []string{"unlock.example"})
+		assertRuleConditionValue(t, rule, "domain_suffix", []string{"unlock.test"})
+		assertRuleConditionValue(t, rule, "port", []int{443})
+		assertRuleConditionValue(t, rule, "source_ip_cidr", []string{"10.0.0.0/8"})
 	}
 	check(dnsRules[0])
 	assertMapValue(t, dnsRules[0], "server", "dns-unlock-1-2-3-4-53")
@@ -771,8 +777,13 @@ func TestBuildConfig_CustomDNSDomainAndIPCIDR(t *testing.T) {
 		t.Fatalf("resolve rule lacks trailing blocks/direct: %#v", routeRules)
 	}
 	direct := routeRules[resolveIdx+3]
-	assertMapValue(t, direct, "domain", []string{"www.example.com"})
-	assertMapValue(t, direct, "ip_cidr", []string{"1.1.1.0/24"})
+	// domain + resolved ip_cidr must be a logical AND: a flat rule would OR
+	// them in sing-box.
+	if conds := assertLogicalAND(t, direct); len(conds) != 2 {
+		t.Fatalf("direct logical subrules: got %d, want 2: %#v", len(conds), conds)
+	}
+	assertRuleConditionValue(t, direct, "domain", []string{"www.example.com"})
+	assertRuleConditionValue(t, direct, "ip_cidr", []string{"1.1.1.0/24"})
 	assertMapValue(t, direct, "outbound", "direct")
 	assertSSRFBlocksBetweenResolveAndDirect(t, routeRules)
 	unmarshalOptions(t, cfg)

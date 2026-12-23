@@ -618,29 +618,39 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 	}
 	combined := assertDirectGuardAt(t, allRules, 1, "direct")
 	assertMapValue(t, allRules[1], "action", "resolve")
-	if combined["domain"].([]string)[0] != "full.example.com" {
-		t.Fatalf("unexpected exact domain matcher: %v", combined)
+	// Cross-field destination conditions must be a logical AND: sing-box ORs
+	// destination fields (domain/domain_suffix/ip_cidr/rule_set) inside one
+	// flat rule.
+	assertMapValue(t, combined, "type", "logical")
+	assertMapValue(t, combined, "mode", "and")
+	conds, ok := combined["rules"].([]M)
+	if !ok || len(conds) != 4 {
+		t.Fatalf("unexpected logical AND conditions: %#v", combined["rules"])
 	}
-	if combined["domain_suffix"].([]string)[0] != "example.org" {
-		t.Fatalf("unexpected domain suffix matcher: %v", combined)
+	if got := conds[0]["domain"].([]string)[0]; got != "full.example.com" {
+		t.Fatalf("unexpected exact domain matcher: %v", conds[0])
 	}
-	if combined["ip_cidr"].([]string)[0] != "1.1.1.0/24" {
-		t.Fatalf("unexpected ip cidr matcher: %v", combined)
+	if got := conds[1]["domain_suffix"].([]string)[0]; got != "example.org" {
+		t.Fatalf("unexpected domain suffix matcher: %v", conds[1])
 	}
-	if combined["port"].([]int)[0] != 53 {
-		t.Fatalf("unexpected port matcher: %v", combined)
+	if got := conds[2]["ip_cidr"].([]string)[0]; got != "1.1.1.0/24" {
+		t.Fatalf("unexpected ip cidr matcher: %v", conds[2])
 	}
-	if combined["port_range"].([]string)[0] != "1000:1002" {
-		t.Fatalf("unexpected port range matcher: %v", combined)
+	andFields := conds[3]
+	if andFields["port"].([]int)[0] != 53 {
+		t.Fatalf("unexpected port matcher: %v", andFields)
 	}
-	if combined["network"].([]string)[0] != "tcp" {
-		t.Fatalf("unexpected network matcher: %v", combined)
+	if andFields["port_range"].([]string)[0] != "1000:1002" {
+		t.Fatalf("unexpected port range matcher: %v", andFields)
 	}
-	if combined["source_ip_cidr"].([]string)[0] != "10.10.0.0/16" {
-		t.Fatalf("unexpected source cidr matcher: %v", combined)
+	if andFields["network"].([]string)[0] != "tcp" {
+		t.Fatalf("unexpected network matcher: %v", andFields)
 	}
-	if combined["source_port_range"].([]string)[0] != "2000:2001" {
-		t.Fatalf("unexpected source port matcher: %v", combined)
+	if andFields["source_ip_cidr"].([]string)[0] != "10.10.0.0/16" {
+		t.Fatalf("unexpected source cidr matcher: %v", andFields)
+	}
+	if andFields["source_port_range"].([]string)[0] != "2000:2001" {
+		t.Fatalf("unexpected source port matcher: %v", andFields)
 	}
 	assertMapValue(t, combined, "outbound", "direct")
 	assertFinalDirectGuard(t, allRules)
@@ -1032,70 +1042,72 @@ func TestBuildConfig_GeoCustomRouteRules(t *testing.T) {
 		t.Fatalf("rules count: got %d, want 22: %#v", len(rules), rules)
 	}
 	assertNoGeoMatchEntries(t, rules)
+	// Every combination has multiple destination fields, which sing-box treats
+	// as OR in a flat rule; each must therefore be a logical AND. Resolve copy
+	// and original carry the same nested conditions.
+	checkCombo := func(start int, wantConds []M) M {
+		t.Helper()
+		assertMapValue(t, rules[start], "action", "resolve")
+		if _, ok := rules[start]["outbound"]; ok {
+			t.Fatalf("logical resolve copy must not carry outbound: %#v", rules[start])
+		}
+		checkConds := func(rule M, wants []M) {
+			conds := assertLogicalAND(t, rule)
+			if len(conds) != len(wants) {
+				t.Fatalf("logical subrules: got %d, want %d: %#v", len(conds), len(wants), conds)
+			}
+			for _, want := range wants {
+				found := false
+				for _, got := range conds {
+					if reflect.DeepEqual(got, want) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("logical rule missing condition %#v: %#v", want, conds)
+				}
+			}
+		}
+		// The resolve copy resolves using the non-IP conditions; the original
+		// direct rule then applies the full AND including ip_cidr after resolve.
+		var resolveWants []M
+		for _, want := range wantConds {
+			if !isIPOnlyCondition(want) {
+				resolveWants = append(resolveWants, want)
+			}
+		}
+		checkConds(rules[start], resolveWants)
+		rule := assertDirectGuardAt(t, rules, start, "direct")
+		checkConds(rule, wantConds)
+		return rule
+	}
 	// 1 (indices 1..4): plain domain + plain suffix + plain ip_cidr.
-	assertMapValue(t, rules[1], "action", "resolve")
-	assertMapValue(t, rules[1], "domain", []string{"full.example.com"})
-	assertMapValue(t, rules[1], "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rules[1], "ip_cidr", []string{"1.1.1.0/24"})
-	rule1 := assertDirectGuardAt(t, rules, 1, "direct")
-	assertMapValue(t, rule1, "domain", []string{"full.example.com"})
-	assertMapValue(t, rule1, "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rule1, "ip_cidr", []string{"1.1.1.0/24"})
+	checkCombo(1, []M{
+		{"domain": []string{"full.example.com"}},
+		{"domain_suffix": []string{"example.org"}},
+		{"ip_cidr": []string{"1.1.1.0/24"}},
+	})
 	// 2 (indices 5..8): plain domain + plain suffix + geoip rule_set.
-	assertMapValue(t, rules[5], "action", "resolve")
-	assertMapValue(t, rules[5], "domain", []string{"full.example.com"})
-	assertMapValue(t, rules[5], "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rules[5], "rule_set", []string{"geoip-us"})
-	rule2 := assertDirectGuardAt(t, rules, 5, "direct")
-	assertMapValue(t, rule2, "domain", []string{"full.example.com"})
-	assertMapValue(t, rule2, "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rule2, "rule_set", []string{"geoip-us"})
+	checkCombo(5, []M{
+		{"domain": []string{"full.example.com"}},
+		{"domain_suffix": []string{"example.org"}},
+		{"rule_set": []string{"geoip-us"}},
+	})
 	// 3 (indices 9..12): geosite rule_set + plain suffix + plain ip_cidr.
-	assertMapValue(t, rules[9], "action", "resolve")
-	assertMapValue(t, rules[9], "rule_set", []string{"geosite-netflix"})
-	assertMapValue(t, rules[9], "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rules[9], "ip_cidr", []string{"1.1.1.0/24"})
-	rule3 := assertDirectGuardAt(t, rules, 9, "direct")
-	assertMapValue(t, rule3, "rule_set", []string{"geosite-netflix"})
-	assertMapValue(t, rule3, "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rule3, "ip_cidr", []string{"1.1.1.0/24"})
+	checkCombo(9, []M{
+		{"rule_set": []string{"geosite-netflix"}},
+		{"domain_suffix": []string{"example.org"}},
+		{"ip_cidr": []string{"1.1.1.0/24"}},
+	})
 	// 4 (indices 13..16): geosite rule_set AND geoip rule_set collide on
 	// "rule_set", so this combination (and its resolve copy) is a logical AND
 	// rule carrying all three field conditions.
-	assertMapValue(t, rules[13], "type", "logical")
-	assertMapValue(t, rules[13], "mode", "and")
-	assertMapValue(t, rules[13], "action", "resolve")
-	if _, ok := rules[13]["outbound"]; ok {
-		t.Fatalf("logical resolve copy must not carry outbound: %#v", rules[13])
-	}
-	if _, ok := rules[13]["rule_set"]; ok {
-		t.Fatalf("logical resolve copy must not carry rule_set at top level: %#v", rules[13])
-	}
-	resolveLogicalRules, ok := rules[13]["rules"].([]M)
-	if !ok || len(resolveLogicalRules) != 3 {
-		t.Fatalf("logical resolve subrules: got %T %#v, want 3 (geosite + suffix + geoip)", rules[13]["rules"], rules[13]["rules"])
-	}
-	assertMapValue(t, resolveLogicalRules[0], "rule_set", []string{"geosite-netflix"})
-	assertMapValue(t, resolveLogicalRules[1], "domain_suffix", []string{"example.org"})
-	assertMapValue(t, resolveLogicalRules[2], "rule_set", []string{"geoip-us"})
-
-	rule4 := assertDirectGuardAt(t, rules, 13, "direct")
-	assertMapValue(t, rule4, "type", "logical")
-	assertMapValue(t, rule4, "mode", "and")
-	assertMapValue(t, rule4, "outbound", "direct")
-	if _, ok := rule4["rule_set"]; ok {
-		t.Fatalf("logical rule must not carry rule_set at top level: %#v", rule4)
-	}
-	logicalRules, ok := rule4["rules"].([]M)
-	if !ok {
-		t.Fatalf("logical rules: got %T %#v, want []M", rule4["rules"], rule4["rules"])
-	}
-	if len(logicalRules) != 3 {
-		t.Fatalf("logical subrules: got %d, want 3 (geosite + suffix + geoip): %#v", len(logicalRules), logicalRules)
-	}
-	assertMapValue(t, logicalRules[0], "rule_set", []string{"geosite-netflix"})
-	assertMapValue(t, logicalRules[1], "domain_suffix", []string{"example.org"})
-	assertMapValue(t, logicalRules[2], "rule_set", []string{"geoip-us"})
+	checkCombo(13, []M{
+		{"rule_set": []string{"geosite-netflix"}},
+		{"domain_suffix": []string{"example.org"}},
+		{"rule_set": []string{"geoip-us"}},
+	})
 	// Front private-IP blocks follow the structured custom rules.
 	assertSSRFBlockPair(t, rules, 17)
 	assertFinalDirectGuard(t, rules)

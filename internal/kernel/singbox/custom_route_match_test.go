@@ -25,6 +25,33 @@ func ruleHasConditionKey(rule M, key string) bool {
 	return false
 }
 
+func conditionWithKey(t *testing.T, rule M, key string) M {
+	t.Helper()
+	for _, cond := range ruleConditionMaps(rule) {
+		if _, ok := cond[key]; ok {
+			return cond
+		}
+	}
+	t.Fatalf("condition key %q not found in rule: %#v", key, rule)
+	return nil
+}
+
+func assertRuleConditionValue(t *testing.T, rule M, key string, expected interface{}) {
+	t.Helper()
+	assertMapValue(t, conditionWithKey(t, rule, key), key, expected)
+}
+
+func assertLogicalAND(t *testing.T, rule M) []M {
+	t.Helper()
+	assertMapValue(t, rule, "type", "logical")
+	assertMapValue(t, rule, "mode", "and")
+	conds, ok := rule["rules"].([]M)
+	if !ok {
+		t.Fatalf("logical rule rules: got %T %#v, want []M", rule["rules"], rule["rules"])
+	}
+	return conds
+}
+
 func TestCompileCustomRouteRule_GeoDomainAndPlainIPStayANDed(t *testing.T) {
 	c := newDNSUnlockCollector("")
 	rules := compileCustomRouteRuleUnlock(model.CustomRouteRule{
@@ -39,15 +66,22 @@ func TestCompileCustomRouteRule_GeoDomainAndPlainIPStayANDed(t *testing.T) {
 	}
 	resolve := rules[0]
 	assertMapValue(t, resolve, "action", "resolve")
-	if !ruleHasConditionKey(resolve, "rule_set") || !ruleHasConditionKey(resolve, "ip_cidr") {
-		t.Fatalf("resolve copy must AND rule_set with ip_cidr: %#v", resolve)
+	// Resolve needs the domain (rule_set) condition to look up the address;
+	// the original rule then applies the full AND including ip_cidr.
+	if conds := assertLogicalAND(t, resolve); len(conds) != 1 {
+		t.Fatalf("resolve logical subrules: got %d, want 1 (rule_set only): %#v", len(conds), conds)
+	}
+	if !ruleHasConditionKey(resolve, "rule_set") || ruleHasConditionKey(resolve, "ip_cidr") {
+		t.Fatalf("resolve copy must resolve using rule_set only: %#v", resolve)
 	}
 	rule := assertDirectGuardAt(t, rules, 0, "direct")
+	if conds := assertLogicalAND(t, rule); len(conds) != 2 {
+		t.Fatalf("direct logical subrules: got %d, want 2 (rule_set + ip_cidr): %#v", len(conds), conds)
+	}
 	if !ruleHasConditionKey(rule, "rule_set") || !ruleHasConditionKey(rule, "ip_cidr") {
 		t.Fatalf("compiled rule must AND rule_set with ip_cidr: %#v", rule)
 	}
 	assertMapValue(t, rule, "outbound", "direct")
-	assertResolveCopyMatches(t, resolve, rule)
 }
 
 func TestCompileCustomRouteRule_SameFieldMixedORKeepsAND(t *testing.T) {
@@ -66,28 +100,40 @@ func TestCompileCustomRouteRule_SameFieldMixedORKeepsAND(t *testing.T) {
 	}
 	plain := assertDirectGuardAt(t, rules, 0, "direct")
 	geo := assertDirectGuardAt(t, rules, 4, "direct")
-	assertMapValue(t, rules[0], "domain", []string{"a.example"})
-	assertMapValue(t, rules[4], "rule_set", []string{"geosite-x"})
-	for _, idx := range []int{0, 4} {
-		if _, ok := rules[idx]["type"]; ok {
-			t.Fatalf("rule[%d] should be flat, got %#v", idx, rules[idx])
+	for _, tc := range []struct {
+		idx  int
+		key  string
+		want []string
+	}{
+		{0, "domain", []string{"a.example"}},
+		{4, "rule_set", []string{"geosite-x"}},
+	} {
+		resolve := rules[tc.idx]
+		conds := assertLogicalAND(t, resolve)
+		if len(conds) != 2 {
+			t.Fatalf("rules[%d] resolve logical subrules: got %d, want 2 (no ip_cidr): %#v", tc.idx, len(conds), resolve)
 		}
-		assertMapValue(t, rules[idx], "ip_cidr", []string{"1.1.1.0/24"})
-		assertMapValue(t, rules[idx], "port", []int{443})
-		assertMapValue(t, rules[idx], "source_ip_cidr", []string{"10.0.0.0/8"})
+		assertRuleConditionValue(t, resolve, tc.key, tc.want)
+		if ruleHasConditionKey(resolve, "ip_cidr") {
+			t.Fatalf("rules[%d] resolve copy must not wait for ip_cidr: %#v", tc.idx, resolve)
+		}
+		andFields := conditionWithKey(t, resolve, "port")
+		assertMapValue(t, andFields, "port", []int{443})
+		assertMapValue(t, andFields, "source_ip_cidr", []string{"10.0.0.0/8"})
 	}
 	for _, original := range []M{plain, geo} {
-		if _, ok := original["type"]; ok {
-			t.Fatalf("original direct branch should be flat, got %#v", original)
+		conds := assertLogicalAND(t, original)
+		if len(conds) != 3 {
+			t.Fatalf("original logical subrules: got %d, want 3: %#v", len(conds), original)
 		}
-		assertMapValue(t, original, "ip_cidr", []string{"1.1.1.0/24"})
-		assertMapValue(t, original, "port", []int{443})
-		assertMapValue(t, original, "source_ip_cidr", []string{"10.0.0.0/8"})
+		assertRuleConditionValue(t, original, "ip_cidr", []string{"1.1.1.0/24"})
+		assertRuleConditionValue(t, original, "port", []int{443})
+		assertRuleConditionValue(t, original, "source_ip_cidr", []string{"10.0.0.0/8"})
 		assertMapValue(t, original, "outbound", "direct")
 	}
 }
 
-func TestCompileCustomRouteRule_PlainMultiFieldFlat(t *testing.T) {
+func TestCompileCustomRouteRule_PlainMultiFieldLogicalAND(t *testing.T) {
 	c := newDNSUnlockCollector("")
 	rules := compileCustomRouteRuleUnlock(model.CustomRouteRule{
 		Match: model.RouteMatch{
@@ -102,36 +148,37 @@ func TestCompileCustomRouteRule_PlainMultiFieldFlat(t *testing.T) {
 		Action: model.RouteAction{Type: "direct"},
 	}, c)
 	if len(rules) != 4 {
-		t.Fatalf("rules count: got %d, want 4 (resolve + 2 blocks + original flat rule): %#v", len(rules), rules)
+		t.Fatalf("rules count: got %d, want 4 (resolve + 2 blocks + original logical AND rule): %#v", len(rules), rules)
 	}
 	resolve := rules[0]
 	assertMapValue(t, resolve, "action", "resolve")
-	if _, ok := resolve["type"]; ok {
-		t.Fatalf("plain multi-field resolve copy must stay flat, got %#v", resolve)
+	if conds := assertLogicalAND(t, resolve); len(conds) != 3 {
+		t.Fatalf("resolve logical subrules: got %d, want 3 (no ip_cidr): %#v", len(conds), conds)
 	}
-	assertMapValue(t, resolve, "domain", []string{"full.example.com"})
-	assertMapValue(t, resolve, "domain_suffix", []string{"example.org"})
-	assertMapValue(t, resolve, "ip_cidr", []string{"1.1.1.0/24"})
-	assertMapValue(t, resolve, "port", []int{53})
-	assertMapValue(t, resolve, "port_range", []string{"1000:1002"})
-	assertMapValue(t, resolve, "network", []string{"tcp"})
-	assertMapValue(t, resolve, "source_ip_cidr", []string{"10.10.0.0/16"})
-	assertMapValue(t, resolve, "source_port_range", []string{"2000:2001"})
+	assertRuleConditionValue(t, resolve, "domain", []string{"full.example.com"})
+	assertRuleConditionValue(t, resolve, "domain_suffix", []string{"example.org"})
+	if ruleHasConditionKey(resolve, "ip_cidr") {
+		t.Fatalf("resolve copy must not wait for ip_cidr: %#v", resolve)
+	}
+	assertRuleConditionValue(t, resolve, "port", []int{53})
+	assertRuleConditionValue(t, resolve, "port_range", []string{"1000:1002"})
+	assertRuleConditionValue(t, resolve, "network", []string{"tcp"})
+	assertRuleConditionValue(t, resolve, "source_ip_cidr", []string{"10.10.0.0/16"})
+	assertRuleConditionValue(t, resolve, "source_port_range", []string{"2000:2001"})
 
 	rule := assertDirectGuardAt(t, rules, 0, "direct")
-	if _, ok := rule["type"]; ok {
-		t.Fatalf("plain multi-field rule must stay flat, got %#v", rule)
+	if conds := assertLogicalAND(t, rule); len(conds) != 4 {
+		t.Fatalf("direct logical subrules: got %d, want 4: %#v", len(conds), conds)
 	}
-	assertMapValue(t, rule, "domain", []string{"full.example.com"})
-	assertMapValue(t, rule, "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rule, "ip_cidr", []string{"1.1.1.0/24"})
-	assertMapValue(t, rule, "port", []int{53})
-	assertMapValue(t, rule, "port_range", []string{"1000:1002"})
-	assertMapValue(t, rule, "network", []string{"tcp"})
-	assertMapValue(t, rule, "source_ip_cidr", []string{"10.10.0.0/16"})
-	assertMapValue(t, rule, "source_port_range", []string{"2000:2001"})
+	assertRuleConditionValue(t, rule, "domain", []string{"full.example.com"})
+	assertRuleConditionValue(t, rule, "domain_suffix", []string{"example.org"})
+	assertRuleConditionValue(t, rule, "ip_cidr", []string{"1.1.1.0/24"})
+	assertRuleConditionValue(t, rule, "port", []int{53})
+	assertRuleConditionValue(t, rule, "port_range", []string{"1000:1002"})
+	assertRuleConditionValue(t, rule, "network", []string{"tcp"})
+	assertRuleConditionValue(t, rule, "source_ip_cidr", []string{"10.10.0.0/16"})
+	assertRuleConditionValue(t, rule, "source_port_range", []string{"2000:2001"})
 	assertMapValue(t, rule, "outbound", "direct")
-	assertResolveCopyMatches(t, resolve, rule)
 }
 
 func TestCompileCustomRouteRule_IPCIDRsWithPorts(t *testing.T) {

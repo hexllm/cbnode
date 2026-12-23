@@ -45,6 +45,20 @@
 | `{"type": "route", "target": "tag"}` | Route to specified outbound (by tag) |
 | `{"type": "dns", "target": "1.2.3.4"}` | DNS unlock split: resolve via the target UDP DNS (`ip` / `ip:port`) or DoH URL (`https://host[:port][/path]`) and send direct |
 
+## Match Semantics
+
+All non-empty match fields combine with **AND**; multiple values inside one
+field are OR alternatives. Different destination fields (`domains`,
+`domain_suffixes`, `ip_cidrs`, including their `geosite:`/`geoip:`/remote-list
+branches) are compiled as a sing-box `logical` AND rule, because sing-box
+treats destination fields in one flat rule as OR.
+
+For `direct` actions the guard resolves using the non-IP conditions first,
+then blocks private/reserved answers and applies the full AND (including
+`ip_cidrs`) to the resolved addresses. For `block`/`route` actions `ip_cidrs`
+only matches IP destinations or addresses already resolved by an earlier rule;
+use a `dns` unlock action when resolution must happen before matching.
+
 ## Application Order
 
 1. Non-DNS structured `custom_route_rules` (highest priority)

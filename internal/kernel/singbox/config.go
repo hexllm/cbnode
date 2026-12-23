@@ -592,14 +592,74 @@ func isDirectEgressRule(rule M) bool {
 	return isDirectOutbound(outbound)
 }
 
+// isIPOnlyCondition reports whether a logical-AND subrule constrains only the
+// destination address (ip_cidr / ip_is_private / geoip rule_set) and can be
+// dropped from the resolve copy of a direct rule. Otherwise an AND rule like
+// {domain, ip_cidr} could never match a domain before resolve (chicken-and-egg).
+func isIPOnlyCondition(condition M) bool {
+	if len(condition) == 0 {
+		return false
+	}
+	for key, value := range condition {
+		switch key {
+		case "ip_cidr", "ip_is_private":
+		case "rule_set":
+			tags, _ := value.([]string)
+			if len(tags) == 0 {
+				return false
+			}
+			for _, tag := range tags {
+				if !strings.HasPrefix(tag, "geoip-") {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// resolveMatchForDirect returns the match part of a direct guard resolve copy.
+// Logical AND rules that mix domain and IP-address conditions resolve using
+// the non-IP conditions first; the original rule still applies the full AND
+// against the resolved DestinationAddresses afterwards. All other rules keep
+// the original match unchanged.
+func resolveMatchForDirect(rule M) M {
+	if rule["type"] != "logical" || rule["mode"] != "and" {
+		return rule
+	}
+	conditions, ok := rule["rules"].([]M)
+	if !ok || len(conditions) == 0 {
+		return rule
+	}
+	kept := make([]M, 0, len(conditions))
+	for _, condition := range conditions {
+		if isIPOnlyCondition(condition) {
+			continue
+		}
+		kept = append(kept, condition)
+	}
+	if len(kept) == 0 || len(kept) == len(conditions) {
+		return rule
+	}
+	out := make(M, len(rule))
+	for k, v := range rule {
+		out[k] = v
+	}
+	out["rules"] = kept
+	return out
+}
+
 // directGuardRules expands one direct egress rule into a resolve copy, the
 // private IPv4/IPv6 block pair and the original rule. Resolving first fills
 // DestinationAddresses for domain targets so the following ip_cidr blocks can
 // stop private/reserved addresses; IP targets treat resolve as a no-op while
 // the blocks still catch private literal addresses.
 func directGuardRules(rule M) []M {
-	resolve := make(M, len(rule)+1)
-	for k, v := range rule {
+	resolveSource := resolveMatchForDirect(rule)
+	resolve := make(M, len(resolveSource)+1)
+	for k, v := range resolveSource {
 		resolve[k] = v
 	}
 	delete(resolve, "outbound")
@@ -985,23 +1045,14 @@ func cartesianBranches(groups [][]M) [][]M {
 }
 
 // buildMatchRule merges one cross-field combination into a flat sing-box rule
-// when every branch key is distinct (e.g. domain + domain_suffix + ip_cidr).
-// When branches collide on a key (typically two rule_set branches from
-// different fields), sing-box only accepts AND via a logical rule, so the
-// result becomes {"type":"logical","mode":"and","rules":[...]} with every
-// condition (andFields included) inside rules. The bool reports logical form.
+// only when there is at most one destination branch. sing-box's default rule
+// evaluates all destination fields (domain, domain_suffix, rule_set, ip_cidr,
+// ...) as one OR group, so two distinct destination keys in a flat rule are
+// NOT an AND. Every multi-branch combination therefore becomes a logical AND
+// rule {"type":"logical","mode":"and","rules":[...]} with each condition (and
+// andFields) inside rules. The bool reports logical form.
 func buildMatchRule(branches []M, andFields M) (M, bool) {
-	conflict := false
-	seen := make(map[string]bool)
-	for _, branch := range branches {
-		for k := range branch {
-			if seen[k] {
-				conflict = true
-			}
-			seen[k] = true
-		}
-	}
-	if !conflict {
+	if len(branches) <= 1 {
 		rule := M{}
 		for _, branch := range branches {
 			for k, v := range branch {
