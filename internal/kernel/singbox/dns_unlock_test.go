@@ -599,6 +599,9 @@ func assertResolveServerBindings(t *testing.T, dnsRules, routeRules []M) {
 		if rule["action"] != "resolve" {
 			continue
 		}
+		if isFinalDirectGuard(routeRules, i) {
+			continue
+		}
 		tag, _ := rule["server"].(string)
 		if tag == "" {
 			t.Fatalf("resolve rule at %d missing explicit server tag: %#v", i, rule)
@@ -678,8 +681,11 @@ func TestBuildConfig_CustomDNSStructuredFieldsAND(t *testing.T) {
 	resolveIdx := -1
 	for i, rule := range routeRules {
 		if rule["action"] == "resolve" {
+			if isFinalDirectGuard(routeRules, i) {
+				continue
+			}
 			if resolveIdx != -1 {
-				t.Fatalf("expected exactly one resolve rule, found another at %d: %#v", i, rule)
+				t.Fatalf("expected exactly one unlock resolve rule, found another at %d: %#v", i, rule)
 			}
 			resolveIdx = i
 		}
@@ -696,6 +702,7 @@ func TestBuildConfig_CustomDNSStructuredFieldsAND(t *testing.T) {
 	direct := routeRules[resolveIdx+3]
 	check(direct)
 	assertMapValue(t, direct, "outbound", "direct")
+	assertFinalDirectGuard(t, routeRules)
 	assertSSRFBlocksBetweenResolveAndDirect(t, routeRules)
 	unmarshalOptions(t, cfg)
 }
@@ -798,11 +805,12 @@ func TestBuildConfig_CustomDNSIPOnlyNoUnlockChain(t *testing.T) {
 	}
 
 	routeRules := cfg["route"].(M)["rules"].([]M)
-	for _, rule := range routeRules {
-		if rule["action"] == "resolve" {
-			t.Fatalf("ip-only dns rule must not emit resolve: %#v", routeRules)
+	for i, rule := range routeRules {
+		if rule["action"] == "resolve" && !isFinalDirectGuard(routeRules, i) {
+			t.Fatalf("ip-only dns rule must not emit unlock resolve: %#v", routeRules)
 		}
 	}
+	assertFinalDirectGuard(t, routeRules)
 	var direct []M
 	for _, rule := range routeRules {
 		if rule["outbound"] == "direct" {

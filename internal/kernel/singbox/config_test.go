@@ -405,12 +405,14 @@ func TestBuildRoutes_Default(t *testing.T) {
 	assertMapValue(t, route, "final", "direct")
 
 	rules := route["rules"].([]M)
-	if len(rules) < 3 {
-		t.Fatalf("expected sniff + at least 2 default rules, got %d", len(rules))
+	// sniff + 2 front private-IP blocks + final-direct guard (resolve + 2 blocks).
+	if len(rules) != 6 {
+		t.Fatalf("rules count: got %d, want 6: %#v", len(rules), rules)
 	}
 	assertMapValue(t, rules[0], "action", "sniff")
 	assertMapValue(t, rules[1], "outbound", "block")
 	assertMapValue(t, rules[2], "outbound", "block")
+	assertFinalDirectGuard(t, rules)
 }
 
 // Sniffing is unconditional: with both protocol blocks disabled the route table
@@ -473,18 +475,19 @@ func TestBuildRoutes_BothProtocolBlocksOrder(t *testing.T) {
 	assertProtocolRejectRule(t, rules[1], []string{"bittorrent"})
 	assertProtocolRejectRule(t, rules[2], []string{"stun", "dtls"})
 
-	// Business rules follow the two reject rules. The built-in SSRF blocks sit
-	// between them and panel routes, so locate the panel rule by content.
+	// Business rules follow the two reject rules and the front SSRF blocks.
+	// The panel direct rule is guarded, so locate its original direct rule (the
+	// resolve copy has the same matcher but no outbound).
 	var business M
 	for _, rule := range rules[3:] {
 		suffixes, ok := rule["domain_suffix"].([]string)
-		if ok && slices.Contains(suffixes, "business.example") {
+		if ok && slices.Contains(suffixes, "business.example") && rule["outbound"] == "direct" {
 			business = rule
 			break
 		}
 	}
 	if business == nil {
-		t.Fatalf("panel business rule not found after protocol reject rules: %#v", rules)
+		t.Fatalf("panel business direct rule not found after protocol reject rules: %#v", rules)
 	}
 	assertMapValue(t, business, "outbound", "direct")
 }
@@ -494,15 +497,16 @@ func TestBuildRoutes_ProtocolBlocksWithoutRoutes(t *testing.T) {
 	route := buildRoutesWithFinal(nil, nil, nil, "", nil, newDNSUnlockCollector(""), true, true)
 	rules := route["rules"].([]M)
 
-	// sniff + BitTorrent reject + WebRTC reject + two SSRF blocks.
-	if len(rules) != 5 {
-		t.Fatalf("rules count: got %d, want 5: %#v", len(rules), rules)
+	// sniff + BitTorrent reject + WebRTC reject + two front SSRF blocks +
+	// final-direct guard (resolve + two blocks).
+	if len(rules) != 8 {
+		t.Fatalf("rules count: got %d, want 8: %#v", len(rules), rules)
 	}
 	assertSniffRule(t, rules[0], []string{"tls", "http", "quic", "bittorrent", "stun", "dtls"})
 	assertProtocolRejectRule(t, rules[1], []string{"bittorrent"})
 	assertProtocolRejectRule(t, rules[2], []string{"stun", "dtls"})
-	assertMapValue(t, rules[3], "outbound", "block")
-	assertMapValue(t, rules[4], "outbound", "block")
+	assertSSRFBlockPair(t, rules, 3)
+	assertFinalDirectGuard(t, rules)
 }
 
 func assertSniffRule(t *testing.T, rule M, wantSniffers []string) {
@@ -527,8 +531,10 @@ func TestBuildRoutes_WithCustomRules(t *testing.T) {
 	route := buildRoutesTest(testRouteRules(rules), nil, nil)
 	allRules := route["rules"].([]M)
 
-	if len(allRules) != 6 {
-		t.Fatalf("rules count: got %d, want 6", len(allRules))
+	// sniff + 2 front SSRF blocks + 2 panel block rules + guarded panel direct
+	// rule (4) + final-direct guard (3).
+	if len(allRules) != 12 {
+		t.Fatalf("rules count: got %d, want 12: %#v", len(allRules), allRules)
 	}
 
 	assertMapValue(t, allRules[3], "outbound", "block")
@@ -540,6 +546,11 @@ func TestBuildRoutes_WithCustomRules(t *testing.T) {
 	if _, ok := allRules[4]["ip_cidr"]; !ok {
 		t.Error("IP rule should use ip_cidr")
 	}
+
+	direct := assertDirectGuardAt(t, allRules, 5, "direct")
+	assertMapValue(t, allRules[5], "action", "resolve")
+	assertMapValue(t, direct, "domain_suffix", []string{"allowed.com"})
+	assertFinalDirectGuard(t, allRules)
 }
 
 func TestBuildRoutes_MultiMatch(t *testing.T) {
@@ -552,9 +563,10 @@ func TestBuildRoutes_MultiMatch(t *testing.T) {
 	route := buildRoutesTest(testRouteRules(rules), nil, nil)
 	allRules := route["rules"].([]M)
 
-	// sniff + 2 default private-IP rules + 1 domain rule + 1 CIDR rule + 1 domain rule = 6
-	if len(allRules) != 6 {
-		t.Fatalf("rules count: got %d, want 6", len(allRules))
+	// sniff + 2 front private-IP rules + 1 domain block + 1 CIDR block +
+	// guarded direct rule (4) + final-direct guard (3) = 12.
+	if len(allRules) != 12 {
+		t.Fatalf("rules count: got %d, want 12: %#v", len(allRules), allRules)
 	}
 
 	// Rule #3 (index 3): domains from first route (wildcards stripped)
@@ -571,12 +583,14 @@ func TestBuildRoutes_MultiMatch(t *testing.T) {
 	}
 	assertMapValue(t, allRules[4], "outbound", "block")
 
-	// Rule #5 (index 5): direct rule (wildcard stripped)
-	directDomains := allRules[5]["domain_suffix"].([]string)
+	// Index 5..8: guarded direct rule (wildcard stripped).
+	directRule := assertDirectGuardAt(t, allRules, 5, "direct")
+	directDomains := directRule["domain_suffix"].([]string)
 	if len(directDomains) != 1 || directDomains[0] != "bypass.com" {
 		t.Errorf("direct domain_suffix: got %v, want [bypass.com]", directDomains)
 	}
-	assertMapValue(t, allRules[5], "outbound", "direct")
+	assertMapValue(t, allRules[5], "domain_suffix", []string{"bypass.com"})
+	assertFinalDirectGuard(t, allRules)
 }
 
 func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
@@ -597,11 +611,13 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 	}
 	route := buildRoutesTest(nil, customRules, nil)
 	allRules := route["rules"].([]M)
-	// ONE combined AND rule (all match fields merged) + sniff + 2 front SSRF blocks.
-	if len(allRules) != 4 {
-		t.Fatalf("rules count: got %d, want 4", len(allRules))
+	// sniff + one guarded combined AND rule (resolve + 2 blocks + original) +
+	// 2 front SSRF blocks + final-direct guard (3).
+	if len(allRules) != 10 {
+		t.Fatalf("rules count: got %d, want 10: %#v", len(allRules), allRules)
 	}
-	combined := allRules[1]
+	combined := assertDirectGuardAt(t, allRules, 1, "direct")
+	assertMapValue(t, allRules[1], "action", "resolve")
 	if combined["domain"].([]string)[0] != "full.example.com" {
 		t.Fatalf("unexpected exact domain matcher: %v", combined)
 	}
@@ -627,6 +643,7 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 		t.Fatalf("unexpected source port matcher: %v", combined)
 	}
 	assertMapValue(t, combined, "outbound", "direct")
+	assertFinalDirectGuard(t, allRules)
 }
 
 // Combined match fields must compile to AND semantics inside a single rule,
@@ -665,8 +682,9 @@ func TestBuildRoutes_CustomRuleFieldsAreAND(t *testing.T) {
 				Action: model.RouteAction{Type: "route", Target: "proxy-out"},
 			}}, nil)
 			allRules := route["rules"].([]M)
-			if len(allRules) != 4 {
-				t.Fatalf("expected exactly one compiled rule besides sniff and SSRF blocks, got %d: %#v", len(allRules)-3, allRules)
+			// sniff + one proxy rule + 2 front SSRF blocks + final-direct guard (3).
+			if len(allRules) != 7 {
+				t.Fatalf("expected exactly one compiled proxy rule besides sniff, front SSRF blocks and final guard, got %d rules: %#v", len(allRules), allRules)
 			}
 			combined := allRules[1]
 			for _, key := range tc.keys {
@@ -675,6 +693,7 @@ func TestBuildRoutes_CustomRuleFieldsAreAND(t *testing.T) {
 				}
 			}
 			assertMapValue(t, combined, "outbound", "proxy-out")
+			assertFinalDirectGuard(t, allRules)
 		})
 	}
 }
@@ -690,11 +709,20 @@ func TestBuildRoutes_CustomRuleGeoMixKeepsANDFields(t *testing.T) {
 		Action: model.RouteAction{Type: "direct"},
 	}}, nil)
 	allRules := route["rules"].([]M)
-	// sniff + plain branch + geo branch + 2 SSRF blocks.
-	if len(allRules) != 5 {
-		t.Fatalf("rules count: got %d, want 5: %#v", len(allRules), allRules)
+	// sniff + guarded plain branch (4) + guarded geo branch (4) +
+	// 2 front SSRF blocks + final-direct guard (3).
+	if len(allRules) != 14 {
+		t.Fatalf("rules count: got %d, want 14: %#v", len(allRules), allRules)
 	}
-	plain, geo := allRules[1], allRules[2]
+	plain := assertDirectGuardAt(t, allRules, 1, "direct")
+	geo := assertDirectGuardAt(t, allRules, 5, "direct")
+	if allRules[1]["action"] != "resolve" || allRules[5]["action"] != "resolve" {
+		t.Fatalf("branches must start with resolve copies: %#v / %#v", allRules[1], allRules[5])
+	}
+	assertMapValue(t, allRules[1], "domain", []string{"a.example"})
+	assertMapValue(t, allRules[1], "port", []int{443})
+	assertMapValue(t, allRules[5], "rule_set", []string{"geosite-netflix"})
+	assertMapValue(t, allRules[5], "port", []int{443})
 	if plain["domain"].([]string)[0] != "a.example" {
 		t.Fatalf("plain branch lost domain: %#v", plain)
 	}
@@ -707,6 +735,8 @@ func TestBuildRoutes_CustomRuleGeoMixKeepsANDFields(t *testing.T) {
 	if geo["port"].([]int)[0] != 443 {
 		t.Fatalf("geo branch lost AND port: %#v", geo)
 	}
+	assertSSRFBlockPair(t, allRules, 9)
+	assertFinalDirectGuard(t, allRules)
 }
 
 func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
@@ -717,11 +747,14 @@ func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
 	}}
 	route := buildRoutesTest(nil, custom, raw)
 	allRules := route["rules"].([]M)
-	if allRules[1]["outbound"] != "direct" {
-		t.Fatalf("expected structured route first after sniff, got %v", allRules[1]["outbound"])
+	// sniff + guarded structured direct rule (indices 1..4) + raw rule (index 5).
+	if allRules[1]["action"] != "resolve" {
+		t.Fatalf("expected structured direct guard first after sniff, got %#v", allRules[1])
 	}
-	if allRules[2]["outbound"] != "raw-tag" {
-		t.Fatalf("expected raw custom route second after sniff, got %v", allRules[2]["outbound"])
+	assertMapValue(t, allRules[1], "domain_suffix", []string{"structured.example"})
+	assertDirectGuardAt(t, allRules, 1, "direct")
+	if allRules[5]["outbound"] != "raw-tag" {
+		t.Fatalf("expected raw custom route after the guarded structured route, got %v", allRules[5]["outbound"])
 	}
 }
 
@@ -831,15 +864,17 @@ func TestBuildRoutes_CustomDNSAction(t *testing.T) {
 	}
 	route := buildRoutesTest(nil, custom, nil)
 	allRules := route["rules"].([]M)
-	// sniff + 2 front private-IP blocks + per domain: resolve + 2 SSRF blocks + direct.
-	if len(allRules) != 11 {
-		t.Fatalf("rules count: got %d, want 11", len(allRules))
+	// sniff + 2 front private-IP blocks + per domain: resolve + 2 SSRF blocks +
+	// direct + final-direct guard (resolve + 2 blocks).
+	if len(allRules) != 14 {
+		t.Fatalf("rules count: got %d, want 14: %#v", len(allRules), allRules)
 	}
 	assertMapValue(t, allRules[3], "action", "resolve")
 	assertMapValue(t, allRules[3], "domain_suffix", []string{"a.example"})
 	assertMapValue(t, allRules[6], "outbound", "direct")
 	assertMapValue(t, allRules[7], "action", "resolve")
 	assertMapValue(t, allRules[10], "outbound", "direct")
+	assertFinalDirectGuard(t, allRules)
 	// DNS rebinding guard: private IPv4/IPv6 blocks must sit AFTER resolve and
 	// BEFORE direct for every unlock match (resolve -> SSRF block -> direct).
 	assertSSRFBlocksBetweenResolveAndDirect(t, allRules)
@@ -852,6 +887,11 @@ func assertSSRFBlocksBetweenResolveAndDirect(t *testing.T, rules []M) {
 	t.Helper()
 	for i, r := range rules {
 		if r["action"] != "resolve" {
+			continue
+		}
+		// The trailing final-direct guard is resolve -> block4 -> block6 with
+		// no original direct rule after it; validate it separately.
+		if isFinalDirectGuard(rules, i) {
 			continue
 		}
 		if i+3 >= len(rules) {
@@ -882,6 +922,10 @@ func TestBuildRoutes_PanelDNSActionSSRFAfterResolve(t *testing.T) {
 	}
 	route := buildRoutesTest(panelRoutes, nil, nil)
 	allRules := route["rules"].([]M)
+	// sniff + 2 front SSRF blocks + resolve/block/block/direct + final guard (3).
+	if len(allRules) != 10 {
+		t.Fatalf("rules count: got %d, want 10: %#v", len(allRules), allRules)
+	}
 	foundResolve := false
 	for _, r := range allRules {
 		if r["action"] == "resolve" {
@@ -891,6 +935,7 @@ func TestBuildRoutes_PanelDNSActionSSRFAfterResolve(t *testing.T) {
 	if !foundResolve {
 		t.Fatalf("expected a resolve rule for panel dns action: %#v", allRules)
 	}
+	assertFinalDirectGuard(t, allRules)
 	assertSSRFBlocksBetweenResolveAndDirect(t, allRules)
 }
 
@@ -926,15 +971,17 @@ func TestBuildConfig_GeoPanelRoutes(t *testing.T) {
 	route := cfg["route"].(M)
 	rules := route["rules"].([]M)
 
-	// sniff + 2 private-IP blocks + domain_suffix + ip_cidr + rule_set
-	if len(rules) != 6 {
-		t.Fatalf("rules count: got %d, want 6", len(rules))
+	// sniff + 2 front private-IP blocks + domain_suffix + ip_cidr + rule_set +
+	// final-direct guard (3).
+	if len(rules) != 9 {
+		t.Fatalf("rules count: got %d, want 9: %#v", len(rules), rules)
 	}
 	assertNoGeoMatchEntries(t, rules)
 	assertMapValue(t, rules[3], "domain_suffix", []string{"ads.example.com"})
 	assertMapValue(t, rules[4], "ip_cidr", []string{"203.0.113.0/24"})
 	assertMapValue(t, rules[5], "rule_set", []string{"geoip-cn", "geosite-category-ads-all"})
 	assertMapValue(t, rules[5], "outbound", "block")
+	assertFinalDirectGuard(t, rules)
 
 	// Definitions are sorted by tag: geoip-cn before geosite-category-ads-all.
 	ruleSets := route["rule_set"].([]M)
@@ -978,38 +1025,70 @@ func TestBuildConfig_GeoCustomRouteRules(t *testing.T) {
 	rules := route["rules"].([]M)
 
 	// Cross-field AND, same-field OR: domains (plain | geosite) x suffixes
-	// (plain) x ip_cidrs (plain | geoip) yields 4 combination rules.
-	// sniff + 4 rules + 2 front private-IP blocks = 7 rules.
-	if len(rules) != 7 {
-		t.Fatalf("rules count: got %d, want 7: %#v", len(rules), rules)
+	// (plain) x ip_cidrs (plain | geoip) yields 4 combination rules, each
+	// guarded as resolve + block4 + block6 + original direct (4 rules).
+	// sniff + 4*4 guarded rules + 2 front private-IP blocks + final guard (3) = 22.
+	if len(rules) != 22 {
+		t.Fatalf("rules count: got %d, want 22: %#v", len(rules), rules)
 	}
 	assertNoGeoMatchEntries(t, rules)
-	// 1: plain domain + plain suffix + plain ip_cidr.
+	// 1 (indices 1..4): plain domain + plain suffix + plain ip_cidr.
+	assertMapValue(t, rules[1], "action", "resolve")
 	assertMapValue(t, rules[1], "domain", []string{"full.example.com"})
 	assertMapValue(t, rules[1], "domain_suffix", []string{"example.org"})
 	assertMapValue(t, rules[1], "ip_cidr", []string{"1.1.1.0/24"})
-	assertMapValue(t, rules[1], "outbound", "direct")
-	// 2: plain domain + plain suffix + geoip rule_set.
-	assertMapValue(t, rules[2], "domain", []string{"full.example.com"})
-	assertMapValue(t, rules[2], "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rules[2], "rule_set", []string{"geoip-us"})
-	assertMapValue(t, rules[2], "outbound", "direct")
-	// 3: geosite rule_set + plain suffix + plain ip_cidr.
-	assertMapValue(t, rules[3], "rule_set", []string{"geosite-netflix"})
-	assertMapValue(t, rules[3], "domain_suffix", []string{"example.org"})
-	assertMapValue(t, rules[3], "ip_cidr", []string{"1.1.1.0/24"})
-	assertMapValue(t, rules[3], "outbound", "direct")
-	// 4: geosite rule_set AND geoip rule_set collide on "rule_set", so this
-	// combination is a logical AND rule carrying all three field conditions.
-	assertMapValue(t, rules[4], "type", "logical")
-	assertMapValue(t, rules[4], "mode", "and")
-	assertMapValue(t, rules[4], "outbound", "direct")
-	if _, ok := rules[4]["rule_set"]; ok {
-		t.Fatalf("logical rule must not carry rule_set at top level: %#v", rules[4])
+	rule1 := assertDirectGuardAt(t, rules, 1, "direct")
+	assertMapValue(t, rule1, "domain", []string{"full.example.com"})
+	assertMapValue(t, rule1, "domain_suffix", []string{"example.org"})
+	assertMapValue(t, rule1, "ip_cidr", []string{"1.1.1.0/24"})
+	// 2 (indices 5..8): plain domain + plain suffix + geoip rule_set.
+	assertMapValue(t, rules[5], "action", "resolve")
+	assertMapValue(t, rules[5], "domain", []string{"full.example.com"})
+	assertMapValue(t, rules[5], "domain_suffix", []string{"example.org"})
+	assertMapValue(t, rules[5], "rule_set", []string{"geoip-us"})
+	rule2 := assertDirectGuardAt(t, rules, 5, "direct")
+	assertMapValue(t, rule2, "domain", []string{"full.example.com"})
+	assertMapValue(t, rule2, "domain_suffix", []string{"example.org"})
+	assertMapValue(t, rule2, "rule_set", []string{"geoip-us"})
+	// 3 (indices 9..12): geosite rule_set + plain suffix + plain ip_cidr.
+	assertMapValue(t, rules[9], "action", "resolve")
+	assertMapValue(t, rules[9], "rule_set", []string{"geosite-netflix"})
+	assertMapValue(t, rules[9], "domain_suffix", []string{"example.org"})
+	assertMapValue(t, rules[9], "ip_cidr", []string{"1.1.1.0/24"})
+	rule3 := assertDirectGuardAt(t, rules, 9, "direct")
+	assertMapValue(t, rule3, "rule_set", []string{"geosite-netflix"})
+	assertMapValue(t, rule3, "domain_suffix", []string{"example.org"})
+	assertMapValue(t, rule3, "ip_cidr", []string{"1.1.1.0/24"})
+	// 4 (indices 13..16): geosite rule_set AND geoip rule_set collide on
+	// "rule_set", so this combination (and its resolve copy) is a logical AND
+	// rule carrying all three field conditions.
+	assertMapValue(t, rules[13], "type", "logical")
+	assertMapValue(t, rules[13], "mode", "and")
+	assertMapValue(t, rules[13], "action", "resolve")
+	if _, ok := rules[13]["outbound"]; ok {
+		t.Fatalf("logical resolve copy must not carry outbound: %#v", rules[13])
 	}
-	logicalRules, ok := rules[4]["rules"].([]M)
+	if _, ok := rules[13]["rule_set"]; ok {
+		t.Fatalf("logical resolve copy must not carry rule_set at top level: %#v", rules[13])
+	}
+	resolveLogicalRules, ok := rules[13]["rules"].([]M)
+	if !ok || len(resolveLogicalRules) != 3 {
+		t.Fatalf("logical resolve subrules: got %T %#v, want 3 (geosite + suffix + geoip)", rules[13]["rules"], rules[13]["rules"])
+	}
+	assertMapValue(t, resolveLogicalRules[0], "rule_set", []string{"geosite-netflix"})
+	assertMapValue(t, resolveLogicalRules[1], "domain_suffix", []string{"example.org"})
+	assertMapValue(t, resolveLogicalRules[2], "rule_set", []string{"geoip-us"})
+
+	rule4 := assertDirectGuardAt(t, rules, 13, "direct")
+	assertMapValue(t, rule4, "type", "logical")
+	assertMapValue(t, rule4, "mode", "and")
+	assertMapValue(t, rule4, "outbound", "direct")
+	if _, ok := rule4["rule_set"]; ok {
+		t.Fatalf("logical rule must not carry rule_set at top level: %#v", rule4)
+	}
+	logicalRules, ok := rule4["rules"].([]M)
 	if !ok {
-		t.Fatalf("logical rules: got %T %#v, want []M", rules[4]["rules"], rules[4]["rules"])
+		t.Fatalf("logical rules: got %T %#v, want []M", rule4["rules"], rule4["rules"])
 	}
 	if len(logicalRules) != 3 {
 		t.Fatalf("logical subrules: got %d, want 3 (geosite + suffix + geoip): %#v", len(logicalRules), logicalRules)
@@ -1018,12 +1097,8 @@ func TestBuildConfig_GeoCustomRouteRules(t *testing.T) {
 	assertMapValue(t, logicalRules[1], "domain_suffix", []string{"example.org"})
 	assertMapValue(t, logicalRules[2], "rule_set", []string{"geoip-us"})
 	// Front private-IP blocks follow the structured custom rules.
-	for _, idx := range []int{5, 6} {
-		assertMapValue(t, rules[idx], "outbound", "block")
-		if cidrs, _ := rules[idx]["ip_cidr"].([]string); len(cidrs) == 0 {
-			t.Fatalf("front SSRF block %d has no ip_cidr: %#v", idx, rules[idx])
-		}
-	}
+	assertSSRFBlockPair(t, rules, 17)
+	assertFinalDirectGuard(t, rules)
 
 	ruleSets := route["rule_set"].([]M)
 	if len(ruleSets) != 2 {
@@ -1062,14 +1137,22 @@ func TestBuildRoutes_GeoCaseInsensitiveAndEmptyCode(t *testing.T) {
 	}, nil, nil)
 	rules := route["rules"].([]M)
 
-	// sniff + 2 private-IP blocks + domain_suffix + rule_set (empty codes skipped)
-	if len(rules) != 5 {
-		t.Fatalf("rules count: got %d, want 5", len(rules))
+	// sniff + 2 front private-IP blocks + guarded domain_suffix branch (4) +
+	// guarded rule_set branch (4) + final-direct guard (3).
+	if len(rules) != 14 {
+		t.Fatalf("rules count: got %d, want 14: %#v", len(rules), rules)
 	}
 	assertNoGeoMatchEntries(t, rules)
+	assertSSRFBlockPair(t, rules, 1)
+	assertMapValue(t, rules[3], "action", "resolve")
 	assertMapValue(t, rules[3], "domain_suffix", []string{"plain.example.com"})
-	assertMapValue(t, rules[4], "rule_set", []string{"geoip-cn", "geosite-category-ads-all"})
-	assertMapValue(t, rules[4], "outbound", "direct")
+	domainRule := assertDirectGuardAt(t, rules, 3, "direct")
+	assertMapValue(t, domainRule, "domain_suffix", []string{"plain.example.com"})
+	assertMapValue(t, rules[7], "action", "resolve")
+	assertMapValue(t, rules[7], "rule_set", []string{"geoip-cn", "geosite-category-ads-all"})
+	ruleSetRule := assertDirectGuardAt(t, rules, 7, "direct")
+	assertMapValue(t, ruleSetRule, "rule_set", []string{"geoip-cn", "geosite-category-ads-all"})
+	assertFinalDirectGuard(t, rules)
 }
 
 func TestBuildConfig_NoGeoRoutesNoRuleSet(t *testing.T) {
@@ -1325,8 +1408,11 @@ func TestBuildRoutes_CustomRuleNetworksLowercased(t *testing.T) {
 		Action: model.RouteAction{Type: "direct"},
 	}}, nil)
 	compiled, ok := rules["rules"].([]M)
-	if !ok || len(compiled) < 2 {
-		t.Fatalf("compiled rules = %#v, want at least two rules", rules["rules"])
+	if !ok || len(compiled) != 10 {
+		t.Fatalf("compiled rules = %#v, want 10 rules (sniff + guarded direct + front blocks + final guard)", rules["rules"])
+	}
+	if compiled[1]["action"] != "resolve" {
+		t.Fatalf("rules[1] = %#v, want the direct rule resolve copy", compiled[1])
 	}
 	networks, ok := compiled[1]["network"].([]string)
 	if !ok {
@@ -1335,6 +1421,12 @@ func TestBuildRoutes_CustomRuleNetworksLowercased(t *testing.T) {
 	if len(networks) != 2 || networks[0] != "tcp" || networks[1] != "udp" {
 		t.Fatalf("network = %v, want [tcp udp]", networks)
 	}
+	original := assertDirectGuardAt(t, compiled, 1, "direct")
+	originalNetworks, ok := original["network"].([]string)
+	if !ok || len(originalNetworks) != 2 || originalNetworks[0] != "tcp" || originalNetworks[1] != "udp" {
+		t.Fatalf("original rule network = %#v, want [tcp udp]", original["network"])
+	}
+	assertFinalDirectGuard(t, compiled)
 }
 
 func TestOutboundSettingsNormalized(t *testing.T) {
@@ -1602,9 +1694,11 @@ func TestBuildRoutesWithFinalSkipsUnknownProxyTag(t *testing.T) {
 	assertMapValue(t, route, "final", "custom-up")
 
 	rules := route["rules"].([]M)
-	// Sniff plus two SSRF blocks plus the seven rules that were not skipped.
-	if len(rules) != 10 {
-		t.Fatalf("rules count = %d, want 10 (sniff + 2 SSRF + 7 compiled): %v", len(rules), rules)
+	// Sniff + 2 front SSRF blocks + 5 passthrough rules + 2 direct rules
+	// expanded to guarded 4-rule sequences. final is custom-up (not direct), so
+	// no trailing final guard is appended.
+	if len(rules) != 16 {
+		t.Fatalf("rules count = %d, want 16 (sniff + 2 front SSRF + 5 + 2*4 guarded): %#v", len(rules), rules)
 	}
 
 	byDomain := make(map[string]string, len(rules))

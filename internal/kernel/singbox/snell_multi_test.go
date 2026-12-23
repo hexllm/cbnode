@@ -130,10 +130,17 @@ func TestSnellMultiPSK_EndToEndAndAttribution(t *testing.T) {
 				ServerPort: port,
 				Version:    6,
 				SnellMode:  tc.modeName,
+				// The local echo server listens on loopback, which the direct
+				// SSRF guard blocks. Use an explicit direct-type outbound tag so
+				// the test can reach its loopback fixture without weakening
+				// production direct-rule protection.
+				CustomOutbounds: []model.OutboundConfig{
+					{Tag: "local-test-direct", Protocol: "direct"},
+				},
 				CustomRoutes: []map[string]any{
 					{
 						"ip_cidr":  []string{"127.0.0.1/32"},
-						"outbound": "direct",
+						"outbound": "local-test-direct",
 					},
 				},
 			}
@@ -284,8 +291,13 @@ func TestSnellMultiPSK_SecondUserFirstConnection(t *testing.T) {
 		Protocol:   "snell",
 		ServerPort: port,
 		Version:    6,
+		// Loopback echo fixture: route via a non-"direct" tag so the direct
+		// SSRF guard does not block the test server (see the attribution test).
+		CustomOutbounds: []model.OutboundConfig{
+			{Tag: "local-test-direct", Protocol: "direct"},
+		},
 		CustomRoutes: []map[string]any{
-			{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"},
+			{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "local-test-direct"},
 		},
 	}
 	sb := New(config.KernelConfig{LogLevel: "error"})

@@ -60,9 +60,16 @@
 5. Panel `routes` (including panel action `dns` unlock rules, which expand inline to the same `resolve` + SSRF block + `direct` sequence)
 
 In other words, structured and raw custom routes are evaluated **before** the
-SSRF block, while panel unlock and panel routes are evaluated **after** it. The
-SSRF block runs again immediately after every DNS `resolve`, so a malicious or
-hijacked unlock DNS answer cannot route a private address (DNS rebinding).
+global SSRF block, while panel unlock and panel routes are evaluated **after**
+it. The SSRF block runs again immediately after every DNS `resolve`, so a
+malicious or hijacked unlock DNS answer cannot route a private address (DNS
+rebinding). Every rule that egresses to `direct` — structured, panel, and native
+raw `custom_routes` alike (including IP-only, logical, and destination-less
+rules) — is compiled as `resolve` → private-IP `block` (IPv4 + IPv6) → the
+original direct rule, and when `final` falls back to `direct` a trailing
+`resolve` → private-IP `block` guard is appended; this prevents domain targets
+from bypassing the private-IP blocklist. Node-local `custom_config` has been
+removed, so this compilation covers all route configuration.
 
 ## Kernel Compatibility
 

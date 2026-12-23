@@ -527,9 +527,11 @@ func normalizeSnellVersion(v any) any {
 }
 
 // ssrfPrivateIPv4CIDRs / ssrfPrivateIPv6CIDRs are the private/reserved ranges
-// blocked to prevent SSRF. They are emitted both as front blocks (catching
-// bare private IPs) and after every DNS-unlock resolve action (catching
-// private answers from a malicious/hijacked unlock DNS — DNS rebinding).
+// blocked to prevent SSRF. They are emitted as front blocks (catching bare
+// private IPs), after every direct-rule resolve copy, as a trailing guard when
+// final falls back to direct, and after every DNS-unlock resolve action
+// (catching private answers from a malicious/hijacked unlock DNS — DNS
+// rebinding).
 var ssrfPrivateIPv4CIDRs = []string{
 	"0.0.0.0/8",
 	"10.0.0.0/8",
@@ -560,13 +562,95 @@ var ssrfPrivateIPv6CIDRs = []string{
 	"ff00::/8", // multicast
 }
 
+// isDirectOutbound reports whether an outbound tag refers to the built-in
+// direct outbound (case-insensitive, surrounding whitespace ignored).
+func isDirectOutbound(outbound string) bool {
+	return strings.EqualFold(strings.TrimSpace(outbound), "direct")
+}
+
+// isDirectEgressRule reports whether a compiled sing-box route rule sends
+// matching traffic to the built-in direct outbound. Rules with an explicit
+// non-route action (resolve/sniff/reject/dns/...) are never direct egress
+// rules; a raw rule using action "direct" without an outbound tag is treated
+// as direct as a convenience.
+func isDirectEgressRule(rule M) bool {
+	if rawAction, ok := rule["action"]; ok {
+		action, _ := rawAction.(string)
+		action = strings.TrimSpace(action)
+		if action != "" {
+			switch {
+			case strings.EqualFold(action, "direct"):
+				return true
+			case strings.EqualFold(action, "route"):
+				// action:"route" still uses outbound to select the egress.
+			default:
+				return false
+			}
+		}
+	}
+	outbound, _ := rule["outbound"].(string)
+	return isDirectOutbound(outbound)
+}
+
+// directGuardRules expands one direct egress rule into a resolve copy, the
+// private IPv4/IPv6 block pair and the original rule. Resolving first fills
+// DestinationAddresses for domain targets so the following ip_cidr blocks can
+// stop private/reserved addresses; IP targets treat resolve as a no-op while
+// the blocks still catch private literal addresses.
+func directGuardRules(rule M) []M {
+	resolve := make(M, len(rule)+1)
+	for k, v := range rule {
+		resolve[k] = v
+	}
+	delete(resolve, "outbound")
+	if action, ok := resolve["action"].(string); ok && strings.EqualFold(strings.TrimSpace(action), "route") {
+		delete(resolve, "action")
+	}
+	resolve["action"] = "resolve"
+	return []M{
+		resolve,
+		{
+			"outbound": "block",
+			"ip_cidr":  copyStrings(ssrfPrivateIPv4CIDRs),
+		},
+		{
+			"outbound": "block",
+			"ip_cidr":  copyStrings(ssrfPrivateIPv6CIDRs),
+		},
+		rule,
+	}
+}
+
+// guardDirectEgressRule wraps a single direct egress rule, leaving all other
+// rules untouched.
+func guardDirectEgressRule(rule M) []M {
+	if !isDirectEgressRule(rule) {
+		return []M{rule}
+	}
+	return directGuardRules(rule)
+}
+
+// guardDirectEgressRules wraps every direct egress rule in compiled order.
+func guardDirectEgressRules(rules []M) []M {
+	if len(rules) == 0 {
+		return rules
+	}
+	guarded := make([]M, 0, len(rules)*4)
+	for _, rule := range rules {
+		guarded = append(guarded, guardDirectEgressRule(rule)...)
+	}
+	return guarded
+}
+
 // buildRoutesWithFinal compiles the route section. The unconditional sniff rule
 // and the optional protocol reject rules are always emitted first, ahead of all
 // configured business rules. defaultOutbound is the panel's node-level
 // route.final override: it is used only when the tag exists in availableTags
 // (the final outbound list). A stale/misspelled tag is ignored with a warning
 // and the historical "direct" final is kept, so a bad panel value can never
-// stop the kernel from starting.
+// stop the kernel from starting. Direct egress rules carry their own
+// resolve -> private-IP block -> original rule guard, and a final that falls
+// back to direct ends with a trailing resolve -> private-IP block guard.
 func buildRoutesWithFinal(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, defaultOutbound string, availableTags map[string]struct{}, unlock *dnsUnlockCollector, blockBitTorrent, blockWebRTC bool) M {
 	sniffers := []string{"tls", "http", "quic"}
 	if blockBitTorrent {
@@ -613,8 +697,9 @@ func buildRoutesWithFinal(panelRoutes []model.RouteRule, customRules []model.Cus
 	}
 
 	// Raw custom routes remain the escape hatch, but no longer outrank structured rules.
+	// Direct raw rules get the same resolve -> private-IP block -> original guard.
 	for _, cr := range custom {
-		rules = append(rules, M(cr))
+		rules = append(rules, guardDirectEgressRule(M(cr))...)
 	}
 
 	// Standard blocks for private IPv4 and IPv6 ranges to prevent SSRF.
@@ -645,6 +730,22 @@ func buildRoutesWithFinal(panelRoutes []model.RouteRule, customRules []model.Cus
 			nlog.Core().Warn("default_outbound is not in the final outbound list, falling back to direct",
 				"default_outbound", defaultOutbound)
 		}
+	}
+
+	// A final that egresses direct gets the same protection as an explicit
+	// direct rule, without an original rule (final is the last fallback).
+	if isDirectOutbound(final) {
+		rules = append(rules,
+			M{"action": "resolve"},
+			M{
+				"outbound": "block",
+				"ip_cidr":  copyStrings(ssrfPrivateIPv4CIDRs),
+			},
+			M{
+				"outbound": "block",
+				"ip_cidr":  copyStrings(ssrfPrivateIPv6CIDRs),
+			},
+		)
 	}
 
 	return M{
@@ -744,7 +845,7 @@ func compilePanelRouteRuleUnlock(pr model.RouteRule, availableTags map[string]st
 			"outbound": outbound,
 		})
 	}
-	return compiled
+	return guardDirectEgressRules(compiled)
 }
 
 // geoRuleSetTag detects a "geoip:<code>" / "geosite:<code>" match entry
@@ -1010,14 +1111,14 @@ func compileCustomRouteRuleUnlock(rule model.CustomRouteRule, unlock *dnsUnlockC
 			entry["outbound"] = outbound
 			compiled = append(compiled, entry)
 		}
-		return compiled
+		return guardDirectEgressRules(compiled)
 	}
 	for _, combo := range combos {
 		entry, _ := buildMatchRule(combo, andFields)
 		entry["outbound"] = outbound
 		compiled = append(compiled, entry)
 	}
-	return compiled
+	return guardDirectEgressRules(compiled)
 }
 
 func singboxOutboundForAction(action model.RouteAction) string {
