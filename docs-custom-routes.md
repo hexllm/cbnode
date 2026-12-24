@@ -45,6 +45,38 @@
 | `{"type": "route", "target": "tag"}` | Route to specified outbound (by tag) |
 | `{"type": "dns", "target": "1.2.3.4"}` | DNS unlock split: resolve via the target UDP DNS (`ip` / `ip:port`) or DoH URL (`https://host[:port][/path]`) and send direct |
 
+## Raw `custom_routes` (native rules)
+
+Raw `custom_routes` entries are native sing-box route rules (JSON). Panel save
+accepts these actions and action-specific fields (anything else is rejected
+with 422); the same rules are re-validated against the embedded kernel when
+cbnode builds its config:
+
+| action | panel-accepted action fields |
+|--------|------------------------------|
+| `route` (or omitted) | `outbound` (required), `override_address`, `override_port`, `udp_connect`, `udp_timeout`, `udp_disable_domain_unmapping` |
+| `route-options` | `override_address`, `override_port`, `udp_connect`, `udp_timeout`, `udp_disable_domain_unmapping` — at least one non-zero option, no `outbound` |
+| `reject` | `method` (`default` / `drop` / `reply`), `no_drop` (not with `method: drop`) |
+| `sniff` | `sniffer` (list from `tls`, `http`, `quic`, `dns`, `stun`, `bittorrent`, `dtls`, `ssh`, `rdp`, `ntp`), `timeout` |
+| `resolve` | `server`, `timeout`, `strategy` (`as_is` / `prefer_ipv4` / `prefer_ipv6` / `ipv4_only` / `ipv6_only`), `disable_cache`, `rewrite_ttl`, `client_subnet` |
+| `hijack-dns` | none |
+
+- `action: "direct"` is not a native sing-box action — use `"outbound": "direct"`.
+- `resolve.server` may only be `dns-default` (or omitted to use the default
+  resolver). Generated DNS-unlock servers (`dns-unlock-*`) are internal and
+  cannot be referenced by raw rules.
+- Outbound references (`outbound`) must exist in the final node outbounds
+  (`direct`, `block`, `custom_outbounds`, and exit-group tags `cb-group-*` /
+  `cb-exit-*` for groups the node references).
+- cbnode is fail-safe on legacy data: an invalid raw rule (unknown action
+  field, bad option value, unknown outbound or DNS server reference) is skipped
+  with a warning when the config is built, so one stale rule cannot stop the
+  kernel from starting. Structured `route` targets and panel route targets are
+  validated against the available outbounds on the panel and again when the
+  node payload is accepted.
+- The panel does not expose the remaining sing-box fields (`tls_*`,
+  `network_strategy`, `fallback_delay`, `disable_optimistic_cache`).
+
 ## Match Semantics
 
 All non-empty match fields combine with **AND**; multiple values inside one
@@ -87,8 +119,11 @@ removed, so this compilation covers all route configuration.
 
 ## Kernel Compatibility
 
-The node runs a single sing-box kernel. All match conditions and
-direct / block / route / dns actions are supported.
+The node embeds sing-box v1.14.11. Structured match conditions and
+direct / block / route / dns actions are supported. Raw native rules follow the
+validated action matrix above; rules that fail the embedded kernel's parser or
+reference a missing outbound/DNS server are skipped with a warning instead of
+aborting kernel startup.
 
 ## Best Practices
 
