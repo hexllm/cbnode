@@ -78,6 +78,7 @@ func buildConfigPlan(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 	ensureRemoteListRuleSets(cfg, unlock)
 	ensureDNSOutbound(cfg)
 	normalizeOutboundTagReferences(cfg)
+	sanitizeRouteRuleReferences(cfg)
 	ensureGeoRuleSets(cfg)
 	return cfg, unlock
 }
@@ -757,9 +758,18 @@ func buildRoutesWithFinal(panelRoutes []model.RouteRule, customRules []model.Cus
 	}
 
 	// Raw custom routes remain the escape hatch, but no longer outrank structured rules.
+	// A malformed action would make sing-box reject the whole config at parse
+	// time, so each raw rule is validated against the v1.14.11 action parser
+	// first; an invalid rule is skipped with a warning. Accepted rules are
+	// cloned so normalization never mutates the panel-owned CustomRoutes data.
 	// Direct raw rules get the same resolve -> private-IP block -> original guard.
 	for _, cr := range custom {
-		rules = append(rules, guardDirectEgressRule(M(cr))...)
+		if err := validateRawRouteAction(cr); err != nil {
+			nlog.Core().Warn("raw custom route: invalid rule action, skipping rule",
+				"error", err, "rule", routeRuleSummary(M(cr)))
+			continue
+		}
+		rules = append(rules, guardDirectEgressRule(cloneRawRouteRule(cr))...)
 	}
 
 	// Standard blocks for private IPv4 and IPv6 ranges to prevent SSRF.
@@ -1267,7 +1277,7 @@ type ss2022Config struct {
 	size int
 }
 
-// ss2022Methods lists the SS2022 ciphers supported by sing-box v1.14.4
+// ss2022Methods lists the SS2022 ciphers supported by sing-box v1.14.11
 // multi-user shadowsocks inbounds. 2022-blake3-chacha20-poly1305 is rejected:
 // upstream multi-user service support only covers the AES-GCM variants, so
 // accepting it would build an inbound the kernel cannot serve correctly.

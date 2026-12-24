@@ -103,7 +103,7 @@ type snellMultiUser struct {
 }
 
 // NewSnellMultiInbound mirrors protocol/snell.NewInbound from sing-box
-// v1.14.4, but creates one snellv6.Service per user PSK instead of a single
+// v1.14.11, but creates one snellv6.Service per user PSK instead of a single
 // shared-PSK MultiService. Users with an invalid PSK length are skipped with
 // a warning so one bad user cannot take down the whole node.
 func NewSnellMultiInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options SnellMultiInboundOptions) (adapter.Inbound, error) {

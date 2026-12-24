@@ -1579,7 +1579,7 @@ func TestBuildConfig_NormalizesOutboundTagReferences(t *testing.T) {
 			}
 		}
 	}
-	for _, domain := range []string{"proxied.example", "proxied-padded.example", "custom.example", "raw.example", "missing.example"} {
+	for _, domain := range []string{"proxied.example", "proxied-padded.example", "custom.example", "raw.example"} {
 		if _, ok := byDomain[domain]; !ok {
 			t.Fatalf("rule for %s not found", domain)
 		}
@@ -1596,8 +1596,11 @@ func TestBuildConfig_NormalizesOutboundTagReferences(t *testing.T) {
 	if byDomain["raw.example"]["outbound"] != "mytag" {
 		t.Errorf("raw.example outbound = %v, want mytag", byDomain["raw.example"]["outbound"])
 	}
-	if byDomain["missing.example"]["outbound"] != "NoSuchTag" {
-		t.Errorf("unmatched outbound = %v, want NoSuchTag", byDomain["missing.example"]["outbound"])
+	// A reference that matches no final outbound cannot be resolved by
+	// sing-box; the sanitizer drops that rule instead of leaving NoSuchTag in
+	// the final config.
+	if rule, ok := byDomain["missing.example"]; ok {
+		t.Errorf("unmatched outbound rule must be dropped, got %#v", rule)
 	}
 
 	chainFound := false

@@ -108,7 +108,7 @@ func validateSnellSpec(n *NodeSpec) error {
 	}
 }
 
-// validateShadowsocksSpec rejects SS2022 ciphers that sing-box v1.14.4 cannot
+// validateShadowsocksSpec rejects SS2022 ciphers that sing-box v1.14.11 cannot
 // serve in a multi-user inbound. chacha20-poly1305 is only available for
 // single-user upstream services, so accepting it would break every panel user.
 func validateShadowsocksSpec(n *NodeSpec) error {
@@ -116,7 +116,7 @@ func validateShadowsocksSpec(n *NodeSpec) error {
 		return nil
 	}
 	if strings.EqualFold(strings.TrimSpace(n.Cipher), "2022-blake3-chacha20-poly1305") {
-		return fmt.Errorf("shadowsocks: cipher %q is not supported by sing-box v1.14.4 multi-user inbounds (use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm)", n.Cipher)
+		return fmt.Errorf("shadowsocks: cipher %q is not supported by sing-box v1.14.11 multi-user inbounds (use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm)", n.Cipher)
 	}
 	return nil
 }

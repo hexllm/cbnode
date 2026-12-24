@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// P1-8: sing-box v1.14.4 multi-user shadowsocks does not support
+// P1-8: sing-box v1.14.11 multi-user shadowsocks does not support
 // 2022-blake3-chacha20-poly1305; only the AES-GCM SS2022 ciphers are valid.
 func TestValidateNodeSpecRejectsSS2022Chacha(t *testing.T) {
 	err := ValidateNodeSpec(&NodeSpec{

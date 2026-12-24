@@ -1,7 +1,7 @@
 # cbnode
 
 Node backend for [CloudBox](https://github.com/hexllm/cloudbox).
-**Single kernel: [sing-box](https://github.com/SagerNet/sing-box) v1.14.4 embedded as a Go library** —
+**Single kernel: [sing-box](https://github.com/SagerNet/sing-box) v1.14.11 embedded as a Go library** —
 no external kernel binary, no kernel switching. Legacy `kernel.type` values in old
 config files (including `xray`) are tolerated and ignored; the runtime kernel is
 always `singbox`.
@@ -234,7 +234,7 @@ Remote plain-text lists are managed by the node itself:
 Panel-managed `custom_outbounds` use `tag` / `protocol` / `settings` /
 `proxy_tag`. The chain key `proxy_tag` is mapped to sing-box's native `detour`
 dialer field. `shadowsocks`, `trojan`, `anytls` and `snell` (v4 and v6) are
-verified against sing-box v1.14.4 options in CI:
+verified against sing-box v1.14.11 options in CI:
 
 ```json
 {
