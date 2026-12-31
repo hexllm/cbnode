@@ -250,7 +250,7 @@ func (a *AgentOps) tcpTuneStatus(ctx context.Context, mem string, keys []tcpTune
 	if iface, err := a.defaultIface(ctx); err == nil {
 		fmt.Fprintf(&sb, "iface: %s\n", iface)
 		if out, code, err := a.execCommand(ctx, "tc", "qdisc", "show", "dev", iface); err == nil && code == 0 {
-			fmt.Fprintf(&sb, "qdisc: %s\n", firstQdiscKind(out))
+			fmt.Fprintf(&sb, "qdisc: %s\n", qdiscSummary(out))
 		}
 	}
 	if snap, err := a.readTCPTuneSnapshot(); err == nil {
@@ -327,7 +327,7 @@ func (a *AgentOps) tcpTuneSnapshotNow(ctx context.Context, mem, confPath string,
 	qdisc := ""
 	if iface != "" {
 		if out, code, err := a.execCommand(ctx, "tc", "qdisc", "show", "dev", iface); err == nil && code == 0 {
-			qdisc = firstQdiscKind(out)
+			qdisc = qdiscSummary(out)
 		}
 	}
 	return tcpTuneSnapshot{
@@ -523,14 +523,71 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	return os.Rename(tmpName, path)
 }
 
-func firstQdiscKind(out string) string {
+// qdiscSummary describes the active qdisc hierarchy rather than only the root
+// kind. Multiqueue NICs keep an "mq" root with one leaf qdisc per TX queue
+// (chosen from net.core.default_qdisc), so `tc qdisc show` prints "mq" first
+// even when every queue runs fq; reporting the leaves avoids misreading that
+// as fq not being active.
+func qdiscSummary(out string) string {
+	rootKind := ""
+	children := map[string]int{}
+	childTotal := 0
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "qdisc" {
-			return fields[1]
+		if len(fields) < 3 || fields[0] != "qdisc" {
+			continue
+		}
+		kind := fields[1]
+		isRoot, isParent := false, false
+		for _, f := range fields[3:] {
+			switch f {
+			case "root":
+				isRoot = true
+			case "parent":
+				isParent = true
+			}
+		}
+		switch {
+		case isRoot:
+			rootKind = kind
+		case isParent:
+			children[kind]++
+			childTotal++
 		}
 	}
-	return "unknown"
+	if rootKind == "" {
+		return "unknown"
+	}
+	if childTotal == 0 {
+		return rootKind
+	}
+	kinds := make([]string, 0, len(children))
+	for kind := range children {
+		kinds = append(kinds, kind)
+	}
+	sort.Slice(kinds, func(i, j int) bool {
+		if children[kinds[i]] != children[kinds[j]] {
+			return children[kinds[i]] > children[kinds[j]]
+		}
+		return kinds[i] < kinds[j]
+	})
+	unit := "queues"
+	if childTotal == 1 {
+		unit = "queue"
+	}
+	if len(kinds) == 1 {
+		return fmt.Sprintf("%s + %s (%d %s)", rootKind, kinds[0], childTotal, unit)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s + ", rootKind)
+	for i, kind := range kinds {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		fmt.Fprintf(&sb, "%s x%d", kind, children[kind])
+	}
+	fmt.Fprintf(&sb, " (%d %s)", childTotal, unit)
+	return sb.String()
 }
 
 func sortedTuneKeys(values map[string]string) []string {

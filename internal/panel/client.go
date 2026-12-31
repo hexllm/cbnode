@@ -559,17 +559,18 @@ func readMachineNodesBody(r io.Reader, maxBytes int64) ([]byte, error) {
 
 // ReportMachineStatus sends machine-level load metrics to the panel.
 // netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
-func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
-	return c.ReportMachineStatusContext(context.Background(), cpu, mem, swap, disk, netIn, netOut)
+func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64, version string) error {
+	return c.ReportMachineStatusContext(context.Background(), cpu, mem, swap, disk, netIn, netOut, version)
 }
 
 // ReportMachineStatusContext is ReportMachineStatus bound to ctx.
-func (c *Client) ReportMachineStatusContext(ctx context.Context, cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
+func (c *Client) ReportMachineStatusContext(ctx context.Context, cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64, version string) error {
 	payload := map[string]interface{}{
-		"cpu":  cpu,
-		"mem":  map[string]interface{}{"total": mem[0], "used": mem[1]},
-		"swap": map[string]interface{}{"total": swap[0], "used": swap[1]},
-		"disk": map[string]interface{}{"total": disk[0], "used": disk[1]},
+		"cpu":     cpu,
+		"mem":     map[string]interface{}{"total": mem[0], "used": mem[1]},
+		"swap":    map[string]interface{}{"total": swap[0], "used": swap[1]},
+		"disk":    map[string]interface{}{"total": disk[0], "used": disk[1]},
+		"version": version,
 	}
 	if netIn >= 0 && netOut >= 0 {
 		payload["net"] = map[string]interface{}{"in_speed": netIn, "out_speed": netOut}

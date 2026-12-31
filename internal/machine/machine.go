@@ -56,7 +56,7 @@ type machinePanelClient interface {
 	GetMachineNodesContext(context.Context) (*panel.MachineNodesResponse, error)
 	HandshakeContext(context.Context) (*panel.HandshakeResponse, error)
 	ForNode(int) *panel.Client
-	ReportMachineStatusContext(context.Context, float64, [2]uint64, [2]uint64, [2]uint64, float64, float64) error
+	ReportMachineStatusContext(context.Context, float64, [2]uint64, [2]uint64, [2]uint64, float64, float64, string) error
 }
 
 // Orchestrator manages all nodes bound to a panel machine. It:
@@ -434,6 +434,7 @@ func (o *Orchestrator) reportMachineStatus(ctx context.Context, s monitor.Status
 		[2]uint64{s.SwapTotal, s.SwapUsed},
 		[2]uint64{s.DiskTotal, s.DiskUsed},
 		s.NetInSpeed, s.NetOutSpeed,
+		o.version,
 	); err != nil && ctx.Err() == nil {
 		nlog.Core().Warn("machine status report failed", "error", err)
 	}

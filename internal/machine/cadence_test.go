@@ -56,7 +56,7 @@ func (*cadenceTestPanel) ForNode(int) *panel.Client {
 	panic("cadence tests must not start a node service")
 }
 
-func (p *cadenceTestPanel) ReportMachineStatusContext(context.Context, float64, [2]uint64, [2]uint64, [2]uint64, float64, float64) error {
+func (p *cadenceTestPanel) ReportMachineStatusContext(context.Context, float64, [2]uint64, [2]uint64, [2]uint64, float64, float64, string) error {
 	p.reports.Add(1)
 	return nil
 }

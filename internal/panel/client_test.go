@@ -384,6 +384,7 @@ func TestReportMachineStatus_RequestShape(t *testing.T) {
 				"mem":        map[string]any{"total": float64(100), "used": float64(50)},
 				"swap":       map[string]any{"total": float64(20), "used": float64(2)},
 				"disk":       map[string]any{"total": float64(200), "used": float64(80)},
+				"version":    "v1.2.3",
 			}
 			if tc.netOut >= 0 {
 				want["net"] = map[string]any{"in_speed": float64(0), "out_speed": tc.netOut}
@@ -402,7 +403,7 @@ func TestReportMachineStatus_RequestShape(t *testing.T) {
 			})
 			defer ts.Close()
 
-			if err := client.ReportMachineStatus(10.5, [2]uint64{100, 50}, [2]uint64{20, 2}, [2]uint64{200, 80}, 0, tc.netOut); err != nil {
+			if err := client.ReportMachineStatus(10.5, [2]uint64{100, 50}, [2]uint64{20, 2}, [2]uint64{200, 80}, 0, tc.netOut, "v1.2.3"); err != nil {
 				t.Fatalf("ReportMachineStatus: %v", err)
 			}
 		})
@@ -428,7 +429,7 @@ func TestMachineRESTContextsHonorCancel(t *testing.T) {
 			return err
 		}},
 		{"status", func(c *Client, ctx context.Context) error {
-			return c.ReportMachineStatusContext(ctx, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, -1, -1)
+			return c.ReportMachineStatusContext(ctx, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, -1, -1, "v1.2.3")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -467,7 +468,7 @@ func TestMachineRESTStatusReadInterrupted(t *testing.T) {
 			return err
 		}},
 		{"status", func(_ *testing.T, c *Client) error {
-			return c.ReportMachineStatusContext(context.Background(), 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, -1, -1)
+			return c.ReportMachineStatusContext(context.Background(), 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, -1, -1, "v1.2.3")
 		}},
 	} {
 		for _, tc := range []struct {

@@ -375,3 +375,47 @@ func TestTCPTuneRunningAckReplayAndTerminalCache(t *testing.T) {
 		t.Fatalf("post-completion replay ack = %+v, want succeeded terminal ack", acks[3])
 	}
 }
+
+func TestQdiscSummary(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want string
+	}{
+		{
+			name: "single root fq",
+			out:  "qdisc fq 8001: root refcnt 2 limit 10000p\n",
+			want: "fq",
+		},
+		{
+			name: "mq root with fq leaves",
+			out: "qdisc mq 0: root \n" +
+				"qdisc fq 0: parent :2 limit 10000p flow_limit 100p\n" +
+				"qdisc fq 0: parent :1 limit 10000p flow_limit 100p\n",
+			want: "mq + fq (2 queues)",
+		},
+		{
+			name: "mq root with mixed leaves",
+			out: "qdisc mq 0: root \n" +
+				"qdisc fq 0: parent :1 limit 10000p\n" +
+				"qdisc fq 0: parent :2 limit 10000p\n" +
+				"qdisc fq_codel 0: parent :3 limit 10240p\n",
+			want: "mq + fq x2, fq_codel x1 (3 queues)",
+		},
+		{
+			name: "noqueue",
+			out:  "qdisc noqueue 0: root refcnt 2\n",
+			want: "noqueue",
+		},
+		{
+			name: "empty output",
+			out:  "",
+			want: "unknown",
+		},
+	}
+	for _, tc := range cases {
+		if got := qdiscSummary(tc.out); got != tc.want {
+			t.Errorf("%s: qdiscSummary() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
